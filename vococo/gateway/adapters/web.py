@@ -35,7 +35,7 @@ from aiohttp import web
 
 from ... import config, providers
 from ...core import model_preferences, title
-from ...core.agent import AgentReply, FileAttachment
+from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
 from .. import agy_trial
 from .. import git_status, settings_store, stats
@@ -333,6 +333,10 @@ class _WebSink(Sink):
                 "is_error": reply.is_error,
                 "error": reply.error or "",
                 "api_error_status": reply.api_error_status,
+                # 侧栏状态条按实际供应商显示,不能再一律写「Claude」
+                "error_upstream": upstream_label(
+                    meta.get("chosen_model") or reply.model
+                ),
                 # 这轮落库的 turn id:前端刚说完就能就地挂"复制/重新生成"按钮,
                 # 不用等下次打开会话才从 /history 里补——见 _handle_turn_regenerate。
                 "turn_id": turn_id,

@@ -430,7 +430,7 @@ class AgentReply:
 _IDLE_KILL_PREFIX = "上游静默"
 
 
-def _upstream_label(model: str) -> str:
+def upstream_label(model: str) -> str:
     """按实际使用的模型给出上游服务名。
 
     同一个报错可能是第三方模型出的(如 gpt-6.2 走 Codex 代理),不能一律写成
@@ -464,7 +464,7 @@ def describe_llm_error(
     API 那边出的错,不是咱们服务器坏了;没有则退回关键词猜测(网络/进程异常等,
     真假参半,措辞留有余地)。model 用于标明出错的是哪家服务,空则按 Claude 官方。
     """
-    label = _upstream_label(model)
+    label = upstream_label(model)
     if api_error_status == 429:
         return f"⚠️ {label}触发限流(429),不是咱们服务器的问题,稍等片刻再试"
     if api_error_status == 529:
