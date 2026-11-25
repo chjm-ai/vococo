@@ -430,19 +430,47 @@ class AgentReply:
 _IDLE_KILL_PREFIX = "上游静默"
 
 
-def describe_llm_error(api_error_status: int | None, detail: str = "") -> str:
+def _upstream_label(model: str) -> str:
+    """按实际使用的模型给出上游服务名。
+
+    同一个报错可能是第三方模型出的(如 gpt-6.2 走 Codex 代理),不能一律写成
+    「Claude 官方」;带「供应商/模型」前缀的选择 ID 说明走了第三方中转,同样不能
+    冒充官方。拿不到模型名时仍按官方处理。
+    """
+    m = (model or "").strip()
+    if not m:
+        return "Claude 官方服务"
+    provider, _, upstream = m.partition("/")
+    low = (upstream or provider).lower()
+    if low.startswith("gpt-") or low.startswith("codex"):
+        return "OpenAI/Codex 服务"
+    if low.startswith("deepseek"):
+        return "DeepSeek 服务"
+    if low.startswith("kimi"):
+        return "Kimi 服务"
+    if "/" in m:
+        return f"{provider} 中转服务"
+    if low.startswith("claude"):
+        return "Claude 官方服务"
+    return f"{m} 服务"
+
+
+def describe_llm_error(
+    api_error_status: int | None, detail: str = "", model: str = ""
+) -> str:
     """把一轮报错翻译成用户能看懂的提示,并标明是不是模型服务商那边的问题。
 
-    api_error_status 有值 = CLI 明确报了失败请求的 HTTP 状态码,能确定是 Claude
-    官方 API 那边出的错,不是咱们服务器坏了;没有则退回关键词猜测(网络/进程异常等,
-    真假参半,措辞留有余地)。
+    api_error_status 有值 = CLI 明确报了失败请求的 HTTP 状态码,能确定是上游模型
+    API 那边出的错,不是咱们服务器坏了;没有则退回关键词猜测(网络/进程异常等,
+    真假参半,措辞留有余地)。model 用于标明出错的是哪家服务,空则按 Claude 官方。
     """
+    label = _upstream_label(model)
     if api_error_status == 429:
-        return "⚠️ Claude 触发限流(429),不是咱们服务器的问题,稍等片刻再试"
+        return f"⚠️ {label}触发限流(429),不是咱们服务器的问题,稍等片刻再试"
     if api_error_status == 529:
-        return "⚠️ Claude 官方服务过载(529),对方那边负载高,不是咱们服务器的问题,稍等再试"
+        return f"⚠️ {label}过载(529),对方那边负载高,不是咱们服务器的问题,稍等再试"
     if api_error_status in (500, 502, 503):
-        return f"⚠️ Claude 官方服务出错(状态码 {api_error_status}),不是咱们这边的问题,稍等再试"
+        return f"⚠️ {label}出错(状态码 {api_error_status}),不是咱们这边的问题,稍等再试"
     if api_error_status in (401, 403):
         return f"⚠️ 调用被拒绝(状态码 {api_error_status}),八成是密钥/权限配置问题,请联系维护者"
     if detail.startswith(_IDLE_KILL_PREFIX):
@@ -453,16 +481,16 @@ def describe_llm_error(api_error_status: int | None, detail: str = "") -> str:
     if "context window" in dl or "input exceeds" in dl:
         return "⚠️ 当前会话上下文超出模型窗口；系统将先自动压缩再继续本次请求。"
     if api_error_status == 400:
-        return "⚠️ 请求被 Claude 拒绝(400),可能是发送内容有问题,换个问法或联系维护者"
+        return f"⚠️ 请求被 {label}拒绝(400),可能是发送内容有问题,换个问法或联系维护者"
     if api_error_status:
-        return f"⚠️ Claude API 返回错误(状态码 {api_error_status}),不是咱们服务器的问题,稍等再试"
+        return f"⚠️ {label}返回错误(状态码 {api_error_status}),不是咱们服务器的问题,稍等再试"
     if "error_max_turns" in detail:
         return (
             "⚠️ 这轮操作步骤太多,达到单轮工具调用上限被截断——不代表任务失败,"
             "回一句「继续」就能接着往下跑"
         )
     if any(kw in dl for kw in ("rate", "429", "quota", "limit", "overloaded", "529")):
-        return "⚠️ Claude 限额/过载,稍等片刻再试"
+        return f"⚠️ {label}限额/过载,稍等片刻再试"
     if detail:
         return f"⚠️ 出了点问题:{detail[:120]}"
     return "⚠️ 出了点问题,请重试"

@@ -55,6 +55,10 @@ def clear() -> None:
 class _CandidateFailed(Exception):
     """候选模型在尚未产出任何可见内容时就失败,允许外层换下一个候选。"""
 
+    def __init__(self, message: str, api_status: int | None = None):
+        super().__init__(message)
+        self.api_status = api_status
+
 
 def _model_candidates(chosen_model: str | None) -> list[str]:
     """按优先级构造候选模型列表:显式选择/全局默认 → 第三方兜底(仅当主选是官方时)。"""
@@ -90,7 +94,10 @@ async def _candidate_stream(
         ):
             if isinstance(ev, Done):
                 if ev.reply.is_error and not emitted:
-                    raise _CandidateFailed(ev.reply.error or f"模型 {model} 返回错误")
+                    raise _CandidateFailed(
+                        ev.reply.error or f"模型 {model} 返回错误",
+                        ev.reply.api_error_status,
+                    )
                 if buffer:
                     for bev in buffer:
                         yield bev
@@ -131,7 +138,10 @@ async def run_turn(
     history = load_history()
     resume_sid = get_resume()
     last_error = ""
+    last_model = ""
+    last_status: int | None = None
     for idx, cand in enumerate(_model_candidates(model)):
+        last_model = cand
         try:
             async for ev in _candidate_stream(
                 history, prompt_text, cand,
@@ -142,9 +152,10 @@ async def run_turn(
             return
         except _CandidateFailed as exc:
             last_error = str(exc)
+            last_status = exc.api_status
     yield Done(
         AgentReply(
-            text=describe_llm_error(None, last_error)
+            text=describe_llm_error(last_status, last_error, last_model)
             if last_error
             else "所有可用模型都失败,请检查供应商配置。",
             tool_calls=[],

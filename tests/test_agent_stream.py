@@ -295,6 +295,26 @@ def test_context_window_error_explains_recovery():
     assert "自动压缩" in text
 
 
+def test_llm_error_names_actual_upstream_provider():
+    from vococo.core.agent import describe_llm_error
+
+    # 第三方模型(含供应商前缀的选择 ID)要报自己的服务名,不能再写成 Claude
+    assert "OpenAI/Codex" in describe_llm_error(503, "", "gpt-6.2-sol")
+    assert "OpenAI/Codex" in describe_llm_error(529, "", "codex-gpt/gpt-6.2-sol")
+    assert "DeepSeek" in describe_llm_error(429, "", "deepseek-flash")
+    assert "Kimi" in describe_llm_error(500, "", "kimi-k3")
+    # 第三方中转的 Claude 选择 ID 要走「中转」,不能冒充官方
+    assert "cheapcoding-sonnet 中转服务" in describe_llm_error(
+        529, "", "cheapcoding-sonnet/claude-sonnet-5-5"
+    )
+    assert "官方" not in describe_llm_error(529, "", "claude-relay/claude-sonnet-5-5")
+    # 没传模型(或官方模型)时沿用 Claude 官方文案
+    assert "Claude 官方服务" in describe_llm_error(503)
+    assert "Claude 官方服务" in describe_llm_error(503, "", "claude-sonnet-5-5")
+    # 未知供应商至少把模型名带出来,不能冒充 Claude
+    assert "some-model" in describe_llm_error(500, "", "some-model")
+
+
 # === _compact_threshold:大窗口模型不能被 CLI 的旧窗口认知提前压缩 ===
 
 
