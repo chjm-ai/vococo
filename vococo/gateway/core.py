@@ -458,7 +458,9 @@ async def _converse(
         from ..core.agent import describe_llm_error
 
         reply = _AR(
-            text=describe_llm_error(None, _err_msg), tool_calls=[], cost_usd=None,
+            text=describe_llm_error(
+                None, _err_msg, model or shared.chosen_model or config.MODEL
+            ), tool_calls=[], cost_usd=None,
             is_error=True, error=_err_msg,
         )
     elif reply is not None and reply.is_error:
@@ -468,7 +470,9 @@ async def _converse(
         # 也看不到已经做到哪一步。改成:有正文就接在后面附加说明,而不是覆盖掉。
         from ..core.agent import describe_llm_error
 
-        note = describe_llm_error(reply.api_error_status, reply.error)
+        note = describe_llm_error(
+            reply.api_error_status, reply.error, model or reply.model
+        )
         if agy_path and reply.text.strip():
             # 网页实时和历史有正文分段时不会用终态全文兜底。
             agy_error_footer = danger.redact_secrets(f"\n\n{note}")
