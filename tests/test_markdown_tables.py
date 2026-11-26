@@ -1,0 +1,98 @@
+"""用实际 Markdown 渲染器验证表格布局标记及换行边界。"""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+STATIC = Path(__file__).parents[1] / "vococo/gateway/adapters/web_static"
+
+
+def run_node(script, *args):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node.js")
+    result = subprocess.run([node, "-e", script, "--", *args], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def render(source):
+    core = (STATIC / "app-core.js").read_text(encoding="utf-8")
+    escape = next(line for line in core.splitlines() if line.startswith("const esc ="))
+    renderer = (STATIC / "markdown.js").read_text(encoding="utf-8").split("\ninitDocPreview();", 1)[0]
+    script = "\n".join(['const location={origin:"https://vococo.example"};', escape, renderer,
+                        'process.stdout.write(mdToHtml(process.argv[1]));'])
+    return run_node(script, source)
+
+
+def test_text_columns_keep_width_but_numeric_columns_stay_compact():
+    html = render("| 项目 | 数量 | 变化 |\n| --- | --- | --- |\n"
+                  "| 交付材料 | **1,024** | -12.5% |\n| 验收步骤 | — | `+3` |\n"
+                  "| 待定 | | 0 |\n| 汇总 | ￥０ | 1.2e6 |\n| 补充 | １２ | ¥-2 |")
+    assert 'class="md-table-scroll" role="region" aria-label="表格" tabindex="0"' in html
+    assert '<th class="md-table-text">项目</th><th>数量</th><th>变化</th>' in html
+    assert '<td><strong>1,024</strong></td><td>-12.5%</td>' in html
+    assert '<td>—</td><td><code>+3</code></td>' in html
+    assert '<td></td><td>0</td>' in html
+    assert '<td>￥０</td><td>1.2e6</td>' in html
+    assert '<td>１２</td><td>¥-2</td>' in html
+
+
+def test_only_long_multiline_cells_get_extra_width():
+    html = render("| 状态 | 说明 |\n| --- | --- |\n"
+                  "| 是<br>否 | 先确定负责人和交付时间<BR/>再记录可接受的替代方案<br />最后检查材料是否齐全 |")
+    assert '<td class="md-table-text">是<br>否</td>' in html
+    assert '<td class="md-table-text md-table-long">先确定负责人和交付时间<br>再记录可接受的替代方案<br>最后检查材料是否齐全</td>' in html
+
+
+def test_breaks_do_not_change_code_links_or_other_raw_html():
+    html = render('正文第一行\n正文<br>第二行\n\n| 内容 | 示例 |\n| --- | --- |\n'
+                  '| `保留<br>` [字面<br>链接](https://example.com) | '
+                  'https://example.com<br>继续 &lt;br&gt; \\<br> <br title="标签"> <em>保持字面</em> |')
+    assert '<p>正文第一行<br>正文&lt;br&gt;第二行</p>' in html
+    assert '<code>保留&lt;br&gt;</code>' in html
+    assert '>字面&lt;br&gt;链接</a>' in html
+    assert '>https://example.com</a><br>继续' in html
+    assert '&amp;lt;br&amp;gt;' in html
+    assert '\\&lt;br&gt;' in html
+    assert '&lt;br title=&quot;标签&quot;&gt; &lt;em&gt;保持字面&lt;/em&gt;' in html
+
+
+def test_breaks_inside_raw_html_attributes_and_comments_stay_literal():
+    html = render("| 内容 | 示例 |\n| --- | --- |\n"
+                  "| <span title=\"<br>\" data-note='<BR />'>原文</span> <!-- <br> --><br>下一行 | 保留 |")
+    assert '&lt;span title=&quot;&lt;br&gt;&quot; data-note=&#39;&lt;BR /&gt;&#39;&gt;原文&lt;/span&gt;' in html
+    assert '&lt;!-- &lt;br&gt; --&gt;<br>下一行' in html
+    assert html.count('<br>') == 1
+
+
+def test_streaming_list_table_restores_scroll_and_focus_after_dom_replacement():
+    old_html = render("- 明细\n  | 项目 | 数量 |\n  | --- | --- |\n  | 材料 | 1 |")
+    assert '<ul><li>明细<div class="md-table-scroll"' in old_html
+    preview = (STATIC / "preview.js").read_text(encoding="utf-8")
+    helpers = preview[preview.index("function markdownTableScrollState"):preview.index("// 流式正文")]
+    run_node(helpers + r'''
+const assert=require("node:assert/strict");
+const table=(header,scrollLeft)=>({
+  querySelector:()=>({textContent:header}), scrollLeft, isConnected:false,
+  focus(opts){assert.equal(opts.preventScroll,true); document.activeElement=this;},
+});
+const root=(listTables)=>({querySelectorAll:selector=>{
+  assert.equal(selector,".md-table-scroll"); return listTables;
+}});
+const current=table("项目 数量",38), next=table("项目 数量",0);
+const unchanged=table("保留表格",12), detachedCopy=table("保留表格",0);
+const oldOther=table("旧表格",23), unrelated=table("新表格",0);
+const document={activeElement:current};
+const state=markdownTableScrollState(root([current,unchanged,oldOther]),root([next,detachedCopy,unrelated]));
+next.isConnected=unrelated.isConnected=true;
+document.activeElement=null;
+restoreMarkdownTableScroll(state);
+assert.equal(document.activeElement,next);
+assert.equal(next.scrollLeft,38);
+assert.equal(unchanged.scrollLeft,12);
+assert.equal(detachedCopy.scrollLeft,0);
+assert.equal(unrelated.scrollLeft,0);
+''')

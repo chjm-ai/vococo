@@ -989,9 +989,14 @@
   .bubble pre.code code{background:none;padding:0;font-size:.86em;line-height:1.5;color:var(--code-fg);
     white-space:pre-wrap;word-break:break-word}
   .bubble blockquote{margin:.5em 0;padding:.2em .9em;border-left:3px solid var(--accent2);color:var(--dim)}
-  .bubble table{border-collapse:collapse;margin:.6em 0;width:100%;font-size:.92em;display:block;overflow-x:auto}
-  .bubble th,.bubble td{border:1px solid var(--line);padding:var(--sp-2) var(--sp-4);text-align:left}
-  .bubble th{background:var(--panel2);font-weight:600}
+  .md-table-scroll{max-width:100%;overflow-x:auto;overflow-wrap:anywhere;margin:var(--sp-3) 0}
+  .md-table-scroll:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .md-table-scroll > table{border-collapse:collapse;font-size:.92em;line-height:1.5}
+  .md-table-scroll th,.md-table-scroll td{border:1px solid var(--line);padding:var(--sp-2) var(--sp-3);text-align:left;vertical-align:top}
+  .md-table-scroll th{min-width:calc(2em + 2 * var(--sp-3));background:var(--panel2);font-weight:600}
+  .md-table-scroll .md-table-text{min-width:5em}
+  .md-table-scroll .md-table-long{min-width:15em}
+  .md-table-scroll td:not(.md-table-text){white-space:nowrap}
   .bubble a{word-break:break-all}
   .bubble img{max-width:100%;border-radius:var(--r-md)}
   .imgs{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
