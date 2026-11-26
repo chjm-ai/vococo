@@ -581,9 +581,30 @@ async function updateChatPreview(node){
     setPreviewStatus(state,state.closed?failure:"生成中，等待完整语法（保留上次预览）…",state.closed?"warning":"busy");
   }
 }
+function markdownTableScrollState(target,holder){
+  const state=[];
+  const next=holder.querySelectorAll(".md-table-scroll");
+  if(!next.length) return state;
+  target.querySelectorAll(".md-table-scroll").forEach((old,index)=>{
+    const table=next[index];
+    if(!table || old.querySelector("thead").textContent!==table.querySelector("thead").textContent) return;
+    const left=old.scrollLeft, focused=document.activeElement===old;
+    if(left || focused) state.push({table,left,focused});
+  });
+  return state;
+}
+function restoreMarkdownTableScroll(state){
+  for(const {table,left,focused} of state){
+    // 未改变的旧 DOM 会直接复用；只有新接入的表格才需要恢复状态。
+    if(!table.isConnected) continue;
+    if(focused) table.focus({preventScroll:true});
+    table.scrollLeft=left;
+  }
+}
 // 流式正文仍沿用原 Markdown 解析，只转移同序号预览节点，避免每帧销毁 iframe。
 function renderPreviewMarkdown(target, source, streaming=false){
   const holder=document.createElement("div"); holder.innerHTML=mdToHtml(source,streaming);
+  const tableScroll=markdownTableScrollState(target,holder);
   preserveLocalHtmlLinks(target,holder);
   const previous=[...target.querySelectorAll(".chat-preview")].filter(node=>!node.closest("[data-local-html]"));
   holder.querySelectorAll(".chat-preview").forEach((next,index)=>{
@@ -611,6 +632,7 @@ function renderPreviewMarkdown(target, source, streaming=false){
     if(child===cursor) cursor=cursor.nextSibling;
     else target.insertBefore(child,cursor);
   }
+  restoreMarkdownTableScroll(tableScroll);
   target.querySelectorAll(".chat-preview").forEach(setupChatPreview);
 }
 // 历史、文档分屏、后台消息均经过 mdToHtml；只处理新增的预览节点，不重扫整页。

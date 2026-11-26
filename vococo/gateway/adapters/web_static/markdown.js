@@ -39,7 +39,7 @@ function docLinkHtml(txt, target){
   // 的 <a> 不会触发 iOS 链接长按菜单,用户长按变成文字选中,可以正常拷贝路径文本。
   return '<a'+(isHttp?' href="'+target+'"':'')+' class="doclink" '+attr+(isHttp?' target="_blank" rel="noopener"':"")+'>'+ic("doc")+" "+txt+"</a>";
 }
-function inlineMd(t){
+function inlineMd(t, mode){
   t = esc(t);
   // 占位机制:markdown 链接、反引号代码 两类都先抠出来存进 parts、原地留一个不会被后面
   // 的正则误伤的占位符,等其余处理(粗体/斜体/裸链接/裸路径)跑完再统一还原。反引号也要
@@ -81,8 +81,15 @@ function inlineMd(t){
   // 这种孤零零的文件名也会被当成链接,误伤太多)。
   t = t.replace(/(^|[\s(])((?:~\/|\.{1,2}\/|\/)[^\s<>()`"'&]+\.(?:md|markdown|txt|html?|pdf|csv|json|log|ya?ml|py|jsx?|tsx?|sh|css|xml)|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\/[^\s<>()`"'&]+\.(?:md|markdown|txt|html?|pdf|csv|json|log|ya?ml|py|jsx?|tsx?|sh|css|xml))/g,
     (m,pre,p)=>pre+docLinkHtml(p,p));
+  // 链接和代码仍在占位符里，只还原表格里的无属性换行。
+  if(mode==="table") t = tableLineBreaks(t);
   t = t.replace(/\u0000(\d+)\u0000/g,(m,i)=>parts[+i]);   // 还原 markdown 链接 / 反引号代码
   return t;
+}
+function tableLineBreaks(text){
+  // 先按完整的已转义标签匹配，避免把引号属性或注释里的 <br> 当成换行。
+  const tag=/&lt;!--.*?--&gt;|\\?&lt;\/?[a-z][\w:-]*(?=[ \t/]|&gt;)(?:&quot;(?:(?!&quot;).)*&quot;|&#39;(?:(?!&#39;).)*&#39;|(?!&lt;|&gt;|&quot;|&#39;).)*&gt;/gi;
+  return text.replace(tag,raw=>/^&lt;br[ \t]*\/?&gt;$/i.test(raw)?"<br>":raw);
 }
 function fencedMarkdown(src, codes, streaming){
   const lines=src.split("\n"), output=[];
@@ -140,6 +147,25 @@ function renderList(lines, index, codes){
   const start=first.tag==="ol"&&first.start!==1?' start="'+first.start+'"':"";
   return {html:"<"+first.tag+start+">"+html+"</"+first.tag+">", next:i};
 }
+function renderMdTable(head, rows){
+  const numeric=/^(?:[-–—]|[+−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?%?)$/i;
+  const textColumns=head.map((_,k)=>rows.some(row=>{
+    const text=(row[k]||"").replace(/^(\*\*|\*|`)(.+)\1$/,"$2").trim().normalize("NFKC");
+    const value=text.replace(/^([+−-]?)\s*[$¥€£]\s*/,"$1");
+    return text!=="" && !numeric.test(value);
+  }));
+  const cell=(tag,text,k)=>{
+    const html=inlineMd(text,"table");
+    // 列表式长内容要有足够的阅读宽度；「是<br>否」之类的短项不用额外撑开。
+    const wide=tag==="td" && text.length>=32 && html.includes("<br>");
+    const size=wide ? "md-table-text md-table-long" : textColumns[k] ? "md-table-text" : "";
+    return "<"+tag+(size?' class="'+size+'"':"")+">"+html+"</"+tag+">";
+  };
+  const header=head.map((text,k)=>cell("th",text,k)).join("");
+  const body=rows.map(row=>"<tr>"+head.map((_,k)=>cell("td",row[k]||"",k)).join("")+"</tr>").join("");
+  return '<div class="md-table-scroll" role="region" aria-label="表格" tabindex="0"><table><thead><tr>'+header+
+    '</tr></thead><tbody>'+body+'</tbody></table></div>';
+}
 function mdToHtml(src, streaming=false, listCodes=null){
   src = (src||"").replace(/\r\n/g,"\n");
   const codes=listCodes||[];
@@ -161,9 +187,7 @@ function mdToHtml(src, streaming=false, listCodes=null){
       const cells=r=>r.replace(/^\s*\|/,"").replace(/\|\s*$/,"").split("|").map(c=>c.trim());
       const head=cells(ln); i+=2; const rows=[];
       while(i<L.length && L[i].includes("|") && L[i].trim()){ rows.push(cells(L[i])); i++; }
-      let t="<table><thead><tr>"+head.map(h=>"<th>"+inlineMd(h)+"</th>").join("")+"</tr></thead><tbody>";
-      for(const r of rows){ t+="<tr>"+head.map((_,k)=>"<td>"+inlineMd(r[k]||"")+"</td>").join("")+"</tr>"; }
-      out+=t+"</tbody></table>"; continue;
+      out+=renderMdTable(head,rows); continue;
     }
     if(m=ln.match(/^\s*>\s?(.*)$/)){ flush(); const q=[]; while(i<L.length&&(m=L[i].match(/^\s*>\s?(.*)$/))){ q.push(m[1]); i++; } out+="<blockquote>"+q.map(inlineMd).join("<br>")+"</blockquote>"; continue; }
     if(listMarker(ln)){
