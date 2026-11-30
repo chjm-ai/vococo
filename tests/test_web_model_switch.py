@@ -41,7 +41,7 @@ const nextOrchestrator=["agy-native:gemini-pro-orchestrator-other", "Orchestrato
 const apiModel=["deepseek-flash", "DeepSeek Flash", "api"];
 const S={surface:"chat", model:hidden[0][0], models:{choices:[...hidden, variant, agy, nextOrchestrator, apiModel]}};
 const pop={querySelector:()=>null, querySelectorAll:()=>[]};
-const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, startQuotaResetClock=()=>{}, bindAgyQuota=()=>{};
+const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, startQuotaResetClock=()=>{}, hideUsageTip=()=>{};
 let quotaChoices;
 const loadModelQuotas=choices=>{ quotaChoices=choices; };
 const renders=([id])=>pop.innerHTML.includes('data-m="'+id+'"');
@@ -51,7 +51,8 @@ for (const model of [agy, nextOrchestrator, apiModel]) assert.ok(renders(model))
 assert.equal(modelShort(curModel()),hidden[0][1],"已有会话仍显示当前模型名");
 S.models.choices=[...hidden, apiModel];
 renderModelPop();
-assert.ok(renders(["agy-native"]),"隐藏全部 AGY 模型不影响额度入口");
+assert.match(pop.innerHTML,/Antigravity<\/span><span class="mgmeta"><span class="mreset" data-m="agy-native"><\/span><button class="mring" data-m="agy-native"/,
+  "即使隐藏全部 AGY 模型，也要保留与 GPT 同样的重置时间和额度圆环");
 assert.deepEqual(quotaChoices,[...hidden, apiModel]);
 S.surface="call";
 renderModelPop();
@@ -60,20 +61,20 @@ assert.deepEqual(quotaChoices,[apiModel]);
 ''')
 
 
-def test_agy_quota_loads_on_expand_and_displays_official_groups():
+def test_agy_quota_draws_ring_and_preserves_official_details():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("async function loadUsage("):page.index("function metaRow(")]
     _run_node(source, r'''
 const assert=require("node:assert/strict");
-const quotaCache={}, quotaGroupData={}, esc=x=>x;
-const QUOTA_GROUPS=["agy-native"];
-let now=1800000000000, calls=0, agyQuotaRequest=null;
+const model="agy-native", choices=[["agy-native:gemini","Gemini",model]];
+const quotaCache={}, quotaGroupData={}, QUOTA_GROUPS=[model], QUOTA_ARC=50.27, esc=x=>x;
+let now=1800000000000, calls=0, agyQuotaRequest=null, visibleTip;
 startQuotaResetClock=()=>{};
 Date.now=()=>now;
-const limit={label:"5 小时", remaining_fraction:0.25, resets_at:now/1000+10};
-const weekly={label:"每周", remaining_fraction:0.8, resets_at:now/1000+7200};
-const data={provider:"agy", groups:[{name:"Gemini Models", limits:[limit,weekly]},
-  {name:"Claude and GPT models", limits:[weekly]}], expires_at:now/1000+86400};
+const limit={label:"5 小时", utilization:0.75, remaining_fraction:0.25, resets_at:now/1000+10};
+const weekly={label:"每周", utilization:0.20, remaining_fraction:0.8, resets_at:now/1000+7200};
+const data={provider:"agy", primary_limit:limit, groups:[{name:"Gemini Models", limits:[limit,weekly]},
+  {name:"Claude and GPT models", limits:[{...weekly,resets_at:null}]}], fetched_at:now/1000, expires_at:now/1000+86400};
 let reply={status:200, body:data};
 const api=async(path,opts,behavior)=>{
   assert.equal(path,"/api/usage?model=agy-native");
@@ -82,42 +83,40 @@ const api=async(path,opts,behavior)=>{
   const {status,body}=reply;
   return {ok:status===200, status, json:async()=>body};
 };
-function quotaDetails(){
-  const body={};
-  const details={body,open:false, isConnected:true, querySelector:()=>body, addEventListener:(type,fn)=>{
-    assert.equal(type,"toggle"); details.toggle=fn;
-  }};
-  bindAgyQuota(details);
-  return details;
-}
+const arc={style:{}, setAttribute(key,value){ this[key]=value; }}, tip={};
+const ring={dataset:{m:model}, querySelector:selector=>selector===".qa"?arc:tip};
+const reset={dataset:{m:model}};
+const pop={hidden:false, querySelectorAll:selector=>selector===".mring"?[ring]:[reset]};
+const $=()=>pop, usageTipRing=ring, showUsageTip=()=>{ visibleTip=tip.innerHTML; };
 (async()=>{
-  const first=quotaDetails();
-  loadModelQuotas([["agy-native:gemini", "Gemini", "agy-native"]]);
-  await first.toggle();
-  assert.equal(calls,0);
-  first.open=true;
-  const pending=first.toggle();
-  assert.equal(first.body.textContent,"查询中…");
-  first.isConnected=false;
-  const details=quotaDetails(), body=details.body;
-  details.open=true;
-  await Promise.all([pending,details.toggle(),details.toggle()]);
-  assert.equal(calls,1,"重开模型菜单也复用进行中的请求");
-  assert.equal(first.body.innerHTML,undefined,"不更新已卸载的面板");
-  assert.match(body.innerHTML,/Gemini Models.*5 小时.*剩 25\.0%.*重置.*每周.*剩 80\.0%.*Claude and GPT models/);
+  loadModelQuotas(choices);
+  loadModelQuotas(choices);
+  await agyQuotaRequest;
+  assert.equal(calls,1,"模型菜单重绘复用进行中的请求");
+  assert.match(reset.textContent,/重置/);
+  assert.equal(ring.dataset.state,"ok");
+  assert.equal(+arc["stroke-dashoffset"],QUOTA_ARC*0.25,"环形弧长和 GPT 一样表示已用比例");
+  assert.match(visibleTip,/已用最多.*75\.0%.*官方 CLI · 查询于.*Gemini Models.*5 小时.*剩 25\.0%.*重置.*每周.*剩 80\.0%.*Claude and GPT models.*重置时间未知/);
   now+=10000;
-  assert.match(renderAgyQuota(data),/5 小时.*待更新.*每周.*剩 80\.0%/);
-  assert.doesNotMatch(renderAgyQuota(data),/25\.0%/);
-  const stale={...data,stale:true};
-  assert.match(renderAgyQuota(stale),/上次记录.*剩 25\.0%/);
-  assert.equal(renderAgyQuota(stale,stale.expires_at*1000),"暂无近期额度");
+  applyUsageRow(model,data);
+  assert.equal(reset.textContent,"待更新");
+  assert.equal(arc.style.stroke,"var(--dim2)");
+  assert.match(visibleTip,/5 小时.*待更新.*每周.*剩 80\.0%/);
+  assert.doesNotMatch(visibleTip,/25\.0%/);
+  applyUsageRow(model,{...data,stale:true,refresh_error:"官方 CLI 暂未返回额度"});
+  assert.equal(reset.textContent,"上次记录");
+  assert.match(visibleTip,/上次记录.*官方 CLI 暂未返回额度.*剩 25\.0%/);
+  now=data.expires_at*1000;
+  applyUsageRow(model,data);
+  assert.match(visibleTip,/暂无近期额度/);
   reply={status:502, body:{provider:"agy", error:"官方 CLI 提示：当前地区不支持 Antigravity"}};
-  details.open=false;
-  await details.toggle();
-  details.open=true;
-  await details.toggle();
-  assert.equal(calls,2,"展开时向服务端取数，不再在浏览器另存一份缓存");
-  assert.equal(body.innerHTML,reply.body.error);
+  loadModelQuotas(choices);
+  assert.ok(!(model in quotaGroupData),"旧快照不能覆盖新查询的加载态");
+  await agyQuotaRequest;
+  assert.equal(calls,2,"后续打开时由服务端提供缓存");
+  assert.equal(reset.textContent,"额度未获取");
+  assert.match(visibleTip,/当前地区不支持 Antigravity/);
+  assert.doesNotMatch(visibleTip,/%/);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 ''')
 

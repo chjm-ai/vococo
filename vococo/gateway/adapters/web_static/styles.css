@@ -1261,6 +1261,7 @@
      #modelPop 设了 overflow-y:auto 让长列表能滚动,会连带把 overflow-x 强制裁成非 visible,
      绝对定位的卡片一旦超出面板边界就被裁没,表现为 hover 出一片空白。 */
   .mqfloat{display:none;position:fixed;z-index:9999;width:220px;padding:var(--sp-4) var(--sp-4);background:var(--card);border:1px solid var(--line2);border-radius:var(--r-lg);box-shadow:var(--shadow);font-size:var(--fs-sm);color:var(--text);pointer-events:none}
+  .mqfloat.mqagy{max-width:calc(100dvw - var(--sp-5));max-height:calc(100dvh - var(--sp-5));overflow-y:auto;overscroll-behavior:contain;pointer-events:auto}
   .mqt .mqh{font-weight:600;margin-bottom:8px;font-size:var(--fs-md);color:var(--text)}
   .mqt .mqtag{font-size:var(--fs-sm);font-weight:500;color:var(--dim);background:var(--panel2);padding:1px var(--sp-2);border-radius:var(--r-md);vertical-align:middle}
   .mqt .mqrow{display:flex;justify-content:space-between;align-items:center;margin:4px 0}
@@ -1273,15 +1274,10 @@
   #modelPop .mgrouplabel .mgmeta{display:flex;align-items:center;gap:6px;flex-shrink:0}
   #modelPop .mreset{font-size:var(--fs-sm);color:var(--dim2);font-weight:400;white-space:nowrap}
   #modelPop .mgrouplabel .mreset{max-width:13ch;overflow:hidden;text-overflow:ellipsis}
-  #modelPop .agy-quota summary{list-style:none;cursor:pointer;border-radius:var(--r-sm)}
-  #modelPop .agy-quota summary::-webkit-details-marker{display:none}
-  #modelPop .agy-quota summary:hover{background:var(--panel2)}
-  #modelPop .agy-quota summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
-  #modelPop .agy-quota[open] .chev{transform:translateY(-1px) rotate(45deg)}
-  #modelPop .agy-quota-body{padding:var(--sp-2) var(--sp-4);font-size:var(--fs-sm);color:var(--dim);line-height:1.6}
-  #modelPop .agy-quota-body b{color:var(--text);font-weight:600}
-  #modelPop .agy-quota-group+.agy-quota-group{margin-top:var(--sp-2)}
-  #modelPop .agy-quota-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:var(--sp-2);align-items:baseline}
+  #modelPop button.mring{padding:0;border-radius:var(--r-pill)}
+  #modelPop button.mring:focus-visible{outline:2px solid var(--focus-ring)}
+  .mqt .agy-quota-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:var(--sp-2);align-items:baseline}
+  .mqt .agy-quota-row span:last-child{color:var(--dim);white-space:nowrap}
   #modelPop .agy-cli-row{display:flex;align-items:center;gap:var(--sp-1);padding-inline-end:var(--sp-4)}
   #modelPop .agy-cli-row .mi{flex:1;min-width:0}
   #modelPop .agy-cli-row .mgmeta{display:flex;align-items:center;gap:var(--sp-2);flex-shrink:0}
