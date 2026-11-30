@@ -1,7 +1,9 @@
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,8 @@ async def test_auth_and_current_agent_scope(isolated, monkeypatch):
     scoped.mkdir()
     (scoped / 'SKILL.md').write_text('skill')
     (scoped / 'helper.py').write_text('helper')
+    (scoped / 'data/templates').mkdir(parents=True)
+    (scoped / 'data/templates/style.json').write_text('{"tokens": {"space": 2}}')
     unsafe = isolated / 'skills' / 'unsafe-config'
     unsafe.mkdir()
     (unsafe / 'SKILL.md').write_text('requires local configuration')
@@ -46,10 +50,15 @@ async def test_auth_and_current_agent_scope(isolated, monkeypatch):
     (ppt / 'references').mkdir(parents=True)
     (ppt / 'SKILL.md').write_text('---\nname: webppt-maker\ndescription: 制作完整 PPT。\n---\nPPT 技能正文')
     (ppt / 'references/outline.md').write_text('大纲方法')
-    (ppt / 'references/pptx-export.md').write_text('未交接的导出方法')
-    (ppt / 'uv.lock').write_text('未交接的依赖')
-    (ppt / 'logo.png').write_bytes(b'\x89PNG')
-    (ppt / 'export.py').write_text('仅留本机的脚本')
+    (ppt / 'references/pptx-export.md').write_text('导出方法')
+    (ppt / 'uv.lock').write_text('version = 1')
+    (ppt / 'logo.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+    (ppt / 'export.py').write_text('导出脚本')
+    (ppt / 'export.py').chmod(0o755)
+    (ppt / 'data/templates/acme').mkdir(parents=True)
+    (ppt / 'data/templates/acme/logo.png').write_bytes(b'private-template')
+    (ppt / '.venv').mkdir()
+    (ppt / '.venv/settings.json').write_text('不交接的运行环境')
     own = config.AI_BRAIN_DIR / 'memory' / 'project'
     own.mkdir(parents=True)
     (config.AI_BRAIN_DIR / 'MEMORY.md').write_text('private-preamble\n## 允许\nshared-marker\n## 不允许\nprivate-marker\n')
@@ -86,7 +95,8 @@ async def test_auth_and_current_agent_scope(isolated, monkeypatch):
     assert (data['global_agent_id'], data['agent_id']) == ('general', 'abc123')
     assert data['native_skills'] == ['has-helper', 'standalone', 'webppt-maker']
     assert data['unmapped_skills'] == ['not-found', 'unsafe-config']
-    assert '仅支持' in next(item['description'] for item in data['skills'] if item['name'] == 'webppt-maker')
+    assert 'config.json' in data['unmapped_skill_reasons']['unsafe-config']
+    assert next(item['description'] for item in data['skills'] if item['name'] == 'webppt-maker') == '制作完整 PPT。'
     assert data['unmapped_vococo_mcp'] == ['api']
     w = Path(data['workspace'])
     assert w.stat().st_mode & 0o777 == 0o700
@@ -95,11 +105,15 @@ async def test_auth_and_current_agent_scope(isolated, monkeypatch):
     assert (w / 'context/PROJECT-RULES.md').read_text() == 'project-rule'
     assert 'DO-NOT-COPY' not in str(data) and not list(w.rglob('.env'))
     assert (w / '.agents/skills/has-helper/helper.py').read_text() == 'helper'
+    assert (w / '.agents/skills/has-helper/data/templates/style.json').is_file()
+    assert data['excluded_skill_resources'] == {'webppt-maker': ['data/templates']}
     ppt_snapshot = w / '.agents/skills/webppt-maker'
-    assert {path.name for path in ppt_snapshot.iterdir()} == {'SKILL.md'}
-    ppt_text = (ppt_snapshot / 'SKILL.md').read_text()
-    assert '大纲方法' in ppt_text and 'PPTX 导出未交接' in ppt_text
-    assert 'PPT 技能正文' not in ppt_text and '未交接的导出方法' not in ppt_text
+    assert (ppt_snapshot / 'SKILL.md').read_bytes() == (ppt / 'SKILL.md').read_bytes()
+    assert (ppt_snapshot / 'references/pptx-export.md').read_text() == '导出方法'
+    assert (ppt_snapshot / 'logo.png').read_bytes() == (ppt / 'logo.png').read_bytes()
+    assert (ppt_snapshot / 'uv.lock').read_bytes() == (ppt / 'uv.lock').read_bytes()
+    assert (ppt_snapshot / 'export.py').stat().st_mode & 0o777 == 0o700
+    assert not any((ppt_snapshot / name).exists() for name in ('data/templates', '.venv'))
     memory = (w / 'context/MEMORY.md').read_text()
     assert 'shared-marker' in memory and 'private-marker' not in memory and 'private-preamble' not in memory
     link = own.with_name('another-project')
@@ -108,35 +122,49 @@ async def test_auth_and_current_agent_scope(isolated, monkeypatch):
     assert (w / 'context/AGENT-MEMORY.md').read_text() == 'own-marker'
     assert list(json.loads((w / '.agents/mcp_config.json').read_text())['mcpServers']) == data['local_mcp']
 
-    (ppt_snapshot / 'export.py').write_text('旧快照的导出脚本')
+    outside = isolated / 'do-not-overwrite'
+    outside.write_text('外部文件不应被刷新覆盖')
+    (ppt_snapshot / 'stray.py').symlink_to(outside)
     (ppt / 'references/outline.md').write_text('更新后的大纲方法')
     agy_handoff.prepare_into(w, 'session:qa')
-    assert {path.name for path in ppt_snapshot.iterdir()} == {'SKILL.md'}
-    assert '更新后的大纲方法' in (ppt_snapshot / 'SKILL.md').read_text()
+    assert not (ppt_snapshot / 'stray.py').is_symlink()
+    assert outside.read_text() == '外部文件不应被刷新覆盖'
+    assert '更新后的大纲方法' in (ppt_snapshot / 'references/outline.md').read_text()
+    assert (ppt_snapshot / 'export.py').read_text() == '导出脚本'
 
 
-@pytest.mark.parametrize('invalid', ['missing', 'linked-file', 'linked-directory', 'sensitive', 'view-too-large'])
-def test_webppt_outline_rejects_unshareable_source(tmp_path, monkeypatch, invalid):
-    ppt = tmp_path / 'webppt-maker'
-    ppt.mkdir()
-    (ppt / 'SKILL.md').write_text('技能正文')
-    refs = ppt / 'references'
+@pytest.mark.parametrize(('invalid', 'reason'), [
+    ('missing', '缺少有效'), ('linked-file', '链接'), ('linked-directory', '链接'), ('hard-link', '普通文件'),
+    ('sensitive', '疑似凭据'), ('too-large', '大小限制'), ('unsupported', '不支持的文件类型'),
+])
+def test_skill_bundle_rejects_incomplete_or_unshareable_source(tmp_path, monkeypatch, invalid, reason):
+    skill = tmp_path / 'presentation'
+    skill.mkdir()
+    if invalid != 'missing':
+        (skill / 'SKILL.md').write_text('技能正文')
+    refs = skill / 'references'
     outside = tmp_path / 'outside'
     outside.mkdir()
-    (outside / 'outline.md').write_text('不可从链接读取的内容')
+    resource = outside / 'outline.md'
+    resource.write_text('不可从链接读取的内容')
     if invalid == 'linked-directory':
         refs.symlink_to(outside, target_is_directory=True)
     else:
         refs.mkdir()
         outline = refs / 'outline.md'
         if invalid == 'linked-file':
-            outline.symlink_to(outside / 'outline.md')
+            outline.symlink_to(resource)
+        elif invalid == 'hard-link':
+            os.link(resource, outline)
         elif invalid == 'sensitive':
             outline.write_text('-----BEGIN PRIVATE KEY-----\n测试内容')
-        elif invalid == 'view-too-large':
-            outline.write_text('a' * agy_handoff._MAX_FILE)
+        elif invalid == 'too-large':
+            outline.write_bytes(b'a' * (agy_handoff._MAX_SKILL_FILE + 1))
+        elif invalid == 'unsupported':
+            (refs / 'asset.zip').write_bytes(b'not explicitly supported')
     monkeypatch.setattr(settings_store, '_SKILLS_DIR', tmp_path)
-    assert agy_handoff._portable_skills(['webppt-maker']) == ({}, [])
+    docs, names, errors = agy_handoff._portable_skills(['presentation'])
+    assert docs == {} and names == [] and reason in errors['presentation']
 
 
 def test_prepare_into_refreshes_context_and_hides_removed_skills(tmp_path, monkeypatch):
@@ -149,8 +177,8 @@ def test_prepare_into_refreshes_context_and_hides_removed_skills(tmp_path, monke
     (workspace / '.agents/skills/removed/SKILL.md').write_text('旧技能')
     (workspace / 'context').mkdir()
     (workspace / 'context/MEMORY.md').write_text('旧记忆')
-    docs = {'.agents/skills/current/SKILL.md':
-            '---\nname: current\ndescription: 当前技能。\n---\n正文'}
+    docs = {'.agents/skills/current/SKILL.md': agy_handoff._SkillFile(
+        '---\nname: current\ndescription: 当前技能。\n---\n正文'.encode(), False)}
     meta = {'agent_id': 'abc123', 'global_agent_id': 'general', 'native_skills': ['current'],
             'unmapped_skills': [], 'unmapped_vococo_mcp': [], 'memory_files': []}
     monkeypatch.setattr(agy_handoff, '_context',
@@ -165,6 +193,62 @@ def test_prepare_into_refreshes_context_and_hides_removed_skills(tmp_path, monke
     config = json.loads((workspace / '.agents/mcp_config.json').read_text())
     assert next(iter(config['mcpServers'])).startswith('vococo-context-')
     assert (workspace / 'context/cli-settings.json').is_file()
+
+
+@pytest.mark.parametrize(('name', 'config_text'), [
+    ('settings.json', r'{"auth":{"token":"fixture"}}'),
+    ('settings.toml', '[auth]\nrefresh_token = "fixture"'),
+])
+def test_skill_config_credential_keys_are_not_shared(tmp_path, monkeypatch, name, config_text):
+    skill = tmp_path / 'example'
+    skill.mkdir()
+    (skill / 'SKILL.md').write_text('技能正文')
+    (skill / name).write_text(config_text)
+    monkeypatch.setattr(settings_store, '_SKILLS_DIR', tmp_path)
+    docs, names, errors = agy_handoff._portable_skills(['example', 'other_skill'])
+    assert docs == {} and names == []
+    assert '凭据字段' in errors['example'] and 'fixture' not in str(errors)
+    assert '目录名' in errors['other_skill']
+
+
+@pytest.mark.anyio
+async def test_cancelled_handoff_waits_until_old_refresh_stops_writing():
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release, finished = threading.Event(), threading.Event()
+
+    def refresh():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(3)
+        finished.set()
+
+    task = asyncio.create_task(agy_trial._prepare_handoff(refresh))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    assert finished.is_set()
+
+
+@pytest.mark.parametrize('relative', ['.agents', '.agents/skills'])
+def test_skill_refresh_refuses_linked_snapshot_root(tmp_path, relative):
+    workspace = tmp_path / 'workspace'
+    link = workspace / relative
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / 'other-agent'
+    outside.mkdir()
+    secret = outside / 'SKILL.md'
+    secret.write_text('另一个工作区的文件')
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        agy_handoff._write_skills(workspace, {'example/SKILL.md': agy_handoff._SkillFile(b'new', False)})
+    assert list(outside.iterdir()) == [secret]
+    assert secret.read_text() == '另一个工作区的文件'
 
 
 @pytest.mark.anyio

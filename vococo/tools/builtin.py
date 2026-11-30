@@ -2126,10 +2126,10 @@ async def publish_website(args: dict) -> dict:
     try:
         published = await publishing.publish(args)
     except Exception as exc:
-        return _ok(f"发布未完成：{exc}")
+        return _ok(f"发布未完成：{exc}") | {"isError": True}
     if published["activation"] != "succeeded":
         text = "激活结果未知；可能已部署，先核对回执与备份，不要重新发布。" if published["activation"] == "unknown" else "发布未完成。"
-        return _library_result(text, published)
+        return _library_result(text, published) | {"isError": True}
     registration = {key: published[key] for key in ("url", "source_key", "metadata", "event_key")}
     registration.update(title=args.get("title", ""), **_library_context())
     from ..memory import library

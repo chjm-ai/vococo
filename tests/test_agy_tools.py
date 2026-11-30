@@ -69,6 +69,60 @@ async def test_builtin_mcp_is_turn_scoped_and_preserves_approval(isolated, monke
 
 
 @pytest.mark.anyio
+async def test_publish_only_accepts_turn_workspace_and_keeps_actual_approval(isolated, monkeypatch):
+    import os
+
+    from vococo.gateway import settings_store
+
+    work = isolated / 'workspace'
+    deck = work / 'deck'
+    outside = isolated / 'outside'
+    hardlink = work / 'hardlink'
+    for folder in (deck, outside, work / 'context'):
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<p>虚构演示</p>')
+    (work / 'link').symlink_to(outside, target_is_directory=True)
+    hardlink.mkdir()
+    os.link(outside / 'index.html', hardlink / 'index.html')
+    approvals = []
+
+    async def deny(reason, detail):
+        approvals.append((reason, detail))
+        return False
+
+    monkeypatch.setattr(danger, 'require_approval', deny)
+    monkeypatch.setattr(settings_store, 'vococo_enabled', lambda: True)
+    monkeypatch.setattr(agents, 'runtime_for_session', lambda _: {})
+    key = 'session:publish-test'
+    app = web.Application()
+    app.router.add_route('*', agy_tools.PATH, agy_tools.handle)
+    context = clarify.set_current(key, SimpleNamespace(platform='web'), key, 1)
+    try:
+        async with TestClient(TestServer(app)) as client, agy_tools.mount(key, 1, str(work.resolve())) as server:
+            headers = {item['name']: item['value'] for item in server['headers']}
+
+            async def publish(source):
+                response = await client.post(agy_tools.PATH, headers=headers, json={
+                    'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                        'name': 'publish_website', 'arguments': {'target': 'local', 'slug': 'synthetic-ppt',
+                            'type': 'static', 'title': '虚构演示', 'source_dir': str(source)},
+                    },
+                })
+                return (await response.json())['result']
+
+            for path in (outside, work / 'context', work / 'link', work / 'deck/../../outside'):
+                assert (await publish(path))['isError']
+            blocked = await publish(hardlink.resolve())
+            assert blocked['isError'] and '硬链接' in blocked['content'][0]['text']
+            assert not approvals
+            result = await publish(deck.resolve())
+            assert result['isError'] and '发布未获批准' in result['content'][0]['text']
+            assert len(approvals) == 1 and approvals[0][0].startswith('发布网站')
+    finally:
+        clarify.reset_current(context)
+
+
+@pytest.mark.anyio
 async def test_library_search_declares_only_nonempty_kinds_and_allows_omission(isolated, monkeypatch):
     monkeypatch.setattr(agents, "runtime_for_session", lambda _: {})
     app = web.Application()
