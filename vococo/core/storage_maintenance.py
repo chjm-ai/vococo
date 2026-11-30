@@ -112,9 +112,9 @@ def _previous(path: Path) -> dict:
     return previous
 
 
-def _write_report(path: Path, report: dict) -> None:
+def write_report(path: Path, report: dict) -> None:
     if path.is_symlink():
-        raise ValueError("存储回执路径异常")
+        raise ValueError("养护回执路径异常")
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
@@ -127,7 +127,7 @@ def _write_report(path: Path, report: dict) -> None:
 
 
 def maintain(data: Path, *, worktrees: list[Path] | None = None,
-             repositories: Path | None = None, now: float | None = None) -> dict:
+             repositories: Path | None = None, worktree_scan_ok: bool = True, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     if data.resolve() != data.absolute() or not data.is_dir():
         raise ValueError("数据目录路径异常")
@@ -140,6 +140,10 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
         except (OSError, ValueError):
             report["errors"].append(f"{kind}缓存回收失败；已保留未处理文件")
     for name, paths in _groups(data, worktrees or [], repositories).items():
+        if name == "工作树" and not worktree_scan_ok:
+            # 漏扫外部仓库的结果不能当成占用减少，也不能拿来做下次增长的基线。
+            report["errors"].append("工作树清单不完整，已跳过容量采样")
+            continue
         try:
             report["sizes"][name] = _measure(paths)
         except (OSError, ValueError):
@@ -149,5 +153,5 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
     if not samples or now - samples[-1]["at"] >= 20 * 3600:
         samples.append({"at": now, "sizes": report["sizes"]})
     report["samples"] = samples[-31:]
-    _write_report(report_path, report)
+    write_report(report_path, report)
     return report

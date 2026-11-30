@@ -5,7 +5,8 @@
 - 已确认保留、且不再变化的存量记入 data/development-diagnostics.json，不再每天要求拍板；
   存量累计新增 10 个才提醒，减少不报警，不逐个罗列（2026-11-15 上调阈值）。
 - 容量只在“增长速度偏快”或“磁盘剩余会因此吃紧”时报警，不因超过固定提醒线就报。
-- 问题消失、存量确认保留后，自动关闭对应旧提醒；未经确认不删除目录、分支或附件原件。
+- 持续异常首次提醒，之后每七天汇总；关键故障和工作树单日大幅增长不等周报。
+- 确认回收或占用明显下降只播报变化，不进铃铛；诊断不删除目录、分支或附件原件。
 """
 from __future__ import annotations
 
@@ -25,6 +26,10 @@ import time
 
 _MIB = 1048576
 _GIB = 1073741824
+_WEEK = 7 * 86400
+_RAPID_GROWTH = "工作树单日净增"
+_CLEANUP_FAILURE = "仓库巡检有"
+_STORAGE_FAILURE = "存储养护有"
 # 容量组拆开算：业务副本是否正常占用不该让工作树单独背锅。
 _CAPACITY_GROUPS = {"附件": ("附件",), "工作树": ("工作树", "业务副本")}
 _REASON_PREFIX = "机器诊断："
@@ -49,15 +54,15 @@ def readonly_database(path: Path):
 
 
 class Issues(list):
-    """异常清单；group 记来源分组，用于生成稳定的提醒分类，不参与文字输出。"""
+    """异常清单及本轮实际读到的采样；变化信息不作为异常入铃铛。"""
 
-    def __init__(self, items=()):
-        super().__init__(items)
-        self.groups: dict[str, str] = {}
-
-    def add(self, text: str, group: str) -> None:
-        self.append(text)
-        self.groups[text] = group
+    def __init__(self):
+        super().__init__()
+        self.failures: dict[str, set[str]] = {}
+        self.cleanup_receipt_at: float | None = None
+        self.releases: list[dict] = []
+        self.storage_at: float | None = None
+        self.worktree_change: tuple[float, int] | None = None
 
 
 def machine_issues(root: Path) -> list[str]:
@@ -156,19 +161,44 @@ def worktree_issues(root: Path, data: Path, max_worktrees: int) -> tuple[list[st
     return issues, facts
 
 
-def cleanup_issues(data: Path, now: float) -> tuple[list[str], list[str]]:
+def _failure_keys(values) -> set[str]:
+    # 原始路径和错误文案只用于识别新失败，不写入通知或状态文件。
+    return {hashlib.sha256(json.dumps(value).encode()).hexdigest() for value in values}
+
+
+def _cleanup_releases(report: dict, at: float) -> list[dict]:
+    if "releases" in report:
+        return [row for row in report["releases"] if isinstance(row, dict)
+                and type(row.get("at")) in (int, float) and at - _WEEK <= row["at"] <= at
+                and type(row.get("count")) is int and row["count"] > 0]
+    # 旧服务还未重启时只提供最近一次回执。
+    removed = [row.get("bytes") for row in report["results"] if row.get("removed") is True]
+    if not removed:
+        return []
+    size = sum(removed) if all(type(value) is int and value >= 0 for value in removed) else None
+    return [{"at": at, "count": len(removed), "bytes": size}]
+
+
+def cleanup_issues(data: Path, now: float, snapshot: Issues | None = None) -> tuple[list[str], list[str]]:
     path = data / "repository-cleanup.json"
     if not path.exists():
         return ["尚无每日仓库巡检回执，请核对服务版本和巡检是否启用"], []
     if path.is_symlink():
         raise ValueError("巡检回执路径异常")
     report = json.loads(path.read_text())
-    if now - float(report["at"]) > 2 * 86400:
+    at = float(report["at"])
+    if now - at > 2 * 86400:
         return ["每日仓库巡检回执已超过 48 小时未更新"], []
+    if not at <= now:
+        return ["每日仓库巡检回执时间异常"], []
     rows = report["results"]
-    failed = sum("失败" in row["reason"] for row in rows)
+    failed = [row for row in rows if "失败" in row["reason"]]
     legacy = [row for row in rows if row["reason"].startswith("旧存量仅列清单")]
-    issues = [f"仓库巡检有 {failed} 项检查失败，成果已保留"] if failed else []
+    issues = [f"{_CLEANUP_FAILURE} {len(failed)} 项检查失败，成果已保留"] if failed else []
+    if snapshot is not None:
+        snapshot.releases = _cleanup_releases(report, at)
+        snapshot.cleanup_receipt_at = at
+        snapshot.failures[_CLEANUP_FAILURE] = _failure_keys([row.get("path"), row["reason"]] for row in failed)
     facts = []
     if legacy:
         # 只报数量变化，不逐个列 ID；确认保留后不再每天要求拍板。
@@ -237,17 +267,36 @@ def _capacity_issues(report: dict, now: float, root: Path) -> list[str]:
     return issues
 
 
-def storage_issues(data: Path, now: float, root: Path | None = None) -> list[str]:
+def _worktree_daily_change(report: dict, at: float) -> tuple[float, int] | None:
+    group = _CAPACITY_GROUPS["工作树"]
+    sizes = report["sizes"]
+    if sizes.get("工作树") is None:
+        return None
+    members = tuple(name for name in group if sizes.get(name) is not None)
+    # 跳过漏采后跨多天的比较，也不混用包含或不包含业务副本的口径。
+    recent = [row for row in report.get("samples", []) if 20 * 3600 <= at - row["at"] <= 28 * 3600
+              and tuple(name for name in group if row["sizes"].get(name) is not None) == members]
+    if not recent:
+        return None
+    old = max(recent, key=lambda row: row["at"])
+    return old["at"], sum(sizes[name] - old["sizes"][name] for name in members)
+
+
+def storage_issues(data: Path, now: float, root: Path | None = None,
+                   snapshot: Issues | None = None) -> list[str]:
     path = data / "storage-maintenance.json"
     if not path.exists():
         return ["尚无每日存储养护回执，请核对服务版本和巡检是否启用"]
     if path.is_symlink():
         raise ValueError("存储回执路径异常")
     report = json.loads(path.read_text())
-    age = now - float(report["at"])
-    if not 0 <= age <= 2 * 86400:
+    at = float(report["at"])
+    if not 0 <= now - at <= 2 * 86400:
         return ["每日存储养护回执已过期或时间异常"]
     issues = _capacity_issues(report, now, root or data)
+    change = _worktree_daily_change(report, at)
+    if change and change[1] >= 2 * _GIB:
+        issues.insert(0, f"{_RAPID_GROWTH} {change[1] / _GIB:.2f} GiB；需人工审核")
     for label in ("恢复备份", "数据库", "日志", "提示词缓存", "视频预览"):
         size = report["sizes"].get(label)
         if size is None:
@@ -264,8 +313,12 @@ def storage_issues(data: Path, now: float, root: Path | None = None) -> list[str
                 start = time.strftime("%m-%d %H:%M", time.localtime(previous["at"]))
                 end = time.strftime("%m-%d %H:%M", time.localtime(sampled_at))
                 issues.append(f"{label}增长偏快：{start} 至 {end} 新增 {growth / _MIB:.0f} MiB；需人工审核")
-    if report.get("errors"):
-        issues.append(f"存储养护有 {len(report['errors'])} 项检查或回收失败；未处理内容已保留")
+    errors = report.get("errors", [])
+    if errors:
+        issues.append(f"{_STORAGE_FAILURE} {len(errors)} 项检查或回收失败；未处理内容已保留")
+    if snapshot is not None:
+        snapshot.storage_at, snapshot.worktree_change = at, change
+        snapshot.failures[_STORAGE_FAILURE] = _failure_keys(errors)
     return issues
 
 
@@ -341,81 +394,124 @@ def _compare(facts: list[str], previous: dict) -> list[str]:
 
 
 def diagnose(root: Path, data: Path, *, max_worktrees: int = 100,
-             state: dict | None = None) -> list[str]:
+             state: dict | None = None) -> Issues:
     now = time.time()
     if state is None:
         state = _load_state(data)
     issues = Issues()
-
-    def add_all(values, group: str) -> None:
-        for value in values:
-            issues.add(value, group)
 
     probes = {"机器状态": lambda: machine_issues(root),
               "运行心跳": lambda: heartbeat_issues(data, now),
               "任务状态": lambda: task_issues(data, now)}
     for label, probe in probes.items():
         try:
-            add_all(probe(), "异常")
+            issues.extend(probe())
         except Exception as exc:
             # 命令异常可能带配置/凭据，不输出 stderr 或异常原文。
-            issues.add(f"{label}检查失败：{type(exc).__name__}；未执行任何修复或删除", "异常")
+            issues.append(f"{label}检查失败：{type(exc).__name__}；未执行任何修复或删除")
     try:
         found, facts = worktree_issues(root, data, max_worktrees)
-        add_all(found, "异常")
-        add_all(_compare(facts, state.setdefault("worktrees", {})), "异常")
+        issues.extend(found + _compare(facts, state.setdefault("worktrees", {})))
     except Exception as exc:
-        issues.add(f"工作树检查失败：{type(exc).__name__}；未执行任何修复或删除", "异常")
+        issues.append(f"工作树检查失败：{type(exc).__name__}；未执行任何修复或删除")
     try:
-        found, facts = cleanup_issues(data, now)
-        add_all(found, "异常")
-        add_all(_compare(facts, state.setdefault("cleanup", {})), "异常")
+        found, facts = cleanup_issues(data, now, issues)
+        issues.extend(found + _compare(facts, state.setdefault("cleanup", {})))
     except Exception as exc:
-        issues.add(f"回收巡检检查失败：{type(exc).__name__}；未执行任何修复或删除", "异常")
+        issues.append(f"回收巡检检查失败：{type(exc).__name__}；未执行任何修复或删除")
     try:
-        add_all(storage_issues(data, now, root), "容量")
+        issues.extend(storage_issues(data, now, root, issues))
     except Exception as exc:
-        issues.add(f"存储养护检查失败：{type(exc).__name__}；未执行任何修复或删除", "异常")
+        issues.append(f"存储养护检查失败：{type(exc).__name__}；未执行任何修复或删除")
     return issues
 
 
-def render(issues: list[str]) -> str:
-    if not issues:
+def render(issues: list[str], updates: list[str] | None = None, *,
+           weekly: bool = False, closed: list[str] | None = None) -> str:
+    if not issues and not updates and not closed:
         return "##CRON_SIGNAL:0##"
-    return "\n".join(["运行机器 / 开发工作树诊断异常", *(f"- {issue}" for issue in issues),
-                      "同次巡检已汇总为一条通知；确需决定的已登记到铃铛，请人工确认。未经确认，不执行修复、删除或重启。",
-                      "##CRON_SIGNAL:1##"])
+    lines = ["运行机器 / 开发工作树诊断周汇总" if weekly else
+             "运行机器 / 开发工作树诊断异常" if issues else
+             "开发工作树占用变化" if updates else "巡检复查结果"]
+    lines.extend(f"- {line}" for line in [*issues, *(updates or [])])
+    if issues:
+        lines.append("请人工核对异常；未经确认，不执行修复、删除或重启。")
+    if closed:
+        lines.append("已自动关闭旧提醒：" + "、".join(closed))
+    return "\n".join([*lines, "##CRON_SIGNAL:1##"])
 
 
 def _keep_state(state: dict) -> dict:
     return {key: value for key, value in state.items() if key != "at"}
 
 
-def _new_output(issues: Issues, state: dict, sample_at: float | None, agent_id: str) -> tuple[list[str], dict]:
-    """只抑制同一归属和采样的重复推送，完整问题仍交给铃铛复核。"""
-    records = state.get("reported_growth_by_agent", {})
-    records = records if isinstance(records, dict) else {}
-    previous = records.get(agent_id, {})
-    if not isinstance(previous, dict) or not isinstance(previous.get("issues", []), list):
-        previous = {}
-    seen = set(previous.get("issues", [])) if sample_at is not None and previous.get("sample_at") == sample_at else set()
-    current = {issue for issue in issues if issues.groups.get(issue) == "容量" and "增长偏快" in issue}
-    output = [issue for issue in issues if issue not in current or issue not in seen]
-    records[agent_id] = {"sample_at": sample_at, "issues": sorted(seen | current)}
-    return output, records
+def _weekly_key(issue: str) -> str | None:
+    for prefix in (_CLEANUP_FAILURE, _STORAGE_FAILURE, "系统内存压力告警：级别 2", "开发工作树数量偏多"):
+        if issue.startswith(prefix):
+            return prefix
+    if issue.startswith("发现 ") and "无会话绑定的受管工作树" in issue:
+        return "无会话绑定的受管工作树"
+    heading = issue.split("：", 1)[0]
+    for suffix in ("增长偏快", "容量偏高", "占用较大"):
+        if heading.endswith(suffix):
+            return heading.replace("近七天增长偏快", "增长偏快")
+    return None
 
 
-def _storage_sample_at(data: Path) -> float | None:
-    path = data / "storage-maintenance.json"
-    if path.is_symlink() or not path.is_file():
-        return None
-    try:
-        return float(json.loads(path.read_text())["at"])
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+def _notification_lines(issues: Issues, record: dict, now: float) -> tuple[list[str], bool]:
+    keys = [_weekly_key(issue) for issue in issues]
+    active = {key for key in keys if key}
+    previous = set(record.get("weekly_keys", []))
+    last = record.get("weekly_at")
+    weekly = bool(active and last is not None and (now < last or now - last >= _WEEK))
+    old_failures = record.get("failures", {})
+    new_failures = {key for key, hashes in issues.failures.items() if hashes - set(old_failures.get(key, []))}
+    lines = []
+    for issue, key in zip(issues, keys):
+        if issue.startswith(_RAPID_GROWTH):
+            if issues.storage_at is not None and issues.storage_at > record.get("rapid_at", 0):
+                lines.append(issue)
+                record["rapid_at"] = issues.storage_at
+        elif not key or weekly or key not in previous or key in new_failures:
+            lines.append(issue)
+    record["weekly_keys"] = sorted(active)
+    if not active:
+        record.pop("weekly_at", None)
+    elif last is None or weekly:
+        record["weekly_at"] = now
+    record["failures"] = {**old_failures, **{key: sorted(hashes) for key, hashes in issues.failures.items()}}
+    return lines, weekly
 
 
-def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | None = None) -> list[str]:
+def _worktree_updates(issues: Issues, record: dict) -> list[str]:
+    last_cleanup = record.get("released_at", 0)
+    unseen = [row for row in issues.releases if row["at"] > last_cleanup]
+    updates = []
+    if unseen:
+        record["released_at"] = max(row["at"] for row in unseen)
+        count = sum(row["count"] for row in unseen)
+        sizes = [row.get("bytes") for row in unseen]
+        if len(unseen) == 1 and record["released_at"] == issues.cleanup_receipt_at:
+            line = f"本次清理 {count} 个工作树"
+        else:
+            line = f"补报回收记录：{len(unseen)} 轮共清理 {count} 个工作树"
+        if all(type(size) is int and size >= 0 for size in sizes):
+            line += f"，原占用约 {sum(sizes) / _GIB:.2f} GiB"
+        updates.append(line)
+    if issues.worktree_change is None or issues.storage_at is None:
+        return updates
+    start, change = issues.worktree_change
+    if change > -_GIB or issues.storage_at <= record.get("decline_at", 0):
+        return updates
+    record["decline_at"] = issues.storage_at
+    cleanup_times = [last_cleanup, *(row["at"] for row in issues.releases)]
+    if not any(start <= at <= issues.storage_at for at in cleanup_times):
+        updates.append(f"工作树占用较上次采样净减少 {-change / _GIB:.2f} GiB（未计作清理释放）")
+    return updates
+
+
+def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | None = None,
+              *, announce: bool = True) -> list[str]:
     """同次巡检只留一条提醒、只登记需要拍板的；问题消失后自动关闭旧提醒。"""
     now = time.time() if now is None else now
     state = _load_state(data)
@@ -429,18 +525,10 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
     open_rows = [row for row in notices.list_open(1000)
                  if row["kind"] == "decision" and row["reason"].startswith(_REASON_PREFIX)
                  and row["session_key"] == session_key]
+    keep = set()
     if issues:
-        reason = f"{_REASON_PREFIX}{_notice_detail(issues)}"
-        notices.add(session_key=session_key, kind="decision", status="expired", reason=reason,
-                    detail=reason,
-                    prompt=("每日诊断汇总发现：" + "\n".join(f"- {issue}" for issue in issues)
-                            + "\n尚未判断根因，未修改、删除或重启。建议先只读排查，再给出处理方案。"),
-                    options=["安排只读排查", "给出处理方案", "暂时观察"])
-        # 换了分类才新开提醒；旧分类同时关掉，铃铛始终只挂一条。
-        pending = [row for row in open_rows if row["session_key"] == session_key
-                   and row["reason"] == reason and row["status"] == "expired"]
+        keep = _sync_notice(notices, session_key, open_rows, issues, announce)
     else:
-        pending = []
         # 没异常但存量有变化：结果写进状态文件，不进铃铛（不需要拍板）。
         for row in open_rows:
             detail = row["prompt"].split("\n", 1)[1].split("\n尚未判断根因")[0] if "\n" in row["prompt"] else ""
@@ -450,15 +538,35 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
         state["changes"] = state.get("changes", [])[-30:]
         _save_state(data, _keep_state(state), now)
     # 本次仍存在的提醒保留；其余（含同会话旧分类、已解决分类）一律销账。
-    keep = {row["id"] for row in pending}
     closed = []
     for row in open_rows:
-        if row["id"] in keep or row["status"] == "pending":
-            continue  # 正在等的提问不替主人关
-        notices.set_status(row["id"], "dismissed",
-                           "每日复查确认已无该问题，自动关闭（" + time.strftime("%Y-%m-%d %H:%M", time.localtime(now)) + "）")
-        closed.append(row["reason"][len(_REASON_PREFIX):] or row["reason"])
+        if row["id"] in keep or row["status"] != "expired":
+            continue  # 正在处理的决定不替主人关
+        if notices.set_status(row["id"], "dismissed", "已按本轮巡检结果更新提醒", expected="expired"):
+            closed.append(row["reason"][len(_REASON_PREFIX):] or row["reason"])
     return closed
+
+
+def _sync_notice(notices, session_key: str, open_rows: list[dict], issues: list[str], announce: bool) -> set[str]:
+    detail = _notice_detail(issues)
+    reason = _REASON_PREFIX + detail
+    prompt = ("每日诊断汇总发现：" + "\n".join(f"- {issue}" for issue in issues)
+              + "\n尚未判断根因，未修改、删除或重启。建议先只读排查，再给出处理方案。")
+    exact = next((row for row in open_rows if row["reason"] == reason), None)
+    if exact:
+        notices.refresh_expired_decision(exact["id"], reason=reason, detail=reason, prompt=prompt)
+        return {exact["id"]}
+    if announce:
+        return {notices.add(session_key=session_key, kind="decision", status="expired", reason=reason,
+                            detail=reason, prompt=prompt, options=["安排只读排查", "给出处理方案", "暂时观察"])}
+    # 静默日不新开铃铛；原卡片还涉及活动问题时，原地去掉已恢复的项目。
+    active = set(detail.split("、"))
+    for row in open_rows:
+        old = row["reason"][len(_REASON_PREFIX):].split("、")
+        if row["status"] == "expired" and active.intersection(old):
+            notices.refresh_expired_decision(row["id"], reason=reason, detail=reason, prompt=prompt)
+            return {row["id"]}
+    return set()
 
 
 def _notice_detail(issues: list[str]) -> str:
@@ -492,30 +600,39 @@ def main() -> None:
         _run_diagnostics(args, root, data)
 
 
+def _notify(issues: Issues, root: Path, data: Path, agent: str, now: float) -> str:
+    state = _load_state(data)
+    records = state.get("notifications_by_agent", {})
+    if not isinstance(records, dict):
+        records = {}
+    record = records.get(agent, {})
+    if not isinstance(record, dict):
+        record = {}
+    updates = _worktree_updates(issues, record)
+    candidate = record.copy()
+    lines, weekly = _notification_lines(issues, candidate, now)
+    closed = []
+    try:
+        closed = reconcile(issues, agent, root, data, now, announce=bool(lines))
+        record = candidate
+    except Exception as exc:
+        lines.append(f"诊断通知登记失败：{type(exc).__name__}；请人工查看诊断结果")
+    records[agent] = record
+    state = _load_state(data)  # reconcile 可能已写入销账记录。
+    state["notifications_by_agent"] = records
+    _save_state(data, _keep_state(state), now)
+    return render(lines, updates, weekly=weekly, closed=closed)
+
+
 def _run_diagnostics(args, root: Path, data: Path) -> None:
     now = time.time()
     state = _load_state(data)
-    sample_before = _storage_sample_at(data)
     issues = diagnose(root, data, max_worktrees=args.max_worktrees, state=state)
     _save_state(data, _keep_state(state), now)
-    lines = list(issues)
-    closed = []
     if args.notify_agent:
-        try:
-            closed = reconcile(issues, args.notify_agent, root, data, now)
-            current_state = _load_state(data)
-            sample_at = _storage_sample_at(data)
-            if sample_at is not None and sample_at == sample_before:
-                lines, reported = _new_output(issues, current_state, sample_at, args.notify_agent)
-                current_state["reported_growth_by_agent"] = reported
-                _save_state(data, _keep_state(current_state), now)
-        except Exception as exc:
-            lines.append(f"诊断通知登记失败：{type(exc).__name__}；请人工查看诊断结果")
-    output = render(lines)
-    if closed:
-        output = output.replace("##CRON_SIGNAL:",
-                                "已自动关闭旧提醒：" + "、".join(closed) + "\n##CRON_SIGNAL:", 1)
-    print(output)
+        print(_notify(issues, root, data, args.notify_agent, now))
+    else:
+        print(render(issues, _worktree_updates(issues, {})))
 
 
 if __name__ == "__main__":

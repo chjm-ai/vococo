@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .. import config
 from ..memory import session_store
-from . import business_repositories as repositories, development_cleanup
+from . import business_repositories as repositories, development_cleanup, storage_maintenance
 from .repository_locks import lease, session_digest
 
 logger = logging.getLogger(__name__)
@@ -316,37 +316,78 @@ def _storage_worktrees(results: list[dict]) -> list[Path]:
     return paths
 
 
+def _release_summary(results: list[dict], at: float) -> list[dict]:
+    sizes = [row.get("bytes") for row in results if isinstance(row, dict) and row.get("removed") is True]
+    if not sizes:
+        return []
+    size = sum(sizes) if all(type(value) is int and value >= 0 for value in sizes) else None
+    return [{"at": at, "count": len(sizes), "bytes": size}]
+
+
+def _write_sweep_report(path: Path, results: list[dict], at: float) -> None:
+    previous = {}
+    if path.is_symlink():
+        raise ValueError("仓库巡检回执路径异常")
+    if path.is_file():
+        try:
+            previous = json.loads(path.read_text())
+            if not isinstance(previous, dict):
+                previous = {}
+        except (OSError, ValueError):
+            logger.warning("上轮仓库巡检回执无法读取，只保留本轮结果")
+    releases = previous.get("releases")
+    if not isinstance(releases, list):
+        old_at, old_results = previous.get("at"), previous.get("results")
+        releases = (_release_summary(old_results, old_at)
+                    if isinstance(old_results, list) and type(old_at) in (int, float) else [])
+    # 只保留短期回收统计，避免重启后的新一轮空回执覆盖未播报的回收。
+    releases = [row for row in releases if isinstance(row, dict) and isinstance(row.get("at"), (int, float))
+                and at - 7 * _DAY <= row["at"] < at]
+    storage_maintenance.write_report(path, {"at": at, "results": results,
+                                            "releases": releases + _release_summary(results, at)})
+
+
+async def _sweep_and_report() -> tuple[list[dict], bool]:
+    results = []
+    worktree_scan_ok = False
+    try:
+        results = await sweep()
+        development = await development_cleanup.sweep()
+        results.extend(development)
+        worktree_scan_ok = not any(not row["path"] and "失败" in row["reason"] for row in development)
+        from .repository_recovery import pending_retirements
+
+        known = {row["recovery_path"] for row in results if row.get("recovery_path")}
+        results.extend(row for row in await asyncio.to_thread(pending_retirements)
+                       if row.get("recovery_path") not in known)
+    except Exception as exc:
+        logger.exception("仓库巡检失败，已保留未处理文件")
+        results.append({"path": "", "removed": False, "reason": f"仓库巡检失败：{type(exc).__name__}"})
+    try:
+        _write_sweep_report(config.DATA_DIR / "repository-cleanup.json", results, time.time())
+    except (OSError, ValueError):
+        logger.exception("仓库巡检回执写入失败")
+    return results, worktree_scan_ok
+
+
 async def sweep_loop() -> None:
     # 不阻塞启动；服务自带每日纯代码巡检，不派模型、不产生新工作副本。
     await asyncio.sleep(60)
     while True:
-        results = []
+        results, worktree_scan_ok = await _sweep_and_report()
+        for row in results:
+            if row["removed"]:
+                logger.info("已回收会话副本：%s（目录占用约 %s 字节）", row["path"], row["bytes"])
+            if row.get("recovery_path"):
+                logger.warning("副本未能移回原路径，成果保留在：%s", row["recovery_path"])
+        if results:
+            logger.info("仓库回收：移除%s个，保留%s个", sum(r["removed"] for r in results),
+                        sum(not r["removed"] for r in results))
         try:
-            results = await sweep()
-            results.extend(await development_cleanup.sweep())
-            from .repository_recovery import pending_retirements
-
-            known = {row["recovery_path"] for row in results if row.get("recovery_path")}
-            results.extend(row for row in await asyncio.to_thread(pending_retirements)
-                           if row.get("recovery_path") not in known)
-            report = config.DATA_DIR / "repository-cleanup.json"
-            report.write_text(json.dumps({"at": time.time(), "results": results}, ensure_ascii=False, indent=2))
-            for row in results:
-                if row["removed"]:
-                    logger.info("已回收会话副本：%s（目录占用约 %s 字节）", row["path"], row["bytes"])
-                if row.get("recovery_path"):
-                    logger.warning("副本未能移回原路径，成果保留在：%s", row["recovery_path"])
-            if results:
-                logger.info("仓库回收：移除%s个，保留%s个", sum(r["removed"] for r in results),
-                            sum(not r["removed"] for r in results))
-        except Exception:
-            logger.exception("仓库巡检失败，已保留文件")
-        try:
-            from . import storage_maintenance
-
             await asyncio.to_thread(
                 storage_maintenance.maintain, config.DATA_DIR, worktrees=_storage_worktrees(results),
                 repositories=config.AGENT_WORKSPACES_DIR.expanduser().absolute() / ".repositories",
+                worktree_scan_ok=worktree_scan_ok,
             )
         except Exception:
             logger.exception("存储养护失败，已保留文件")

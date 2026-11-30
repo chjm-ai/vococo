@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import time
@@ -474,8 +475,9 @@ async def test_initializing_worktree_has_additional_grace(isolated, old):
 @pytest.mark.anyio
 async def test_sweep_loop_isolated_failure_does_not_stop_service(isolated, monkeypatch):
     from vococo.core import storage_maintenance
+    config.DATA_DIR.mkdir(exist_ok=True)
     called = []
-    monkeypatch.setattr(storage_maintenance, "maintain", lambda *args, **kwargs: called.append(args))
+    monkeypatch.setattr(storage_maintenance, "maintain", lambda *args, **kwargs: called.append(kwargs))
 
     async def failed():
         raise ValueError("失败必须保留目录")
@@ -488,4 +490,19 @@ async def test_sweep_loop_isolated_failure_does_not_stop_service(isolated, monke
     monkeypatch.setattr(cleanup.asyncio, "sleep", stop)
     with pytest.raises(asyncio.CancelledError):
         await cleanup.sweep_loop()
-    assert len(called) == 1
+    assert len(called) == 1 and not called[0]["worktree_scan_ok"]
+    report = json.loads((config.DATA_DIR / "repository-cleanup.json").read_text())
+    assert report["results"] == [{"path": "", "removed": False, "reason": "仓库巡检失败：ValueError"}]
+
+
+def test_sweep_receipt_retains_recent_releases_after_an_empty_round(tmp_path):
+    path = tmp_path / "repository-cleanup.json"
+    now = time.time()
+    rows = [{"path": "/PRIVATE/copy", "removed": True, "bytes": 1024}]
+    path.write_text(json.dumps({"at": now, "results": rows}))  # 兼容旧服务的回执。
+    cleanup._write_sweep_report(path, [], now + 1)
+    report = json.loads(path.read_text())
+    assert report["results"] == []
+    assert report["releases"] == [{"at": now, "count": 1, "bytes": 1024}]
+    cleanup._write_sweep_report(path, [], now + 8 * 86400)
+    assert json.loads(path.read_text())["releases"] == []

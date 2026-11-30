@@ -160,10 +160,35 @@ def test_same_class_does_not_duplicate_and_class_change_leaves_one(isolated):
     root = Path(__file__).resolve().parents[1]
     diag.reconcile(["运行心跳异常：距当前 20 分钟"], "general", root, isolated)
     diag.reconcile(["运行心跳异常：距当前 30 分钟"], "general", root, isolated)
-    assert len(notices.list_open()) == 1
+    opened = notices.list_open()
+    assert len(opened) == 1 and "30 分钟" in opened[0]["prompt"]
     diag.reconcile(["磁盘空间不足：剩余 5 GiB"], "general", root, isolated)
     opened = notices.list_open()
     assert len(opened) == 1 and "磁盘" in opened[0]["reason"]
+
+
+def test_quiet_day_does_not_reopen_a_dismissed_notice(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    issues = ["工作树占用较大：14 GiB"]
+    diag.reconcile(issues, "general", root, isolated)
+    notices.set_status(notices.list_open()[0]["id"], "dismissed")
+    diag.reconcile(issues, "general", root, isolated, announce=False)
+    assert notices.list_open() == []
+
+
+def test_quiet_day_removes_resolved_disk_issue_from_existing_notice(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    capacity = "工作树占用较大：14 GiB"
+    diag.reconcile([capacity, "磁盘空间不足：剩余 2 GiB"], "general", root, isolated)
+    original = notices.list_open()[0]
+    diag.reconcile([capacity], "general", root, isolated, announce=False)
+    current, = notices.list_open()
+    assert current["id"] == original["id"]
+    assert "磁盘空间不足" not in current["prompt"] and capacity in current["prompt"]
 
 
 def test_resolved_issue_closes_old_notice(isolated):
@@ -176,6 +201,7 @@ def test_resolved_issue_closes_old_notice(isolated):
     assert notices.list_open() == []
     # 销账原因写进运行回执，铃铛里不是无声消失。
     assert any("磁盘" in label for label in closed)
+    assert "已自动关闭旧提醒：磁盘" in diag.render([], closed=closed)
 
 
 def test_other_decisions_are_not_touched(isolated):
@@ -380,44 +406,143 @@ def test_entrypoint_emits_exactly_one_signal_and_does_not_modify_receipts(enviro
     assert before == {name: (data / name).read_bytes() for name in names}
 
 
-def test_growth_dedup_keeps_issues_for_notice_and_repeats_on_new_sample(environment, monkeypatch, capsys):
+def test_growth_reminds_weekly_with_latest_sample_and_agent_scope(environment, monkeypatch):
     root, data = environment
-    growth = "工作树增长偏快：11-14 07:45 至 11-17 14:21 新增 4582 MiB；需人工审核"
+    now = time.time()
     issues = diag.Issues()
-    issues.add(growth, "容量")
+    issues.extend(["工作树增长偏快：累计新增 12000 MiB", "工作树占用较大：14 GiB"])
     seen = []
-    monkeypatch.setattr(diag, "diagnose", lambda *a, **kw: issues)
-    monkeypatch.setattr(diag, "reconcile", lambda rows, *a: seen.append(list(rows)) or [])
-    monkeypatch.setattr(sys, "argv", ["diagnose_development.py", "--root", str(root),
-                                  "--data-dir", str(data), "--notify-agent", "general"])
-    diag.main()
-    assert growth in capsys.readouterr().out
-    diag.main()
-    assert capsys.readouterr().out == "##CRON_SIGNAL:0##\n"
-    assert seen == [[growth], [growth]]
-    monkeypatch.setattr(sys, "argv", ["diagnose_development.py", "--root", str(root),
-                                  "--data-dir", str(data), "--notify-agent", "other"])
-    diag.main()
-    assert growth in capsys.readouterr().out
-    report_path = data / "storage-maintenance.json"
-    report = json.loads(report_path.read_text())
-    report["at"] += 1
-    report_path.write_text(json.dumps(report))
-    diag.main()
-    assert growth in capsys.readouterr().out
+    monkeypatch.setattr(diag, "reconcile", lambda rows, *a, announce: seen.append((list(rows), announce)) or [])
+    assert "12000 MiB" in diag._notify(issues, root, data, "general", now)
+    issues[:] = ["工作树近七天增长偏快：新增 11600 MiB", "工作树占用较大：13 GiB"]
+    assert diag._notify(issues, root, data, "general", now + 86400) == "##CRON_SIGNAL:0##"
+    assert "11600 MiB" in diag._notify(issues, root, data, "other", now + 86400)
+    assert seen[-2] == (list(issues), False)
+    assert diag._notify(issues, root, data, "general", now + 7 * 86400 - 1) == "##CRON_SIGNAL:0##"
+    summary = diag._notify(issues, root, data, "general", now + 7 * 86400)
+    assert "诊断周汇总" in summary and "11600 MiB" in summary and "13 GiB" in summary
+
+
+def test_new_cleanup_failure_alerts_even_when_count_is_unchanged(environment):
+    _, data = environment
+    now = time.time()
+    path = data / "repository-cleanup.json"
+    record = {}
+    for day, failed_path, announced in [(0, "/PRIVATE/a", True), (1, "/PRIVATE/a", False), (2, "/PRIVATE/b", True)]:
+        at = now + day * 86400
+        path.write_text(json.dumps({"at": at, "results": [
+            {"path": failed_path, "reason": "检查或回收失败：ValueError", "removed": False}]}))
+        issues = diag.Issues()
+        issues.extend(diag.cleanup_issues(data, at, issues)[0])
+        lines, _ = diag._notification_lines(issues, record, at)
+        assert bool(lines) is announced
+        assert "PRIVATE" not in str(record) + str(lines)
+
+
+def test_persistent_storage_failure_waits_but_a_new_failure_alerts(environment):
+    _, data = environment
+    path = data / "storage-maintenance.json"
+    record = {}
+    now = time.time()
+    for day, errors, announced in [(0, ["日志容量检查失败"], True), (1, ["日志容量检查失败"], False),
+                                   (2, ["数据库容量检查失败"], True)]:
+        at = now + day * 86400
+        path.write_text(json.dumps({"at": at, "sizes": {}, "limits": {}, "errors": errors}))
+        issues = diag.Issues()
+        issues.extend(diag.storage_issues(data, at, snapshot=issues))
+        assert bool(diag._notification_lines(issues, record, at)[0]) is announced
+
+
+@pytest.mark.parametrize("hours, delta, expected", [(24, 2, True), (24, 1.99, False), (48, 3, False)])
+def test_rapid_worktree_growth_uses_real_daily_samples(environment, monkeypatch, hours, delta, expected):
+    _, data = environment
+    fake_disk(monkeypatch, 300 * _GIB)
+    now = time.time()
+    path = data / "storage-maintenance.json"
+    path.write_text(json.dumps({"at": now, "sizes": {"工作树": int((20 + delta) * _GIB)}, "limits": {},
+                                "samples": [{"at": now - hours * 3600, "sizes": {"工作树": 20 * _GIB}}]}))
+    issues = diag.Issues()
+    issues.extend(diag.storage_issues(data, now, snapshot=issues))
+    record = {"weekly_at": now - 86400, "weekly_keys": ["工作树增长偏快", "工作树占用较大"]}
+    lines, _ = diag._notification_lines(issues, record, now)
+    assert any("单日净增" in line for line in lines) is expected
+    assert not any("单日净增" in line for line in diag._notification_lines(issues, record, now + 1)[0])
+    issues.extend(["磁盘空间不足：剩余 2 GiB", "运行心跳异常：距当前 40 分钟"])
+    for _ in range(2):
+        assert diag._notification_lines(issues, record, now + 2)[0][-2:] == list(issues[-2:])
+
+
+def test_cleanup_release_is_reported_once_without_opening_notice(environment, monkeypatch):
+    root, data = environment
+    now = time.time()
+    (data / "repository-cleanup.json").write_text(json.dumps({"at": now - 1, "results": [
+        {"path": "/PRIVATE/a", "reason": "已回收", "removed": True, "bytes": 2 * _GIB},
+        {"path": "/PRIVATE/b", "reason": "已回收", "removed": True, "bytes": 512 * _MIB},
+        {"path": "/PRIVATE/c", "reason": "成果保留", "removed": False, "bytes": 4 * _GIB}]}))
+    issues = diag.diagnose(root, data)
+    issues.storage_at, issues.worktree_change = now, (now - 86400, -2 * _GIB)
+    calls = []
+    monkeypatch.setattr(diag, "reconcile", lambda rows, *a, announce: calls.append((list(rows), announce)) or [])
+    first = diag._notify(issues, root, data, "general", now)
+    assert "本次清理 2 个工作树，原占用约 2.50 GiB" in first
+    assert "净减少" not in first and "PRIVATE" not in first and "诊断异常" not in first
+    assert first.endswith("##CRON_SIGNAL:1##")
+    assert diag._notify(issues, root, data, "general", now + 1) == "##CRON_SIGNAL:0##"
+    assert calls == [([], False), ([], False)]
+
+
+def test_cleanup_report_catches_up_after_new_empty_receipt(environment):
+    _, data = environment
+    now = time.time()
+    path = data / "repository-cleanup.json"
+    path.write_text(json.dumps({"at": now, "results": [], "releases": [
+        {"at": now - 86400, "count": 2, "bytes": _GIB},
+        {"at": now - 8 * 86400, "count": 10, "bytes": 10 * _GIB}]}))
+    issues = diag.Issues()
+    assert diag.cleanup_issues(data, now, issues) == ([], [])
+    record = {}
+    assert diag._worktree_updates(issues, record) == ["补报回收记录：1 轮共清理 2 个工作树，原占用约 1.00 GiB"]
+    assert diag._worktree_updates(issues, record) == []
+
+
+def test_cleanup_and_urgent_issue_share_one_notification(environment, monkeypatch):
+    root, data = environment
+    now = time.time()
+    issues = diag.Issues()
+    issues.append("磁盘空间不足：剩余 2 GiB")
+    issues.cleanup_receipt_at = now
+    issues.releases = [{"at": now, "count": 1, "bytes": None}]
+    monkeypatch.setattr(diag, "reconcile", lambda rows, *a, announce: [])
+    output = diag._notify(issues, root, data, "general", now)
+    assert "磁盘空间不足" in output and "本次清理 1 个工作树" in output
+    assert "原占用约" not in output and output.count("##CRON_SIGNAL:") == 1
+
+
+def test_unconfirmed_worktree_decline_is_not_called_cleanup(environment, monkeypatch):
+    _, data = environment
+    fake_disk(monkeypatch, 300 * _GIB)
+    now = time.time()
+    path = data / "storage-maintenance.json"
+    path.write_text(json.dumps({"at": now, "sizes": {"工作树": 12 * _GIB}, "limits": {},
+                                "samples": [{"at": now - 86400, "sizes": {"工作树": 14 * _GIB}}]}))
+    issues = diag.Issues()
+    diag.storage_issues(data, now, snapshot=issues)
+    record = {}
+    assert diag._worktree_updates(issues, record) == ["工作树占用较上次采样净减少 2.00 GiB（未计作清理释放）"]
+    assert diag._worktree_updates(issues, record) == []
 
 
 def test_growth_notice_failure_does_not_suppress_retry(environment, monkeypatch, capsys):
     root, data = environment
     issues = diag.Issues()
-    issues.add("工作树增长偏快：一段增长", "容量")
+    issues.append("工作树增长偏快：一段增长")
     monkeypatch.setattr(diag, "diagnose", lambda *a, **kw: issues)
     monkeypatch.setattr(sys, "argv", ["diagnose_development.py", "--root", str(root),
                                   "--data-dir", str(data), "--notify-agent", "general"])
-    monkeypatch.setattr(diag, "reconcile", lambda *a: (_ for _ in ()).throw(ValueError()))
+    monkeypatch.setattr(diag, "reconcile", lambda *a, **kw: (_ for _ in ()).throw(ValueError()))
     diag.main()
     assert "诊断通知登记失败" in capsys.readouterr().out
-    monkeypatch.setattr(diag, "reconcile", lambda *a: [])
+    monkeypatch.setattr(diag, "reconcile", lambda *a, **kw: [])
     diag.main()
     assert "工作树增长偏快" in capsys.readouterr().out
 
