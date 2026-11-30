@@ -10,6 +10,7 @@ import stat
 import uuid
 from contextlib import AsyncExitStack, aclosing, suppress
 from datetime import datetime
+from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, time
@@ -204,7 +205,14 @@ async def generate(command, cwd, timeout, model, prompt, *, resume=None, native=
                 await terminate(proc)
 
 
-_quota_cache: tuple[float, dict, int] | None = None
+_QUOTA_INTERVAL = 5 * 60
+_QUOTA_MAX_AGE = 24 * 60 * 60
+_QUOTA_UNAVAILABLE = "官方 CLI 暂未返回额度"
+_QUOTA_NOT_READY = "本机 Antigravity CLI 暂不可查"
+_QUOTA_REGION = "官方 CLI 提示：当前地区不支持 Antigravity"
+_quota_snapshot: tuple[float, dict] | None = None
+_quota_retry_at = 0.0
+_quota_error = ""
 _quota_refresh: asyncio.Task | None = None
 _active_trials: set[asyncio.Task] = set()
 _closing = False
@@ -246,6 +254,10 @@ def _quota_limit(bucket):
 
 def _parse_quota(report):
     # 只信 CLI 命令的结构化额度，不解析模型正文或传回原始 CLI 输出。
+    if report.get("status") == "ERROR":
+        error = report.get("error")
+        if isinstance(error, str) and "not currently available in your location" in error.lower():
+            raise UpstreamError("agy_quota_region")
     if report.get("status") != "SUCCESS" or report["command"]["name"] != "usage":
         raise ValueError("quota command failed")
     groups = []
@@ -270,10 +282,15 @@ async def _read_quota():
                                         "--settings", SETTINGS, "--print", "/usage", "--output-format", "json"),
                                        cwd, asyncio.subprocess.DEVNULL)
                 line = await proc.stdout.readline()
-                if await proc.stdout.read(1) or await proc.wait() != 0:
+                if await proc.stdout.read(1):
                     raise ValueError("invalid quota response")
+                returncode = await proc.wait()
                 complete = True
-                return _parse_quota(json.loads(line))
+                # 非零退出也可能带有结构化错误；但绝不接受非零退出的额度数据。
+                data = _parse_quota(json.loads(line))
+                if returncode != 0:
+                    raise ValueError("invalid quota response")
+                return data
         finally:
             if proc is not None and not complete:
                 with anyio.CancelScope(shield=True):
@@ -281,32 +298,62 @@ async def _read_quota():
 
 
 async def _refresh_quota():
-    global _quota_cache
+    global _quota_snapshot, _quota_retry_at, _quota_error
     try:
-        data, status = await _read_quota(), 200
+        data = await _read_quota()
+    except asyncio.CancelledError:
+        _quota_error = _QUOTA_UNAVAILABLE
+        raise
+    except UpstreamError as exc:
+        _quota_error = _QUOTA_REGION if exc.code == "agy_quota_region" else _QUOTA_UNAVAILABLE
     except (ValueError, TypeError, KeyError, AttributeError, OSError, TimeoutError):
-        data, status = {"error": "Antigravity 额度暂时不可用"}, 502
-    ttl = 10
-    if status == 200:
-        resets = [limit["resets_at"] for group in data["groups"] for limit in group["limits"] if limit["resets_at"]]
-        ttl = min(60, max(1, min(resets) - time())) if resets else 60
-    _quota_cache = (monotonic() + ttl, data, status)
-    return data, status
+        _quota_error = _QUOTA_UNAVAILABLE
+    else:
+        fetched_at = int(time())
+        _quota_snapshot = (monotonic(), {**data, "fetched_at": fetched_at,
+                                        "expires_at": fetched_at + _QUOTA_MAX_AGE})
+        _quota_error = ""
+    finally:
+        _quota_retry_at = monotonic() + _QUOTA_INTERVAL
+    if _quota_error:
+        log.info("Antigravity 额度查询失败：%s", _quota_error)
+
+
+def _quota_payload(retry_after):
+    return {"provider": "agy", "source": "official_cli", "retry_after": retry_after}
+
+
+def _quota_response(local_error=""):
+    now = monotonic()
+    retry_in = 0 if local_error else max(0, _quota_retry_at - now)
+    error = local_error or _quota_error
+    if _quota_snapshot is not None:
+        stored_at, snapshot = _quota_snapshot
+        valid_for = _QUOTA_MAX_AGE - (now - stored_at)
+        if valid_for > 0:
+            return {**snapshot, **_quota_payload(ceil(min(retry_in, valid_for))),
+                    "stale": bool(error), "refresh_error": error}, 200
+    status = 503 if local_error else 502
+    return {**_quota_payload(ceil(retry_in)), "error": error or _QUOTA_UNAVAILABLE}, status
 
 
 async def quota_usage(model):
+    from .. import config
+
     global _quota_refresh
     if model in ("agy-handoff", "agy-native") or is_native_model(model):
         if not _quota_cli_ready():
-            return {"error": "Antigravity 额度暂不可查"}, 503
+            if not config.WEB_AUTH_TOKEN or _closing:
+                return {**_quota_payload(0), "error": _QUOTA_NOT_READY}, 503
+            return _quota_response(_QUOTA_NOT_READY)
     elif model not in CHOICES or not enabled():
         return {"error": "Antigravity 试用未启用或已结束"}, 404
-    if _quota_cache is not None and _quota_cache[0] > monotonic():
-        return _quota_cache[1:]
-    # 合并额度刷新，不限制聊天请求并发。
-    if _quota_refresh is None or _quota_refresh.done():
-        _quota_refresh = asyncio.create_task(_refresh_quota())
-    return await asyncio.shield(_quota_refresh)
+    if _quota_retry_at <= monotonic():
+        # 合并不同会话的并发查询；重置时间已过也不提前再次调用官方 CLI。
+        if _quota_refresh is None or _quota_refresh.done():
+            _quota_refresh = asyncio.create_task(_refresh_quota())
+        await asyncio.shield(_quota_refresh)
+    return _quota_response()
 
 
 NATIVE_PREFIX = "agy-native:"

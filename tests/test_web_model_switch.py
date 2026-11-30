@@ -60,6 +60,46 @@ assert.deepEqual(quotaChoices,[apiModel]);
 ''')
 
 
+def test_agy_quota_uses_server_cache_and_marks_past_windows_as_history():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    source = page[page.index("function loadUsage("):page.index("function metaRow(")]
+    _run_node(source, r'''
+const assert=require("node:assert/strict");
+const quotaCache={}, esc=x=>x;
+let agyQuotaInFlight=null;
+const model="agy-native";
+let now=1800000000000, calls=0;
+Date.now=()=>now;
+const limit={label:"5 小时", remaining_fraction:0.25, utilization:0.75, resets_at:now/1000+10};
+let reply={status:200, body:{provider:"agy", source:"official_cli", fetched_at:now/1000,
+  primary_limit:limit, groups:[{name:"Gemini Models", limits:[limit]}], retry_after:295}};
+const api=async()=>{
+  calls++;
+  const {status,body}=reply;
+  return {ok:status===200, status, json:async()=>body};
+};
+(async()=>{
+  const pending=loadUsage(model);
+  assert.equal(loadUsage("agy-handoff"),pending,"同一页面并发打开额度只发一个请求");
+  const data=await pending;
+  assert.match(resetLabel(data), /^最低剩 25%/);
+  assert.match(renderQuotaTooltip(data), /官方 CLI · 查询于/);
+  now+=10000;
+  assert.equal(resetLabel(await loadUsage(model)),"上次记录");
+  assert.match(renderQuotaTooltip(data), /当前额度未确认/);
+  assert.match(renderQuotaTooltip(data), /25\.0%/);
+  assert.match(renderQuotaTooltip(data), /已过原定重置时间/);
+  assert.equal(calls,1);
+  now+=285000;
+  reply={status:502, body:{provider:"agy", error:"官方 CLI 提示：当前地区不支持 Antigravity", retry_after:300}};
+  assert.equal(await loadUsage(model),reply.body);
+  assert.equal(resetLabel(reply.body),"额度未获取");
+  assert.equal(await loadUsage(model),reply.body);
+  assert.equal(calls,2);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+''')
+
+
 def test_web_waits_for_model_ack_and_does_not_send_queue_implicitly():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("var modelSwitching ="):page.index('$("#modelBtn").onclick')]
