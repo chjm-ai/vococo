@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import signal
-import stat
 import uuid
 from contextlib import AsyncExitStack, aclosing, suppress
 from datetime import datetime
@@ -358,19 +357,15 @@ async def quota_usage(model):
 
 NATIVE_PREFIX = "agy-native:"
 # 本机 vococo MCP 前端（brain_mcp）：把会话历史/任务工具同时给网页 Antigravity 使用。
-VOCOCO_MCP_URL = "http://127.0.0.1:8852/mcp/token"
-VOCOCO_MCP_TOKEN_FILE = Path.home() / ".local/share/vococo-mcp/static-token.txt"
 VOCOCO_MCP_READ = ("vococo_list_agents", "vococo_list_sessions", "vococo_search_history",
                    "vococo_read_session", "vococo_get_task")
 VOCOCO_MCP_WRITE = ("vococo_create_task", "vococo_continue_task", "vococo_cancel_task")
-# 网页 Antigravity：完全放开文件读写、命令、联网和 MCP；
-# always-proceed 会自动放行，只有 permissions.ask 里的 vococo 写工具仍弹网页确认。
+# 网页派单的审批由按轮绑定的 MCP 服务负责；本轮定时器不能代替后台任务事件。
 SETTINGS_ACP = json.dumps({
     "allowNonWorkspaceAccess": True,
     "toolPermission": "always-proceed",
-    "permissions": {"ask": [f"mcp(vococo-local/{tool})" for tool in VOCOCO_MCP_WRITE]},
+    "permissions": {"ask": [], "deny": ["schedule(*)"]},
 })
-_vococo_mcp_cache: tuple[float, dict | None] = (0.0, None)
 _ACP_NOTE = (
     "本会话由 vococo 网页代理，运行在本机；可以读写文件、执行命令、联网和调用 MCP，"
     "命令和文件写入受 vococo 审批与 Agent 禁用工具约束。修改文件或执行不可逆操作前，先用文字说明你要做什么。"
@@ -378,6 +373,8 @@ _ACP_NOTE = (
     "如挂载了 `vococo-local` MCP，可查历史会话和任务；用户问过去聊过什么时，"
     "用 `vococo_search_history`/`vococo_read_session` 查，不要凭空回忆；"
     "派发、续接、取消任务会先请主人在网页确认，被拒绝就如实说明。"
+    "新任务的进度和结果会自动显示在原聊天。把后续验收要求一起交给执行者；接单即结束本轮，不用定时、等待或轮询。"
+    "只在主人明确查询任务时用 vococo_get_task。"
     "Skill 每轮可能更新：本轮要遵循任何 Skill 时，必须重新调用 read_skill 取最新正文，"
     "不要沿用历史对话里的技能内容。"
     "长任务先回报已完成的部分。如果同一工具连续失败，停止盲试，说明阻碍并保留可用结果。"
@@ -790,49 +787,6 @@ def _native_workspace(bound):
     return str(cwd)
 
 
-def _vococo_mcp_token() -> str:
-    token = os.environ.get("VOCOCO_MCP_STATIC_TOKEN", "").strip()
-    if not token:
-        try:
-            meta = VOCOCO_MCP_TOKEN_FILE.lstat()
-            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
-                    or meta.st_mode & 0o077):
-                return ""
-            token = VOCOCO_MCP_TOKEN_FILE.read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
-    if len(token) < 32 or not token.isascii() or any(char.isspace() for char in token):
-        return ""
-    return token
-
-
-async def _vococo_mcp_bundle():
-    """本机 brain_mcp 只读/派单工具；服务不可达时安静跳过，不影响普通聊天。"""
-    global _vococo_mcp_cache
-    now = monotonic()
-    if _vococo_mcp_cache[0] > now:
-        return _vococo_mcp_cache[1]
-    bundle = None
-    token = _vococo_mcp_token()
-    if token:
-        try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 8852), 0.6)
-            writer.close()
-            with suppress(Exception):
-                await writer.wait_closed()
-            server = {"type": "http", "name": "vococo-local", "url": VOCOCO_MCP_URL,
-                      "headers": [{"name": "Authorization", "value": f"Bearer {token}"}]}
-            read = {name: tool for tool in VOCOCO_MCP_READ
-                    for name in (f"mcp_vococo-local_{tool}", f"mcp_vococo_local_{tool}")}
-            write = {name: tool for tool in VOCOCO_MCP_WRITE
-                     for name in (f"mcp_vococo-local_{tool}", f"mcp_vococo_local_{tool}")}
-            bundle = {"server": server, "read": read, "write": write}
-        except (OSError, TimeoutError):
-            bundle = None
-    _vococo_mcp_cache = (now + 30, bundle)
-    return bundle
-
-
 _APPROVAL_MAX = 4000
 _MD_LINK = re.compile(r'\[([^\]]*)\]\(([^)]*)\)')
 _URL = re.compile(r'(?i)\b(?:https?://|www\.)[^\s<>()]+')
@@ -959,21 +913,20 @@ _NATIVE_RESTRICTIONS = {**_NATIVE_GATED, "read_file": ("read_file", "Read"),
 
 
 def _native_policy(denied, brain_tools=()):
-    from .agy_tools import _denied, _matches_denied
+    from .agy_tools import _matches_denied, brain_denied
 
     denied_native = {name for name, (rule, sdk) in _NATIVE_RESTRICTIONS.items()
                      if _matches_denied((name, rule, sdk), denied)}
-    brain_blocked = {tool for tool in brain_tools if _denied(tool, denied) or (
-        tool in VOCOCO_MCP_WRITE and _matches_denied(("mcp__vococo__dispatch_session", "dispatch_session"), denied))}
+    brain_blocked = {tool for tool in brain_tools if brain_denied(tool, denied)}
     settings = json.loads(SETTINGS_ACP)
     permissions = settings["permissions"]
-    deny_rules = {f"{_NATIVE_RESTRICTIONS[name][0]}(*)" for name in denied_native}
+    deny_rules = set(permissions["deny"]) | {f"{_NATIVE_RESTRICTIONS[name][0]}(*)" for name in denied_native}
     deny_rules.update(f"mcp(vococo-local/{tool})" for tool in brain_blocked)
     if deny_rules:
         permissions["deny"] = sorted(deny_rules)
     ask_rules = {f"{rule}(*)" for rule, _ in _NATIVE_GATED.values()} - deny_rules
     permissions["ask"] = sorted((set(permissions["ask"]) | ask_rules) - deny_rules)
-    return json.dumps(settings), denied_native, brain_blocked
+    return json.dumps(settings), denied_native | {"schedule"}, brain_blocked
 
 
 async def _approve_native_tool(name, call, cwd, key):
@@ -997,6 +950,14 @@ async def _approve_native_tool(name, call, cwd, key):
         danger.reset_cwd(tokens)
 
 
+def _dispatch_receipt_text(task: dict) -> str:
+    status = {"queued": "排队中", "running": "进行中", "done": "已完成", "failed": "失败", "cancelled": "已取消"}
+    info = f"（{status[task['status']]}，执行模型：`{task['model']}`）"
+    if task.get("returns_here"):
+        return f"后台任务 `{task['id']}` 已受理{info}。进度和结果会自动回到当前聊天。"
+    return f"指令已入队{info}。请到目标会话 `{task['id']}` 查看进度和结果。"
+
+
 async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal: str = "", *, images=None, files=()):
     from ..core import model_preferences
     from ..core.agent import (
@@ -1005,7 +966,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     from ..core.prompt import load_reply_preferences
     from ..memory import agents, session_store
     from ..tools import danger
-    from . import agy_acp, agy_handoff, agy_tools, settings_store
+    from . import agy_acp, agy_handoff, agy_tools
 
     chunks = []
     has_tool_results = has_tool_started = False
@@ -1049,9 +1010,11 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 prepared = await asyncio.to_thread(agy_handoff.prepare, key)
                 cwd, meta = prepared["workspace"], prepared
             recovered = False
-            bundle = await _vococo_mcp_bundle() if settings_store.vococo_enabled() else None
+            receipt = agy_tools.DispatchReceipt()
+            brain_server = await stack.enter_async_context(agy_tools.mount(key, turn_id, cwd, dispatch=receipt))
+            brain_tools = (*VOCOCO_MCP_READ, *VOCOCO_MCP_WRITE)
             denied = set(agents.runtime_for_session(key).get("disallowed_tools") or ())
-            native_settings, denied_native, brain_blocked = _native_policy(denied, (*VOCOCO_MCP_READ, *VOCOCO_MCP_WRITE))
+            native_settings, denied_native, brain_blocked = _native_policy(denied, brain_tools)
             external = []
             prepared_external = []
             selected = meta.get("unmapped_vococo_mcp", ())
@@ -1071,16 +1034,18 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 # 本机小文件同步原子替换，避免取消后旧线程覆盖下一轮的清单。
                 reported = agy_handoff.record_external_mcp(Path(cwd), meta, discovery)
                 log.info("AGY 外部 MCP 发现结果: turn_id=%s status=%s", turn_id, reported)
-            extra_servers = [bundle["server"], *external] if bundle else external.copy()
+            extra_servers = [brain_server, *external] if brain_server else external.copy()
             builtin_server = await stack.enter_async_context(agy_tools.mount(key, turn_id, cwd))
             if builtin_server:
                 extra_servers.append(builtin_server)
-            allowed_tools = {name for name, short in bundle["read"].items() if short not in brain_blocked} if bundle else set()
+            allowed_tools = agy_acp._tool_names(agy_tools.BRAIN_NAME, set(brain_tools) - brain_blocked) if brain_server else set()
+            dispatch_tools = ("vococo_create_task", "vococo_continue_task")
+            dispatch_names = agy_acp._tool_names(agy_tools.BRAIN_NAME, dispatch_tools) | set(dispatch_tools)
             denied_tools = set()
-            denied_note = ""
+            native_denied_note = ""
 
             async def approve(name, call):
-                nonlocal denied_note
+                nonlocal native_denied_note
                 if isinstance(name, str) and name in denied_native:
                     denied_tools.add(name)
                     return "deny"
@@ -1088,27 +1053,13 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     decision = await _approve_native_tool(name, call, cwd, key)
                     if decision != "allow":
                         denied_tools.add(name)
-                        denied_note = "Antigravity 的命令或写入未获批准，已跳过。"
+                        native_denied_note = "Antigravity 的命令或写入未获批准，已跳过。"
                     return decision
-                short = bundle["write"].get(name) if bundle else None
-                if short in brain_blocked or (isinstance(name, str) and any(name.endswith("_" + tool) for tool in brain_blocked)):
-                    denied_tools.add(short or name)
+                # 未在本轮挂载/允许的同名工具不能退回到共享 MCP。
+                if isinstance(name, str) and any(tool in name.lower() for tool in brain_tools):
+                    denied_tools.add(name)
                     return "deny"
-                if short is None:
-                    # 名字里带 vococo 写工具却没被映射上时（上游改了命名），
-                    # 必须 fail-closed，避免把派单/续接/取消误放行。
-                    if isinstance(name, str) and any(
-                            tool in name.lower() for tool in VOCOCO_MCP_WRITE):
-                        denied_tools.add(name)
-                        return "deny"
-                    return "allow"
-                if short in denied_tools:
-                    return "deny"
-                decision, note = await _approve_vococo_tool(short, call)
-                if decision != "allow":
-                    denied_tools.add(short)
-                    denied_note = note
-                return decision
+                return "allow"
 
             preferences = await asyncio.to_thread(load_reply_preferences)
             if (danger.redact_secrets(preferences) != preferences
@@ -1148,8 +1099,10 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                         **attachment_options,
                         extra_servers=extra_servers, allowed_tools=allowed_tools, approve=approve, settings=native_settings,
                         max_timeout=NATIVE_MAX_TIMEOUT, progress_window=NATIVE_PROGRESS_WINDOW,
-                        started_at=started_at, turn_id=turn_id)) as events:
+                        started_at=started_at, turn_id=turn_id, dispatch_accepted=receipt.accepted)) as events:
                     async for event, payload in events:
+                        if receipt.task and event in ("delta", "thinking"):
+                            continue  # 派单已提交，交接措辞由宿主生成，不继续等待模型。
                         if event == "delta":
                             chunks.append(payload)
                             yield TextDelta(payload)
@@ -1171,6 +1124,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                                     payload.get("output") or "", payload.get("exit_code"))
                                 has_successful_tool |= ok
                                 yield ToolFinished(display, ok, preview, tid, detail)
+                                if receipt.task and raw_name in dispatch_names:
+                                    return
                         elif event == "session":
                             session_id = payload
                         elif event == "context_usage":
@@ -1193,36 +1148,46 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 async for delta in consume(bound["id"] if bound else None):
                     yield delta
             except agy_acp.AcpError as exc:
+                if receipt.task:
+                    pass  # 可信派单回执已经落库；原生流关闭或逾时不能把它改成失败。
                 # 升级前创建的纯文本会话理论上可用 ACP 载入；万一载入失败，
                 # 只对这种旧会话降级为新会话，避免整条会话锁死无法继续。
-                if not (bound and not bound.get("acp") and session_id is None and exc.code == "agy_session_mismatch"):
+                elif bound and not bound.get("acp") and session_id is None and exc.code == "agy_session_mismatch":
+                    recovered = True
+                    async for delta in consume(None):
+                        yield delta
+                else:
                     raise
-                recovered = True
-                async for delta in consume(None):
-                    yield delta
-            # 真实 agy 在用户拒绝写工具后可能直接 end_turn 且不产出正文；
-            # 这不是模型故障，给一条明确回执，并视为本轮没有成功执行。
-            denied_only = not "".join(chunks).strip() and bool(denied_tools)
-            if denied_only:
-                chunks.append(denied_note or "已拒绝 Antigravity 的写操作，本轮未执行。")
-            if not "".join(chunks).strip():
-                raise UpstreamError("agy_no_result")
-            if denied_only and (not bound or recovered):
-                pass  # 只发生被拒写操作，不覆盖之前的原生会话
-            elif not _valid_native_id(session_id) or ((not bound or recovered) and not save_native()):
-                raise UpstreamError("agy_native_lock_failed")
-            if not denied_only:
-                if recovered:
-                    chunks.append("\n\n（原 Antigravity 会话无法恢复，已新建会话继续。）")
-                # 只保存成功轮次的最后快照；没上报则清除已不再准确的上轮占用。
-                yield ContextUsage(*context_usage, entry_id)
+            if receipt.task:
+                if _valid_native_id(session_id) and (not bound or recovered):
+                    save_native()
+                accepted = ("\n\n" if chunks else "") + _dispatch_receipt_text(receipt.task)
+                chunks.append(accepted)
+                yield TextDelta(accepted)
+            else:
+                # 真实 agy 在用户拒绝写工具后可能直接 end_turn 且不产出正文；
+                # 这不是模型故障，给一条明确回执，并视为本轮没有成功执行。
+                denied_only = not "".join(chunks).strip() and bool(denied_tools or receipt.denied_note)
+                if denied_only:
+                    chunks.append(receipt.denied_note or native_denied_note or "已拒绝 Antigravity 的写操作，本轮未执行。")
+                if not "".join(chunks).strip():
+                    raise UpstreamError("agy_no_result")
+                if denied_only and (not bound or recovered):
+                    pass  # 只发生被拒写操作，不覆盖之前的原生会话
+                elif not _valid_native_id(session_id) or ((not bound or recovered) and not save_native()):
+                    raise UpstreamError("agy_native_lock_failed")
+                if not denied_only:
+                    if recovered:
+                        chunks.append("\n\n（原 Antigravity 会话无法恢复，已新建会话继续。）")
+                    # 只保存成功轮次的最后快照；没上报则清除已不再准确的上轮占用。
+                    yield ContextUsage(*context_usage, entry_id)
         except (ValueError, OSError, UpstreamError, agy_acp.AcpError) as exc:
             code = exc.code if isinstance(exc, (UpstreamError, agy_acp.AcpError)) else type(exc).__name__
             log.warning("Antigravity 网页轮次失败: turn_id=%s code=%s", turn_id, code)
             if code in ("agy_timeout", "agy_idle_timeout"):
                 has_text = any(chunk.strip() for chunk in chunks)
                 saved_resume = (_valid_native_id(session_id) and (has_successful_tool or has_text)
-                                and (not denied_tools or has_successful_tool)
+                                and (not (denied_tools or receipt.denied_note) or has_successful_tool)
                                 and (not bound or recovered) and save_native())
                 refusal = ("Antigravity 在收到进展后长时间没有新的正文或成功工具结果，已停止等待。"
                            if code == "agy_idle_timeout" else "Antigravity 本轮达到执行时限。")

@@ -496,7 +496,13 @@ def _deadline_code(deadline, hard_end, trace):
     return 'agy_idle_timeout' if trace.extended and deadline.when() < hard_end else 'agy_timeout'
 
 
-async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window, *, image_blocks=()):
+async def _dispatch_deadline(accepted: asyncio.Event, deadline) -> None:
+    await accepted.wait()
+    # 给 ACP 短暂机会送达工具结果；上游没回帧也不阻塞可信派单回执。
+    deadline.reschedule(min(deadline.when(), asyncio.get_running_loop().time() + 2))
+
+
+async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window, *, image_blocks=(), dispatch_accepted=None):
     trace = client.trace
     params = {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': prompt}, *image_blocks]}
 
@@ -518,7 +524,7 @@ async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progres
                 succeeded = ended and payload.get('status') == 'completed' and payload.get('exit_code') in (None, 0)
                 if text or ended:
                     trace.progress(text=text, tool_ended=ended, tool_succeeded=succeeded)
-                if text or succeeded:
+                if (text or succeeded) and not (dispatch_accepted and dispatch_accepted.is_set()):
                     now = asyncio.get_running_loop().time()
                     trace.extended |= _extend_for_progress(deadline, now, hard_end, progress_window)
                 yield kind, payload
@@ -540,13 +546,13 @@ def _turn_failure_code(exc, deadline):
 
 async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session_id=None,
                       extra_servers=(), allowed_tools=(), approve=None, max_timeout=None,
-                      progress_window=0, started_at=None, turn_id=None, image_blocks=(), settings=None):
+                      progress_window=0, started_at=None, turn_id=None, image_blocks=(), settings=None, dispatch_accepted=None):
     """原生 ACP 一轮；所有尝试共享同一个起点和硬上限。"""
     loop = asyncio.get_running_loop()
     start = loop.time() if started_at is None else started_at
     soft_end, hard_end = start + timeout, start + max(timeout, max_timeout or timeout)
     trace, deadline = _TurnTrace(), asyncio.timeout_at(soft_end)
-    workspace, proc = Path(workspace), None
+    workspace, proc, dispatch_watcher = Path(workspace), None, None
     outcome = 'interrupted'
     try:
         if loop.time() >= soft_end:
@@ -564,8 +570,10 @@ async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session
                                                      require_images=bool(image_blocks))
             await _apply_model(client, session_id, result, model, effort)
             yield 'session', session_id
+            if dispatch_accepted is not None:
+                dispatch_watcher = asyncio.create_task(_dispatch_deadline(dispatch_accepted, deadline))
             async with aclosing(_stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window,
-                                                image_blocks=image_blocks)) as events:
+                                                image_blocks=image_blocks, dispatch_accepted=dispatch_accepted)) as events:
                 async for event in events:
                     yield event
         outcome = 'ok'
@@ -580,6 +588,10 @@ async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session
         raise AcpError(outcome) from exc
     finally:
         try:
+            if dispatch_watcher is not None:
+                dispatch_watcher.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(dispatch_watcher, return_exceptions=True)
             if turn_id is not None:
                 timestamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
                 print(f'[agy-acp] at={timestamp} turn_id={turn_id} outcome={outcome} {trace.summary()}', flush=True)

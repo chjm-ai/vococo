@@ -977,6 +977,7 @@ async def heal_after_restart() -> None:
     # 通知会让出事件循环；必须先清空旧队列，避免此时派发普通任务又拉起旧研究。
     for task_id in terminal_ids:
         await task_events.emit_terminal(task_id)
+    task_events.recover_agy_results()
     delegation.wake()  # 包括上次已终态但回执尚未确认的任务。
     from . import dispatch as dispatching
 

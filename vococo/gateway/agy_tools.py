@@ -25,6 +25,7 @@ from . import clarify
 log = logging.getLogger(__name__)
 PATH = "/internal/agy-tools"
 NAME = "vococo-web"
+BRAIN_NAME = "vococo-local"
 MAX_BODY = 128 * 1024
 MAX_RESULT = 32_000
 _HANDSHAKE_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -60,6 +61,48 @@ def _matches_denied(names, denied) -> bool:
 def _denied(name: str, denied: set[str]) -> bool:
     return _matches_denied((name, f"mcp__vococo__{name}", f"mcp__{NAME}__{name}",
                             "mcp__vococo", f"mcp__{NAME}"), denied)
+
+
+def brain_denied(name: str, denied) -> bool:
+    from .agy_trial import VOCOCO_MCP_WRITE
+
+    return _denied(name, denied) or _matches_denied((f"mcp__{BRAIN_NAME}__{name}",), denied) or (
+        name in VOCOCO_MCP_WRITE and _matches_denied(("mcp__vococo__dispatch_session", "dispatch_session"), denied))
+
+
+@dataclass
+class DispatchReceipt:
+    accepted: asyncio.Event = field(default_factory=asyncio.Event)
+    task: dict | None = None
+    denied_note: str = ""
+
+    def accept(self, task: dict) -> None:
+        self.task = task
+        self.accepted.set()
+
+
+async def _brain_tools(session_key: str, denied) -> dict:
+    from . import brain_mcp, brain_routes
+
+    async def call(operation, data):
+        try:
+            return await brain_routes.call_web_tool(operation, {k: v for k, v in data.items() if v is not None}, session_key)
+        except web.HTTPException as exc:
+            raise brain_mcp.BridgeError(json.loads(exc.text)["error"]) from None
+
+    server = brain_mcp.tool_server(call)
+
+    def handler(name):
+        async def invoke(args):
+            try:
+                return (await server.call_tool(name, args)).model_dump(by_alias=True)
+            except brain_mcp.BridgeError as exc:
+                return _result(str(exc), error=True)
+        return invoke
+
+    return {tool.name: SimpleNamespace(name=tool.name, description=tool.description, input_schema=tool.input_schema,
+                                       handler=handler(tool.name))
+            for tool in await server.list_tools() if not brain_denied(tool.name, denied)}
 
 
 @dataclass(frozen=True)
@@ -171,6 +214,7 @@ class _Binding:
     server_name: str
     session_key: str
     external: _External | None = field(default=None, repr=False)
+    dispatch: DispatchReceipt | None = None
     tasks: set[asyncio.Task] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: bool = True
@@ -182,7 +226,7 @@ _bindings: dict[str, _Binding] = {}
 
 @asynccontextmanager
 async def mount(session_key: str, turn_id: int, workspace: str, *, external: _External | None = None,
-                discovery: dict[str, str] | None = None):
+                discovery: dict[str, str] | None = None, dispatch: DispatchReceipt | None = None):
     from ..memory import agents
     from ..tools import danger
     from .settings_store import vococo_enabled
@@ -193,9 +237,11 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
         yield None
         return
     denied = set(agents.runtime_for_session(session_key).get("disallowed_tools") or ())
-    server_name = external.name if external else NAME
+    server_name = external.name if external else BRAIN_NAME if dispatch is not None else NAME
     if external:
         tools = await _external_tools(external, discovery=discovery) if external_is_enabled(session_key, external) else {}
+    elif vococo_enabled() and dispatch is not None:
+        tools = await _brain_tools(session_key, denied)
     elif vococo_enabled():
         tools = {name: tool for name, tool in _registry().items() if not _denied(name, denied)}
     else:
@@ -206,7 +252,7 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
     token = secrets.token_urlsafe(32)
     cwd = danger.set_cwd(workspace, project_root=config.project_root_for(session_key))
     try:
-        binding = _Binding(contextvars.copy_context(), tools, asyncio.current_task(), server_name, session_key, external)
+        binding = _Binding(contextvars.copy_context(), tools, asyncio.current_task(), server_name, session_key, external, dispatch)
     finally:
         danger.reset_cwd(cwd)
     _bindings[token] = binding
@@ -318,6 +364,16 @@ def _active(binding: _Binding) -> bool:
     return binding.active and not binding.owner.done() and not binding.owner.cancelling()
 
 
+def _brain_available(binding: _Binding, name: str) -> bool:
+    if binding.dispatch is None:
+        return True
+    from ..memory import agents
+
+    if binding.dispatch.accepted.is_set():
+        return False  # 派单回执已提交，不再让同一轮发起查询或第二次派单。
+    return not brain_denied(name, agents.runtime_for_session(binding.session_key).get("disallowed_tools") or ())
+
+
 def _fingerprint(name, args):
     if name == "create_workbench_task":
         args = {k: v.strip() if isinstance(v, str) else v for k, v in args.items()}
@@ -334,11 +390,11 @@ def _result(text: str, *, error: bool = False) -> dict:
 
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
     from ..tools import danger
-    from .agy_trial import _APPROVAL_SECRET, _AUTH_HEADER
+    from .agy_trial import VOCOCO_MCP_READ, VOCOCO_MCP_WRITE, _APPROVAL_SECRET, _AUTH_HEADER, _approve_vococo_tool
     from .settings_store import vococo_enabled
     from referencing import Registry
 
-    internal = binding.server_name == NAME
+    internal = binding.external is None
     tool = binding.tools[name]
     if internal:
         if name == "search_library" and args.get("kind") == "":
@@ -357,7 +413,10 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         if (not _active(binding) or (internal and not vococo_enabled())
                 or (binding.external and not external_is_enabled(binding.session_key, binding.external))):
             return _result("本轮已结束或工具已关闭，操作未执行。", error=True)
-        read_only = internal and (name in _READ or (name == "lark_document" and args.get("operation") == "fetch"))
+        if not _brain_available(binding, name):
+            return _result("后台进度会自动回传，或该工具已被禁用，本次未执行。", error=True)
+        read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ)
+                                  or (name == "lark_document" and args.get("operation") == "fetch"))
         if not read_only:
             fingerprint = _fingerprint(name, args)
             if fingerprint in binding.writes:
@@ -375,13 +434,22 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
                 return _result("审批参数太长，请拆分后重试。", error=True)
             if not await danger.require_approval(f"Antigravity 请求 {name}", detail):
                 return _result("未批准，本次操作未执行。", error=True)
-        if not _active(binding) or (binding.external and not external_is_enabled(binding.session_key, binding.external)):
+        if binding.dispatch is not None and name in VOCOCO_MCP_WRITE:
+            decision, note = await _approve_vococo_tool(name, {"rawInput": args})
+            if decision != "allow":
+                binding.dispatch.denied_note = note
+                return _result(note, error=True)
+        if (not _active(binding) or (internal and not vococo_enabled()) or not _brain_available(binding, name)
+                or (binding.external and not external_is_enabled(binding.session_key, binding.external))):
             return _result("本轮已结束或工具配置发生变化，操作未执行。", error=True)
         if binding.external:
             result = await tool.handler(args, is_current=lambda: (
                 _active(binding) and external_is_enabled(binding.session_key, binding.external)))
         else:
             result = await tool.handler(args)
+        if (binding.dispatch is not None and name in {"vococo_create_task", "vococo_continue_task"}
+                and not result.get("isError")):
+            binding.dispatch.accept(result["structuredContent"])
     blocks = result.get("content", ()) if isinstance(result, dict) else ()
     raw = "\n".join(block["text"] for block in blocks if isinstance(block, dict)
                     and block.get("type") == "text" and isinstance(block.get("text"), str))

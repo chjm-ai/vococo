@@ -893,7 +893,19 @@ function handleEvent(e){
     else { loadConvs(); if(String(e.conv).startsWith("session:")){ loadVoiceSidebar(); loadCronSidebar(); } }
     return;
   }
-  if(e.type==="sync"){ loadConvs(); if(e.conv===S.conv) reloadHistory(true); return; }
+  if(e.type==="sync"){
+    loadConvs();
+    if(e.history_changed){
+      if(e.conv===S.conv && S.histLoading===e.conv){
+        (S.historyRefreshPending||(S.historyRefreshPending={}))[e.conv]=true;
+      }else if(e.conv===S.conv){
+        reloadHistory();  // 有正在回复的轮次时，由 done 后补拉，不覆盖流式气泡。
+      }else{
+        delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
+      }
+    }else if(e.conv===S.conv) reloadHistory(true);
+    return;
+  }
   // send_image 工具中途发的图(mid_turn):这一轮还没结束,后面还会有正文/工具事件。
   // 按 STREAMY 事件一样只挂进气泡/回放缓冲,不能走下面"回合结束"那一套(未读标记/
   // 清空回放缓冲/刷新侧栏),否则会把还没说完的这一轮拦腰截断成两条气泡。
