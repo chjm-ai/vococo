@@ -1273,6 +1273,15 @@
   #modelPop .mgrouplabel .mgmeta{display:flex;align-items:center;gap:6px;flex-shrink:0}
   #modelPop .mreset{font-size:var(--fs-sm);color:var(--dim2);font-weight:400;white-space:nowrap}
   #modelPop .mgrouplabel .mreset{max-width:13ch;overflow:hidden;text-overflow:ellipsis}
+  #modelPop .agy-quota summary{list-style:none;cursor:pointer;border-radius:var(--r-sm)}
+  #modelPop .agy-quota summary::-webkit-details-marker{display:none}
+  #modelPop .agy-quota summary:hover{background:var(--panel2)}
+  #modelPop .agy-quota summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+  #modelPop .agy-quota[open] .chev{transform:translateY(-1px) rotate(45deg)}
+  #modelPop .agy-quota-body{padding:var(--sp-2) var(--sp-4);font-size:var(--fs-sm);color:var(--dim);line-height:1.6}
+  #modelPop .agy-quota-body b{color:var(--text);font-weight:600}
+  #modelPop .agy-quota-group+.agy-quota-group{margin-top:var(--sp-2)}
+  #modelPop .agy-quota-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:var(--sp-2);align-items:baseline}
   #modelPop .agy-cli-row{display:flex;align-items:center;gap:var(--sp-1);padding-inline-end:var(--sp-4)}
   #modelPop .agy-cli-row .mi{flex:1;min-width:0}
   #modelPop .agy-cli-row .mgmeta{display:flex;align-items:center;gap:var(--sp-2);flex-shrink:0}

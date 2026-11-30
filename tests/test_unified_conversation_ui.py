@@ -188,7 +188,7 @@ def test_model_quota_reset_label_formats_relative_and_calendar_dates():
 
 
 def test_model_quota_reset_clock_refreshes_visible_dom_from_cached_data():
-    """每分钟计时器必须真正重算并更新标题，而不只是存在调用字符串。"""
+    """共用时钟更新重置文案，并及时刷新跨过重置点的 AGY 窗口。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("需要 Node 执行模型面板计时器")
@@ -197,22 +197,33 @@ def test_model_quota_reset_clock_refreshes_visible_dom_from_cached_data():
         html.index("function quotaRingLimit(data){") : html.index("function fmtUSD(n){")
     ]
     script = f"""
+const assert = require('node:assert/strict');
 let resetNode = {{dataset:{{m:'codex'}}, textContent:''}};
-let pop = {{hidden:false, querySelectorAll(selector){{
+let details, renderedAt, timer;
+let pop = {{hidden:false, querySelector:()=>details, querySelectorAll(selector){{
   return selector === '.mreset' ? [resetNode] : [];
 }}}};
 function $(selector){{ if(selector === '#modelPop') return pop; throw new Error(selector); }}
+function applyAgyQuota(el){{ assert.equal(el, details); renderedAt=Date.now(); }}
 var quotaResetClock = 0;
 var quotaGroupData = {{codex:{{limits:{{five_hour:{{resets_at:'2026-09-19T18:33:00+08:00'}}}}}}}};
-Date.now = () => new Date('2026-09-18T12:00:00+08:00').getTime();
-global.clearInterval = () => {{}};
-global.setInterval = (callback, delay) => {{
-  if(delay !== 60000) throw new Error('wrong interval '+delay);
-  callback();
-  return 7;
-}};
+let now = new Date('2026-09-18T12:00:00+08:00').getTime();
+Date.now = () => now;
+global.clearTimeout = () => {{}};
+global.setTimeout = (callback, delay) => {{ timer={{callback, delay}}; return 7; }};
 eval({json.dumps(source)});
 startQuotaResetClock();
+assert.equal(timer.delay,60000);
+timer.callback();
+assert.equal(resetNode.textContent,'明天 18:33 重置');
+details = {{open:true}};
+quotaGroupData['agy-native'] = {{groups:[{{limits:[{{resets_at:now/1000+1}}]}}]}};
+startQuotaResetClock();
+assert.equal(timer.delay,1000);
+now+=1000;
+timer.callback();
+assert.equal(renderedAt,now);
+assert.equal(timer.delay,60000);
 process.stdout.write(resetNode.textContent);
 """
     env = os.environ.copy()
