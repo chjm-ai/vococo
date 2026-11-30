@@ -1216,6 +1216,8 @@ function ringSvg(id){
     '</svg>'+
     '<span class="mqtip"></span></span>';
 }
+// Carbon 的 ID 无代号后缀；部分目录会把思考档位附在模型 ID 末尾。
+const HIDDEN_AGY_MENU_MODEL = /^agy-native:gemini-pro-orchestrator(?:-(?:neon|argon))?(?:-(?:low|medium|high|xhigh))?$/;
 function renderModelPop(){
   const pop=$("#modelPop"), cur=agyCopyActive() ? "agy-handoff" : curModel();
   const choices = (S.models.choices || []).filter(c=>S.surface!=="call" || c[2]!=="agy-native");
@@ -1223,13 +1225,16 @@ function renderModelPop(){
   var groupsShown = 0;
   MODEL_GROUPS.forEach(function(g){
     const gkey=g[0], gname=g[1];
-    const items = choices.filter(function(c){ return c[2]===gkey; });
-    if(!items.length) return;
+    const groupChoices = choices.filter(c=>c[2]===gkey);
+    if(!groupChoices.length) return;
+    // 只隐藏切换按钮；额度和已有会话继续使用完整清单。
+    const items = groupChoices.filter(([id])=>!HIDDEN_AGY_MENU_MODEL.test(id));
+    const showMeta = QUOTA_GROUPS.includes(gkey);
+    if(!items.length && !showMeta) return;
     if(groupsShown) html += '<div class="mdivider"></div>';
     groupsShown++;
     // 额度是账号级、组内所有模型共用(实测过,同组各模型接口返回完全一样)——
     // 圆环+重置时间挂在分组标题上查一次,不再每行重复挂一份。
-    const showMeta = QUOTA_GROUPS.includes(gkey);
     const meta = showMeta ? '<span class="mgmeta"><span class="mreset" data-m="'+esc(gkey)+'"></span>'+ringSvg(gkey)+'</span>' : "";
     html += '<div class="mgrouplabel"><span>'+esc(gname)+'</span>'+meta+'</div>';
     html += items.map(function(c){
