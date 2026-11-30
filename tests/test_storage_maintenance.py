@@ -101,6 +101,16 @@ def test_daily_samples_are_bounded_and_ignore_frequent_runs(tmp_path):
     assert report["samples"][0]["at"] == _NOW + 9 * _DAY
 
 
+def test_incomplete_worktree_scan_does_not_publish_a_partial_sample(tmp_path):
+    data = tmp_path.resolve()
+    old_file(data / "worktrees" / "owner" / "task" / "file")
+    report = storage.maintain(data, worktree_scan_ok=False, now=_NOW)
+    assert "工作树" not in report["sizes"] and "工作树" not in report["samples"][-1]["sizes"]
+    assert "工作树清单不完整" in report["errors"][0]
+    healthy = storage.maintain(data, now=_NOW + _DAY)
+    assert "工作树" in healthy["sizes"] and "工作树" not in healthy["samples"][0]["sizes"]
+
+
 def test_capacity_scan_does_not_double_count_nested_paths_or_hardlinks(tmp_path):
     data = tmp_path / "data"
     data.mkdir()

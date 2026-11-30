@@ -154,6 +154,20 @@ def set_status(nid: str, status: str, answer: str | None = None, *, expected: st
     return cur.rowcount > 0
 
 
+def refresh_expired_decision(nid: str, *, reason: str, detail: str, prompt: str) -> None:
+    # 刷新原提醒而不是新增，不改变排序时间，也不覆盖正在处理的决定。
+    c = _conn()
+    values = (reason, detail[:500], prompt[:2000])
+    cur = c.execute(
+        "UPDATE notices SET reason=?, detail=?, prompt=?, updated_at=? WHERE id=? "
+        "AND kind='decision' AND status='expired' AND (reason!=? OR detail!=? OR prompt!=?)",
+        (*values, time.time(), nid, *values),
+    )
+    c.commit()
+    if cur.rowcount:
+        _changed()
+
+
 def list_open(limit: int = 100) -> list[dict]:
     rows = _conn().execute(
         f"SELECT {_COLS} FROM notices WHERE status IN ({_OPEN_SQL}) "
