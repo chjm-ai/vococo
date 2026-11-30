@@ -1209,20 +1209,23 @@ var quotaResetClock = 0;
 var QUOTA_ARC = 50.27; // 2*PI*8,与 ctxRing 同值
 
 function ringSvg(id){
-  return '<span class="mring" data-m="'+esc(id)+'" data-state="loading">'+
-    '<svg class="qr" viewBox="0 0 20 20">'+
+  const isAgy = id === "agy-native";
+  const tag = isAgy ? "button" : "span";
+  const attrs = isAgy ? ' type="button" aria-label="Antigravity 额度详情"' : "";
+  return '<'+tag+' class="mring" data-m="'+esc(id)+'" data-state="loading"'+attrs+'>'+
+    '<svg class="qr" viewBox="0 0 20 20" aria-hidden="true">'+
     '<circle class="qt" cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2.5" opacity="0.15"/>'+
     '<circle class="qa" cx="10" cy="10" r="8" fill="none" stroke-width="2.5" stroke-linecap="round" '+
     'stroke-dasharray="50.27" stroke-dashoffset="50.27" transform="rotate(-90 10 10)"/>'+
     '</svg>'+
-    '<span class="mqtip"></span></span>';
+    '<span class="mqtip"></span></'+tag+'>';
 }
 // Carbon 的 ID 无代号后缀；部分目录会把思考档位附在模型 ID 末尾。
 const HIDDEN_AGY_MENU_MODEL = /^agy-native:gemini-pro-orchestrator(?:-(?:neon|argon))?(?:-(?:low|medium|high|xhigh))?$/;
 function renderModelPop(){
   const pop=$("#modelPop"), cur=agyCopyActive() ? "agy-handoff" : curModel();
-  const agyQuota = !pop.hidden && pop.querySelector(".agy-quota");
-  const quotaFocused = agyQuota && agyQuota.contains(document.activeElement);
+  const quotaFocused = !pop.hidden && pop.querySelector('.mring[data-m="agy-native"]:focus');
+  hideUsageTip();
   const choices = (S.models.choices || []).filter(c=>S.surface!=="call" || c[2]!=="agy-native");
   var html = "";
   var groupsShown = 0;
@@ -1236,15 +1239,8 @@ function renderModelPop(){
     if(!items.length && !showMeta) return;
     if(groupsShown) html += '<div class="mdivider"></div>';
     groupsShown++;
-    if(gkey === "agy-native"){
-      html += '<details class="agy-quota" data-m="agy-native">'+
-        '<summary class="mgrouplabel"><span>'+esc(gname)+'</span>'+
-        '<span class="mgmeta">额度 <i class="chev" aria-hidden="true"></i></span></summary>'+
-        '<div class="agy-quota-body" aria-live="polite"></div></details>';
-    }else{
-      const meta = showMeta ? '<span class="mgmeta"><span class="mreset" data-m="'+esc(gkey)+'"></span>'+ringSvg(gkey)+'</span>' : "";
-      html += '<div class="mgrouplabel"><span>'+esc(gname)+'</span>'+meta+'</div>';
-    }
+    const meta = showMeta ? '<span class="mgmeta"><span class="mreset" data-m="'+esc(gkey)+'"></span>'+ringSvg(gkey)+'</span>' : "";
+    html += '<div class="mgrouplabel"><span>'+esc(gname)+'</span>'+meta+'</div>';
     html += items.map(function(c){
       const id=c[0], label=c[1];
       const shortLabel = gkey==="agy-native" ? label : label.replace(/[(（][^)）]*[)）]\s*$/,"").trim();
@@ -1260,28 +1256,42 @@ function renderModelPop(){
   // #modelPop 为了让长列表能滚动设了 overflow-y:auto,浏览器会连带把 overflow-x
   // 也强制裁成非 visible(CSS 规范:两轴一边非 visible,另一边就跟着裁),
   // 卡片是绝对定位往圆环左侧展开的,会被裁没,看起来就是空白。
-  pop.querySelectorAll(".mring").forEach(ring=>{
-    ring.addEventListener("mouseenter", ()=>showUsageTip(ring));
-    ring.addEventListener("mouseleave", hideUsageTip);
-  });
-  const details = pop.querySelector(".agy-quota");
-  if(details && agyQuota){
-    details.replaceWith(agyQuota);
-    if(quotaFocused) agyQuota.querySelector("summary").focus({preventScroll:true});
-  }else if(details) bindAgyQuota(details);
+  pop.querySelectorAll(".mring").forEach(ring=>bindUsageRing(ring, quotaFocused));
   loadModelQuotas(choices);
   startQuotaResetClock();
 }
-var usageTipEl = null;
-function showUsageTip(ring){
-  var src = ring.querySelector(".mqtip");
-  if(!src || !src.innerHTML) return;
+function bindUsageRing(ring, restoreFocus){
+  const reveal = ()=>{ if(!usageTipPinned || usageTipRing === ring) showUsageTip(ring); };
+  const leave = ()=>{ if(usageTipRing === ring && !usageTipPinned) hideUsageTip(); };
+  ring.addEventListener("mouseenter", reveal);
+  ring.addEventListener("mouseleave", ()=>{ if(!ring.matches(":focus-visible")) leave(); });
+  if(ring.dataset.m !== "agy-native") return;
+  ring.addEventListener("focus", reveal);
+  ring.addEventListener("blur", leave);
+  ring.addEventListener("click", ()=>{
+    if(usageTipRing === ring && usageTipPinned) hideUsageTip();
+    else showUsageTip(ring, true);
+  });
+  if(restoreFocus) ring.focus({preventScroll:true});
+}
+var usageTipEl = null, usageTipRing = null, usageTipPinned = false;
+function showUsageTip(ring, pinned=usageTipRing === ring && usageTipPinned){
+  const isAgy = ring.dataset.m === "agy-native";
+  const html = ring.querySelector(".mqtip")?.innerHTML || (isAgy ? '<div class="mqt">查询额度中…</div>' : "");
+  if(!html) return;
   if(!usageTipEl){
     usageTipEl = document.createElement("div");
+    usageTipEl.id = "modelQuotaTip";
     usageTipEl.className = "mqfloat";
+    usageTipEl.setAttribute("role", "tooltip");
     document.body.appendChild(usageTipEl);
   }
-  usageTipEl.innerHTML = src.innerHTML;
+  if(usageTipRing !== ring) usageTipRing?.removeAttribute("aria-describedby");
+  usageTipRing = ring;
+  usageTipPinned = pinned;
+  if(isAgy) ring.setAttribute("aria-describedby", usageTipEl.id);
+  usageTipEl.classList.toggle("mqagy", isAgy);
+  if(usageTipEl.innerHTML !== html) usageTipEl.innerHTML = html;
   usageTipEl.style.display = "block";
   var rect = ring.getBoundingClientRect();
   var tw = usageTipEl.offsetWidth, th = usageTipEl.offsetHeight;
@@ -1293,7 +1303,12 @@ function showUsageTip(ring){
   usageTipEl.style.left = left + "px";
   usageTipEl.style.top = top + "px";
 }
-function hideUsageTip(){ if(usageTipEl) usageTipEl.style.display = "none"; }
+function hideUsageTip(){
+  usageTipRing?.removeAttribute("aria-describedby");
+  usageTipRing = null;
+  usageTipPinned = false;
+  if(usageTipEl) usageTipEl.style.display = "none";
+}
 var modelSwitching = new Set();
 function isModelSwitching(conv=S.conv){ return !!modelSwitching?.has(permConvId(conv)); }
 function chooseModelHandoff(){
@@ -1354,10 +1369,16 @@ async function pickModel(id){
 }
 $("#modelBtn").onclick=e=>{ e.stopPropagation(); const p=$("#modelPop");
   if(p.hidden){ closeComposerPopovers(p); renderModelPop(); p.hidden=false; } else { p.hidden=true; hideUsageTip(); } };
-document.addEventListener("click", e=>{ const b=$("#modelBox"); if(b && !b.contains(e.target)){ $("#modelPop").hidden=true; hideUsageTip(); } });
+document.addEventListener("click", e=>{
+  if($("#modelBox").contains(e.target) || usageTipEl?.contains(e.target)) return;
+  $("#modelPop").hidden=true;
+  hideUsageTip();
+});
+$("#modelPop").addEventListener("scroll", hideUsageTip);
+window.addEventListener("resize", hideUsageTip);
 
 // 模型面板里的订阅额度(重置时间 + 圆环 + hover 详情)
-// AGY 只在展开时查询，且由服务端统一缓存。
+// 仅打开模型菜单时取额度；AGY 由服务端统一缓存。
 async function loadUsage(model){
   const isAgy = model === "agy-native";
   const cached = quotaCache[model];
@@ -1378,7 +1399,7 @@ async function loadUsage(model){
   }
 }
 function quotaRingLimit(data){
-  return data?.limits?.five_hour;
+  return data?.provider === "agy" ? data.primary_limit : data?.limits?.five_hour;
 }
 function resetLabel(data, nowMs){
   return formatQuotaReset(quotaRingLimit(data)?.resets_at, nowMs);
@@ -1405,7 +1426,7 @@ function findRowEls(id){
 function startQuotaResetClock(){
   clearTimeout(quotaResetClock);
   const pop = $("#modelPop");
-  const agy = pop.querySelector(".agy-quota[open]") && quotaGroupData["agy-native"];
+  const agy = pop.querySelector('.mring[data-m="agy-native"]') && quotaGroupData["agy-native"];
   const deadlines = [agy?.expires_at, ...(agy?.groups?.flatMap(group=>group.limits.map(limit=>limit.resets_at)) || [])];
   const now = Date.now();
   const delay = Math.min(60000, ...deadlines.map(ts=>ts*1000-now).filter(ms=>ms>0));
@@ -1413,8 +1434,7 @@ function startQuotaResetClock(){
     if(pop.hidden) return;
     Object.keys(quotaGroupData).forEach(id=>{
       if(id === "agy-native"){
-        const details = pop.querySelector(".agy-quota[open]");
-        if(details) applyAgyQuota(details, quotaGroupData[id]);
+        applyUsageRow(id, quotaGroupData[id]);
         return;
       }
       const reset = findRowEls(id).reset;
@@ -1427,41 +1447,28 @@ function fmtUSD(n){ n=+n||0; return "$"+n.toFixed(2); }
 function fmtNum(n){ n=+n||0; return n.toLocaleString("en-US"); }
 function fmtPct(n){ if(n==null) return "-"; return (n*100).toFixed(1)+"%"; }
 
-function bindAgyQuota(details){
-  let pending = false;
-  details.addEventListener("toggle", async ()=>{
-    if(!details.open || pending) return;
-    pending = true;
-    delete quotaGroupData["agy-native"];
-    details.querySelector(".agy-quota-body").textContent = "查询中…";
-    agyQuotaRequest ??= loadUsage("agy-native").finally(()=>{ agyQuotaRequest = null; });
-    const data = await agyQuotaRequest;
-    pending = false;
-    if(!details.isConnected) return;
-    quotaGroupData["agy-native"] = data;
-    applyAgyQuota(details, data);
-    if(details.open) startQuotaResetClock();
-  });
+function agyWindowEnded(limit, now){
+  return !!limit.resets_at && limit.resets_at*1000 <= now;
 }
-function applyAgyQuota(details, data){
-  const body = details.querySelector(".agy-quota-body");
-  const html = renderAgyQuota(data);
-  if(body.innerHTML !== html) body.innerHTML = html;
-}
-function renderAgyQuota(data, now=Date.now()){
-  if(!data?.groups?.length) return esc(data?.error || "额度查询失败");
-  if(data.expires_at && data.expires_at*1000 <= now) return "暂无近期额度";
-  const notice = data.stale ? '<div>上次记录</div>' : "";
-  return notice + data.groups.map(group=>{
+function renderAgyQuota(data, now){
+  const used = !data.stale && agyWindowEnded(data.primary_limit, now) ? "待更新" : fmtPct(data.primary_limit.utilization);
+  let html = '<div class="mqh">Antigravity 订阅额度</div><div class="mqrow"><span>已用最多</span><b>'+used+'</b></div>';
+  const queried = data.fetched_at ? new Date(data.fetched_at*1000).toLocaleString("zh-CN", {
+    month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}) : "";
+  html += '<div class="mqrow mqsub">官方 CLI'+(queried ? ' · 查询于 '+esc(queried) : "")+'</div>';
+  if(data.stale) html += '<div class="mqrow">上次记录，当前额度未确认</div>';
+  if(data.refresh_error) html += '<div class="mqrow mqsub">'+esc(data.refresh_error)+'</div>';
+  return html + data.groups.map(group=>{
     const rows = group.limits.map(limit=>{
-      const reset = formatQuotaReset(limit.resets_at, now);
-      const remaining = !data.stale && limit.resets_at && !reset ? "待更新" : "剩 "+fmtPct(limit.remaining_fraction);
-      return '<div class="agy-quota-row"><span>'+esc(limit.label)+'</span><b>'+remaining+'</b><span>'+esc(reset)+'</span></div>';
+      const ended = agyWindowEnded(limit, now);
+      const remaining = ended && !data.stale ? "待更新" : "剩 "+fmtPct(limit.remaining_fraction);
+      const reset = ended ? "已到重置时间" : formatQuotaReset(limit.resets_at, now) || "重置时间未知";
+      return '<div class="mqrow agy-quota-row"><span>'+esc(limit.label)+'</span><b>'+remaining+'</b><span>'+esc(reset)+'</span></div>';
     }).join("");
-    return '<div class="agy-quota-group"><b>'+esc(group.name)+'</b>'+rows+'</div>';
+    return '<div class="mqsep"></div><div class="mqrow"><b>'+esc(group.name)+'</b></div>'+rows;
   }).join("");
 }
-function renderQuotaTooltip(data){
+function renderQuotaTooltip(data, now=Date.now()){
   var five = data && data.limits && data.limits.five_hour || {};
   var seven = data && data.limits && data.limits.seven_day || {};
   var html = '<div class="mqt">';
@@ -1506,6 +1513,8 @@ function renderQuotaTooltip(data){
     if(five.status) html += '<div class="mqrow"><span>状态</span><b>'+esc(five.status)+'</b></div>';
     var ts = typeof five.resets_at === "string" ? new Date(five.resets_at).getTime() : (five.resets_at||0)*1000;
     if(ts > Date.now()) html += '<div class="mqrow"><span>重置时间</span><b>'+new Date(ts).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})+'</b></div>';
+  } else if(data.provider === "agy"){
+    html += renderAgyQuota(data, now);
   } else {
     html += '<div class="mqh">额度信息</div><div class="mqrow"><span>暂无详细数据</span></div>';
   }
@@ -1513,43 +1522,52 @@ function renderQuotaTooltip(data){
   html += '</div>';
   return html;
 }
+function paintQuotaRing(ring, utilization, state){
+  const arc = ring.querySelector(".qa");
+  if(!arc) return;
+  const muted = utilization == null || state !== "ok";
+  const pct = muted ? 100 : Math.round(utilization*100);
+  arc.setAttribute("stroke-dashoffset", String(QUOTA_ARC * (1 - Math.min(100, pct)/100)));
+  arc.style.stroke = muted ? "var(--dim2)" : pct >= 90 ? "var(--err)" : pct >= 70 ? "var(--warn)" : "var(--ok)";
+}
 function applyUsageRow(id, data){
-  var els = findRowEls(id);
-  if(els.reset) els.reset.textContent = resetLabel(data);
-  var ring = els.ring;
+  const {ring,reset} = findRowEls(id);
   if(!ring) return;
-  var arc = ring.querySelector(".qa");
-  var tip = ring.querySelector(".mqtip");
-  var limit = quotaRingLimit(data);
-  if(!data || data.error || !limit){
-    ring.dataset.state = "error";
-    if(tip) tip.innerHTML = '<div class="mqt">'+esc(data && data.error || "额度查询失败")+'</div>';
-    if(arc){ arc.setAttribute("stroke-dashoffset","0"); arc.style.stroke="var(--dim2)"; }
-    return;
+  const now = Date.now(), isAgy = id === "agy-native";
+  const limit = quotaRingLimit(data);
+  const expired = isAgy && data?.expires_at && data.expires_at*1000 <= now;
+  const old = isAgy && limit && (data.stale || agyWindowEnded(limit, now));
+  const state = !limit || data.error || expired ? "error" : old ? "stale" : "ok";
+  if(reset){
+    reset.textContent = isAgy && state === "error" ? "额度未获取" :
+      state === "stale" ? (data.stale ? "上次记录" : "待更新") : resetLabel(data, now) || (isAgy ? "重置时间未知" : "");
   }
-  ring.dataset.state = "ok";
-  if(limit.utilization == null){
-    if(tip) tip.innerHTML = '<div class="mqt"><div class="mqh">订阅可用</div><div class="mqrow"><span>暂无具体百分比</span></div></div>';
-    if(arc){ arc.setAttribute("stroke-dashoffset","0"); arc.style.stroke="var(--dim2)"; }
-    return;
+  ring.dataset.state = state;
+  paintQuotaRing(ring, limit?.utilization, state);
+  const tip = ring.querySelector(".mqtip");
+  if(state === "error") tip.innerHTML = '<div class="mqt">'+esc(data?.error || (expired ? "暂无近期额度" : "额度查询失败"))+'</div>';
+  else if(limit.utilization == null) tip.innerHTML = '<div class="mqt"><div class="mqh">订阅可用</div><div class="mqrow"><span>暂无具体百分比</span></div></div>';
+  else tip.innerHTML = renderQuotaTooltip(data, now);
+  if(usageTipRing === ring) showUsageTip(ring);
+}
+function loadAgyQuota(){
+  if(!agyQuotaRequest){
+    delete quotaGroupData["agy-native"];
+    agyQuotaRequest = loadUsage("agy-native").finally(()=>{ agyQuotaRequest = null; });
   }
-  var pct = Math.round(limit.utilization * 100);   // 真实值,超 100% 也如实显示(美元口径下是可能的)
-  if(tip) tip.innerHTML = renderQuotaTooltip(data);
-  if(arc){
-    arc.setAttribute("stroke-dashoffset", String(QUOTA_ARC * (1 - Math.min(100, pct)/100)));
-    var color = "var(--ok)";
-    if(pct >= 90) color = "var(--err)"; else if(pct >= 70) color = "#d9a43a";
-    arc.style.stroke = color;
-  }
+  return agyQuotaRequest;
 }
 function loadModelQuotas(choices){
-  // 额度是账号级、组内所有模型共用,圆环挂在分组标题上,每组只查一次接口
-  // (用组内第一个模型的 id 代表整组去查,结果套到分组标题的圆环上)。
+  // 额度按账号共享，圆环挂在分组标题上，每组只查一次。
   QUOTA_GROUPS.forEach(function(gkey){
-    if(gkey === "agy-native") return;
-    var rep = choices.find(function(c){ return c[2]===gkey; });
+    const rep = choices.find(c=>c[2]===gkey);
     if(!rep) return;
-    loadUsage(rep[0]).then(function(data){ quotaGroupData[gkey]=data; applyUsageRow(gkey, data); });
+    const request = gkey === "agy-native" ? loadAgyQuota() : loadUsage(rep[0]);
+    request.then(data=>{
+      quotaGroupData[gkey] = data;
+      applyUsageRow(gkey, data);
+      if(gkey === "agy-native" && !$("#modelPop").hidden) startQuotaResetClock();
+    });
   });
 }
 function metaRow(k, v, pp, cls){

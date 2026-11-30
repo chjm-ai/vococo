@@ -199,12 +199,12 @@ def test_model_quota_reset_clock_refreshes_visible_dom_from_cached_data():
     script = f"""
 const assert = require('node:assert/strict');
 let resetNode = {{dataset:{{m:'codex'}}, textContent:''}};
-let details, renderedAt, timer;
-let pop = {{hidden:false, querySelector:()=>details, querySelectorAll(selector){{
+let agyRing, renderedAt, timer;
+let pop = {{hidden:false, querySelector:()=>agyRing, querySelectorAll(selector){{
   return selector === '.mreset' ? [resetNode] : [];
 }}}};
 function $(selector){{ if(selector === '#modelPop') return pop; throw new Error(selector); }}
-function applyAgyQuota(el){{ assert.equal(el, details); renderedAt=Date.now(); }}
+function applyUsageRow(id){{ assert.equal(id, 'agy-native'); renderedAt=Date.now(); }}
 var quotaResetClock = 0;
 var quotaGroupData = {{codex:{{limits:{{five_hour:{{resets_at:'2026-09-19T18:33:00+08:00'}}}}}}}};
 let now = new Date('2026-09-18T12:00:00+08:00').getTime();
@@ -216,7 +216,7 @@ startQuotaResetClock();
 assert.equal(timer.delay,60000);
 timer.callback();
 assert.equal(resetNode.textContent,'明天 18:33 重置');
-details = {{open:true}};
+agyRing = {{}};
 quotaGroupData['agy-native'] = {{groups:[{{limits:[{{resets_at:now/1000+1}}]}}]}};
 startQuotaResetClock();
 assert.equal(timer.delay,1000);
