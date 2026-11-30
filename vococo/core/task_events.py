@@ -136,6 +136,36 @@ def _deliver_research(task: dict) -> None:
                    "turn_id": turn_id})
 
 
+def _deliver_agy_result(task: dict) -> None:
+    from ..memory import session_store
+    from ..tools.danger import redact_secrets
+
+    source = task["source_session_key"]
+    if not source or task["agy_delivery_ts"] >= task["updated_at"]:
+        return
+    try:
+        if session_store.is_deleted_web_session(source):
+            tasks.mark_agy_delivered(task)
+            return
+        labels = {"done": "已完成", "failed": "失败", "cancelled": "已取消"}
+        detail = task["result_summary"] or (task["progress_note"] if task["status"] == "failed" else "")
+        text = redact_secrets(f"后台任务「{task['title']}」（`{task['id']}`）{labels[task['status']]}。")
+        if detail:
+            text += "\n\n" + redact_secrets(detail)
+        session_store.append_external(source, text, f"agy-task:{task['id']}:{task['updated_at']}")
+        session_store.set_pending_review(source, True)
+        tasks.mark_agy_delivered(task)
+        # sync 只刷新历史，不会结束来源聊天中另一条正在生成的回复。
+        _bridge_event({"conv": task["dispatch_chat_id"], "type": "sync", "history_changed": True})
+    except Exception as error:
+        print(f"[task_events] AGY 任务 {task['id']} 回传失败，重启后重试:{error}", flush=True)
+
+
+def recover_agy_results() -> None:
+    for task in tasks.pending_agy_results():
+        _deliver_agy_result(task)
+
+
 async def _finish_stream(task: dict, sink, reply, turn_id: int | None) -> None:
     if sink is not None and reply is not None:
         try:
@@ -169,6 +199,9 @@ async def emit_terminal(
             _deliver_research(task)
         except Exception as error:
             print(f"[task_events] 研究 {task_id} 回传失败，重启后重试:{error}", flush=True)
+    if task and tasks.is_agy_web_dispatch(task) and task["status"] in tasks.TERMINAL_STATUSES:
+        on_task_activity(task)
+        _deliver_agy_result(task)
     for handler in tuple(_terminal_handlers):
         try:
             await handler(task_id)

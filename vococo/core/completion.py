@@ -55,7 +55,9 @@ def from_task(task: dict, turn_id: int | None = None) -> Completion:
         metrics=agents.metrics_from_task(task),
     )
     platform, chat_id = task.get("dispatch_platform"), task.get("dispatch_chat_id")
-    if platform and chat_id and not (tasks.is_inline_research(task) and platform == "web"):
+    # AGY 在原聊天里写持久终态，不重复发易失的 Web 消息副本。
+    if (platform and chat_id and not tasks.is_agy_web_dispatch(task)
+            and not (tasks.is_inline_research(task) and platform == "web")):
         text = task["result_full"] if tasks.is_inline_research(task) and task["status"] == "done" else (
             f"{status_emoji(task['status'])} 任务「{task['title']}」{task['status']} — {event.text}"
         )

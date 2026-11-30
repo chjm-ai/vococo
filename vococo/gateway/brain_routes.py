@@ -19,6 +19,7 @@ from ..memory import agents, projects, session_store
 from ..tools import danger
 
 _request_agent_id: ContextVar[str | None] = ContextVar("brain_request_agent_id", default=None)
+_web_dispatch_source: ContextVar[str | None] = ContextVar("brain_web_dispatch_source", default=None)
 
 
 def bridge_agent_id() -> str:
@@ -205,26 +206,43 @@ def _registry():
     return connection
 
 
-def _access(agent: dict, connection: str = "") -> dict:
+def _access(agent: dict, connection: str = "", *, web_source: str | None = None) -> dict:
     source = agents.main_session_key(agent)
     runtime = agents.runtime_for_session(source)
     denied = sorted(set([*DENIED, *(runtime.get("disallowed_tools") or [])]))
     access = {"session": source, "mode": "standard", "remote_brain": True, "denied": denied}
+    if web_source:
+        access["session"] = web_source
+        source_denied = agents.runtime_for_session(web_source).get("disallowed_tools") or ()
+        # 网页回传由宿主写入，后台模型不能另起一轮回源聊天。
+        access["denied"] = sorted({*denied, *source_denied, "mcp__vococo__continue_session"})
     if connection:
         # 连接身份(MCP 前端已按上游凭据哈希):任务终态事件只投给同一连接。
         access["connection"] = connection[:64]
     return access
 
 
-def _create_atomic(data: dict, agent: dict, connection: str = "") -> dict:
-    title, prompt = _text(data, "title", 100), _text(data, "prompt", 60000)
+def _idempotency_key(data: dict) -> str:
     key = _text(data, "idempotency_key", 128)
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key):
         _reject(400, "idempotency_key 必须是 8..128 位 ASCII 安全字符")
+    source = _web_dispatch_source.get()
+    # 内部前缀不符合外部幂等键格式，且同名键在不同聊天中互不影响。
+    return "agy-web/" + hashlib.sha256(f"{source}\0{key}".encode()).hexdigest() if source else key
+
+
+def _web_conversation(source: str) -> str:
+    return "main" if source == config.SESSION_KEY else config.conversation_id_for_key(source)
+
+
+def _create_atomic(data: dict, agent: dict, connection: str = "") -> dict:
+    title, prompt = _text(data, "title", 100), _text(data, "prompt", 60000)
+    key = _idempotency_key(data)
     model = _model_choice(data)
     # 不带模型的旧请求保持原 payload 形态，部署后老幂等键仍能正常重放。
     payload = json.dumps([title, prompt, model] if model else [title, prompt], ensure_ascii=True)
-    access = _access(agent, connection)
+    web_source = _web_dispatch_source.get()
+    access = _access(agent, connection, web_source=web_source)
     conn = _registry()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -238,9 +256,12 @@ def _create_atomic(data: dict, agent: dict, connection: str = "") -> dict:
             return _owned_task(old["task_id"])
         task = tasks.create(
             title, prompt, cwd=agent["workdir"], cwd_explicit=True, origin="chat",
-            dispatch_platform="web", dispatch_chat_id=agent["main_conv"], agent_id=bridge_agent_id(),
+            dispatch_platform="web", agent_id=bridge_agent_id(),
+            dispatch_chat_id=_web_conversation(web_source) if web_source else agent["main_conv"],
             source_session_key=access["session"], source_access=access, commit=False,
         )
+        if web_source:
+            conn.execute("UPDATE tasks SET agy_delivery_ts=0 WHERE id=?", (task["id"],))
         if model:
             # 必须在任务起跑前写进 session_meta，执行器只认这里的会话模型。
             session_store.set_chosen_model(tasks.session_key(task["id"]), model)
@@ -258,6 +279,8 @@ def _owned_task(task_id: str) -> dict:
     task = tasks.get(task_id)
     if not record or not task or task["agent_id"] != bridge_agent_id() or task["origin"] != "chat":
         _reject(404, "外部任务不存在")
+    if tasks.is_agy_web_dispatch(task) and task["source_session_key"] != _web_dispatch_source.get():
+        _reject(404, "任务不属于当前网页会话")
     access = tasks.automatic_access(task)
     if (access.get("remote_brain") is not True or task["source_session_key"] != access.get("session")
             or task["source_session_key"] != record["source_session_key"]):
@@ -328,9 +351,7 @@ def _continue_task(data: dict, agent: dict, _connection: str = "") -> dict:
     不代表执行完成。"""
     target = _text(data, "id", 512)  # 裸 ID 或完整 key
     instruction = _text(data, "instruction", 60000)
-    key = _text(data, "idempotency_key", 128)
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key):
-        _reject(400, "idempotency_key 必须是 8..128 位 ASCII 安全字符")
+    key = _idempotency_key(data)
     model = _model_choice(data)
     existing = _registry().execute(
         "SELECT kind FROM brain_bridge_continuations WHERE idempotency_key=?", (key,)
@@ -488,6 +509,10 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
     from . import settings_store, web_bridge
 
     session_key, agent_id = _history_target(data, target)
+    task = tasks.task_for_session(session_key)
+    if task and tasks.is_agy_web_dispatch(task):
+        _owned_task(task["id"])  # 不能用完整会话 key 绕过网页任务归属校验。
+        _reject(409, "这是网页派发的任务，请用裸任务 ID 续接，结果会返回派单会话")
     current = session_store.get_chosen_model(session_key)
     if model and current.startswith("agy-native:") != model.startswith("agy-native:"):
         # set_chosen_model 对跨通道切换是静默忽略的；宁可拒绝，也不能假装换了模型。
@@ -514,7 +539,7 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
             sessions.release_queue_slot(session_key, text)
             _reject(409, "该会话未能切换到指定模型，本次未发送")
     # 先持久化 pending；投递或最终落库结果不确定时拒绝重放，不能重复执行。
-    access = _access(agent, connection)
+    access = _access(agent, connection, web_source=_web_dispatch_source.get())
     access["capabilities"] = {"skills": [], "mcp": []}
     try:
         web_bridge.deliver(session_key, text, source_access=access)
@@ -842,6 +867,29 @@ _HANDLERS = {"create_task": _create_task, "get_task": _get_task, "cancel_task": 
              "search_history": _search_history}
 
 
+async def _run(operation: str, data: dict, agent: dict, connection: str = "") -> dict:
+    if operation == "search_history":
+        return await asyncio.to_thread(_HANDLERS[operation], data, agent, connection)
+    return _HANDLERS[operation](data, agent, connection)
+
+
+async def call_web_tool(operation: str, data: dict, session_key: str) -> dict:
+    """只供已绑定网页轮次的本机 MCP 使用；外部 HTTP 不接收来源会话。"""
+    agent = _agent()
+    agent_token = _request_agent_id.set(agent["id"])
+    source_token = _web_dispatch_source.set(session_key)
+    try:
+        result = await _run(operation, data, agent)
+        if operation in {"create_task", "continue_task"}:
+            task = tasks.get(result["id"])
+            result["returns_here"] = bool(task and tasks.is_agy_web_dispatch(task)
+                                          and task["source_session_key"] == session_key)
+        return result
+    finally:
+        _web_dispatch_source.reset(source_token)
+        _request_agent_id.reset(agent_token)
+
+
 async def handle_brain(request: web.Request) -> web.Response:
     _authenticate(request)
     operation = request.match_info["operation"]
@@ -856,10 +904,7 @@ async def handle_brain(request: web.Request) -> web.Response:
     token = _request_agent_id.set(agent["id"])
     try:
         data = await _payload(request, operation)
-        if operation == "search_history":
-            result = await asyncio.to_thread(_HANDLERS[operation], data, agent, connection)
-        else:
-            result = _HANDLERS[operation](data, agent, connection)
+        result = await _run(operation, data, agent, connection)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     finally:
         _request_agent_id.reset(token)

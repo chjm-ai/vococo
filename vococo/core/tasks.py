@@ -193,6 +193,7 @@ def _conn() -> sqlite3.Connection:
             ("execution_profile", "execution_profile TEXT NOT NULL DEFAULT ''"),
             ("review_cwd", "review_cwd TEXT"),
             ("research_delivered_at", "research_delivered_at REAL"),
+            ("agy_delivery_ts", "agy_delivery_ts REAL"),
             # 所属 Agent(派发时从来源会话推出来,见 task_runner.dispatch)+ 最近一轮的运行指标
             # (见 set_run_metrics),给 Agent 的运行记录 / 复盘当数据
             ("agent_id", "agent_id TEXT"),
@@ -341,6 +342,25 @@ def automatic_access(task: dict) -> dict:
 def is_inline_research(task: dict) -> bool:
     # NULL 是旧任务；空串表示新任务缺少来源，也不能再新建 task: 会话。
     return task.get("kind") == "research" and task.get("source_session_key") is not None
+
+
+def is_agy_web_dispatch(task: dict) -> bool:
+    return task.get("agy_delivery_ts") is not None
+
+
+def pending_agy_results() -> list[dict]:
+    rows = _conn().execute(
+        "SELECT * FROM tasks WHERE agy_delivery_ts<updated_at AND status IN ('done','failed','cancelled') "
+        "ORDER BY updated_at"
+    ).fetchall()
+    return [_row(row) for row in rows]
+
+
+def mark_agy_delivered(task: dict) -> None:
+    connection = _conn()
+    connection.execute("UPDATE tasks SET agy_delivery_ts=? WHERE id=? AND agy_delivery_ts<?",
+                       (task["updated_at"], task["id"], task["updated_at"]))
+    connection.commit()
 
 
 def conversation_id(task: dict) -> str:

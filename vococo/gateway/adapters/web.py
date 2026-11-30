@@ -1280,9 +1280,12 @@ class WebAdapter:
                     or body.get("engine_segment", segment) != segment):
                 raise ModelChangedError
             expected = body.get("agy_trial_model", "")
-            command = is_command(str(body.get("text") or "").strip())
-            native_involved = (agy_trial.is_native_model(selected)
-                               or (isinstance(expected, str) and agy_trial.is_native_model(expected)))
+            text = str(body.get("text") or "").strip()
+            command = is_command(text)
+            clarify_reply = text.startswith("/clarify ")
+            # 审批按钮走 /send，但由网关在进模型前消费，不能要求按钮带模型标记。
+            native_marker = isinstance(expected, str) and agy_trial.is_native_model(expected)
+            native_involved = not clarify_reply and (agy_trial.is_native_model(selected) or native_marker)
             if native_involved:
                 spec = await agy_trial.native_spec()
                 if session_store.get_chosen_model(key) != selected:
@@ -1307,18 +1310,17 @@ class WebAdapter:
                             session_store.set_model_preferences(key, norm_id, {"effort": suffix})
                         expected = norm_id
             trial_model = selected if agy_trial.is_trial_model(selected) else ""
-            manual_only = (agy_trial.is_native_model(trial_model)
-                           or (isinstance(expected, str) and agy_trial.is_native_model(expected)) or not command)
+            manual_only = not clarify_reply and (agy_trial.is_native_model(trial_model) or native_marker or not command)
             if expected != trial_model and manual_only:
                 logging.getLogger(__name__).info("网页发送模型不同步: session=%s marker_present=%s", key, bool(expected))
                 return web.json_response({"code": "model_mismatch", "error": "模型未同步，消息未发送。请确认模型后重试。"}, status=409)
-            if trial_model and manual_only:
+            if trial_model and (manual_only or clarify_reply):
                 from ...tools import danger
 
                 text = body.get("text")
                 if isinstance(text, str) and danger.redact_secrets(text) != text:
                     return web.json_response({"error": "这段文字可能含凭据，未发送或保存"}, status=400)
-                if not agy_trial.enabled() or not agy_trial.accepts_session(key):
+                if manual_only and (not agy_trial.enabled() or not agy_trial.accepts_session(key)):
                     return web.json_response({"error": "这个会话的 Antigravity 试用不可用，请切换模型"}, status=400)
                 if command and any(body.get(field) for field in ("images", "audios", "files", "videos", "library_refs")):
                     return web.json_response({"error": "命令和附件请分开发送，本轮未发送。"}, status=400)

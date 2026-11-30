@@ -119,7 +119,7 @@ async def _call(port: int, bridge: str, operation: str, data: dict) -> dict[str,
     return {**result, "receipt": receipt, "bridge_elapsed_ms": elapsed}
 
 
-def _register_tasks(server: FastMCP, port: int, bridge: str) -> None:
+def _register_tasks(server: FastMCP, call) -> None:
     @server.tool(annotations=_CREATE, description=(
         "仅当没有明确关联的已有任务时新建。先检查当前对话的任务ID，必要时搜索历史并读取相关会话；"
         "明确属于同一任务时优先 vococo_continue_task，多个候选或关系不明确时先问用户。"
@@ -134,7 +134,7 @@ def _register_tasks(server: FastMCP, port: int, bridge: str) -> None:
         idempotency_key: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{8,128}$")],
         model: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "create_task", {"title": title, "prompt": prompt,
+        return await call("create_task", {"title": title, "prompt": prompt,
                            "idempotency_key": idempotency_key, "model": model})
 
     @server.tool(annotations=_CONTINUE, description=(
@@ -156,19 +156,19 @@ def _register_tasks(server: FastMCP, port: int, bridge: str) -> None:
         agent_id: Identifier | None = None,
         model: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "continue_task", {"id": id, "instruction": instruction,
+        return await call("continue_task", {"id": id, "instruction": instruction,
                            "idempotency_key": idempotency_key, "agent_id": agent_id, "model": model})
 
     @server.tool(annotations=_READ, description="查询本连接创建的任务状态及结果。next_offset 非空时继续分页；queued/running 不代表完成。")
     async def vococo_get_task(id: Identifier, offset: Offset = 0, length: Length = 8000) -> dict[str, Any]:
-        return await _call(port, bridge, "get_task", {"id": id, "offset": offset, "length": length})
+        return await call("get_task", {"id": id, "offset": offset, "length": length})
 
     @server.tool(annotations=_CANCEL, description="请求取消本连接创建的任务。cancel_requested 仅表示已受理，需再查终态；已发生的操作不会回滚。")
     async def vococo_cancel_task(id: Identifier) -> dict[str, Any]:
-        return await _call(port, bridge, "cancel_task", {"id": id})
+        return await call("cancel_task", {"id": id})
 
 
-def _register_history(server: FastMCP, port: int, bridge: str) -> None:
+def _register_history(server: FastMCP, call) -> None:
     @server.tool(annotations=_READ, description=(
         "列出本连接可读取的全部 Vococo Agent（稳定 agent_id、名称、可否派单、名下会话数 session_count），"
         "相当于「按 Agent 分组」的总览，先用它拿到 agent_id 再查会话。query 可选，按名称或 agent_id 模糊筛"
@@ -177,7 +177,7 @@ def _register_history(server: FastMCP, port: int, bridge: str) -> None:
         offset: Offset = 0, limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50,
         query: Query | None = None,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "list_agents", {"offset": offset, "limit": limit, "query": query})
+        return await call("list_agents", {"offset": offset, "limit": limit, "query": query})
 
     @server.tool(annotations=_READ, description=(
         "列出历史会话（每条带所属 agent_id、agent_name、会话 key、标题、最后轮次）；默认列全部可读 Agent，"
@@ -190,7 +190,7 @@ def _register_history(server: FastMCP, port: int, bridge: str) -> None:
         agent_id: Identifier | None = None, all_agents: Annotated[bool | None, Field(strict=True)] = None,
         query: Query | None = None,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "list_sessions", {"agent_id": agent_id, "all_agents": all_agents,
+        return await call("list_sessions", {"agent_id": agent_id, "all_agents": all_agents,
                                                         "offset": offset, "limit": limit, "query": query})
 
     @server.tool(annotations=_READ, description=(
@@ -202,7 +202,7 @@ def _register_history(server: FastMCP, port: int, bridge: str) -> None:
         before_id: Annotated[int | None, Field(strict=True, ge=1, le=2**63 - 1)] = None,
         limit: Annotated[int, Field(strict=True, ge=1, le=20)] = 8,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "search_history", {"query": query, "agent_id": agent_id,
+        return await call("search_history", {"query": query, "agent_id": agent_id,
                            "before_id": before_id, "limit": limit})
 
     @server.tool(annotations=_READ, description=(
@@ -216,18 +216,27 @@ def _register_history(server: FastMCP, port: int, bridge: str) -> None:
         turn_id: Annotated[int | None, Field(strict=True, ge=1, le=2**63 - 1)] = None,
         offset: Offset = 0, length: Length = 8000, agent_id: Identifier | None = None,
     ) -> dict[str, Any]:
-        return await _call(port, bridge, "read_session", {"key": key, "agent_id": agent_id, "before_id": before_id,
+        return await call("read_session", {"key": key, "agent_id": agent_id, "before_id": before_id,
                            "turn_id": turn_id, "offset": offset, "length": length})
+
+
+def tool_server(call) -> FastMCP:
+    server = FastMCP("vococo-brain")
+    _register_tasks(server, call)
+    _register_history(server, call)
+    return server
 
 
 def create_server(port: int = 8852, bridge_port: int = 8848) -> FastMCP:
     if not all(type(value) is int and 1 <= value <= 65535 for value in (port, bridge_port)):
         raise ValueError("端口必须在1..65535之间")
-    upstream, bridge = _tokens()
-    server = FastMCP("vococo-brain")
+    _, bridge = _tokens()
+
+    async def call(operation, data):
+        return await _call(bridge_port, bridge, operation, data)
+
+    server = tool_server(call)
     server._vococo_port = port
-    _register_tasks(server, bridge_port, bridge)
-    _register_history(server, bridge_port, bridge)
     return server
 
 

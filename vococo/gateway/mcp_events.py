@@ -159,7 +159,8 @@ def record_terminal(task: dict) -> bool:
     事件箱表与桥登记表必须在同一个库、同一连接里查(部署时 VOCOCO_MCP_EVENTS_DB 指向
     voice.db);测试夹具照此设置。
     """
-    if not task or task.get("status") not in _ACTIVE or not task.get("agent_id"):
+    if (not task or task.get("status") not in _ACTIVE or not task.get("agent_id")
+            or task.get("agy_delivery_ts") is not None):
         return False
     conn = connect()
     try:
@@ -207,7 +208,8 @@ def scan_once() -> int:
     try:
         rows = tasks._conn().execute(
             "SELECT t.* FROM tasks t JOIN brain_bridge_tasks b ON b.task_id=t.id "
-            "WHERE t.status IN ('done','failed','cancelled') ORDER BY t.updated_at DESC LIMIT 500"
+            "WHERE t.agy_delivery_ts IS NULL AND t.status IN ('done','failed','cancelled') "
+            "ORDER BY t.updated_at DESC LIMIT 500"
         ).fetchall()
     except Exception:  # noqa: BLE001 —— 桥还没建表(未启用远程接入)时无事可做
         return 0

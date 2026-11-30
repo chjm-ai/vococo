@@ -124,15 +124,11 @@ async def test_buffered_finish_cannot_bypass_deadline(monkeypatch):
     assert not client.trace.finish_received
 
 
-def test_settings_open_native_tools_but_keep_task_approval():
+def test_settings_open_native_tools_but_disable_turn_local_timers():
     data = json.loads(agy_trial.SETTINGS_ACP)
     assert data['allowNonWorkspaceAccess'] is True
     assert data['toolPermission'] == 'always-proceed'
-    assert sorted(data['permissions']['ask']) == [
-        'mcp(vococo-local/vococo_cancel_task)',
-        'mcp(vococo-local/vococo_continue_task)',
-        'mcp(vococo-local/vococo_create_task)',
-    ]
+    assert data['permissions']['deny'] == ['schedule(*)']
 
 
 @pytest.mark.anyio
@@ -652,6 +648,26 @@ async def test_prompt_deadline_classifies_timeout_and_reclaims_process(tmp_path,
         await collect(agy_acp.stream_turn(tmp_path, 0.5, 'new', '合成验证', max_timeout=0.51))
     assert raised.value.code == error
     assert reclaimed == [proc]
+
+
+@pytest.mark.anyio
+async def test_accepted_dispatch_shortens_deadline_even_without_upstream_reply():
+    accepted = asyncio.Event()
+    proc = Proc([])
+    proc.stdout = asyncio.StreamReader()  # ACP 不再送任何帧，包括结束帧。
+    client = agy_acp._Client(proc, set())
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(30) as deadline:
+            original = deadline.when()
+            watch = asyncio.create_task(agy_acp._dispatch_deadline(accepted, deadline))
+            await asyncio.sleep(0)
+            assert deadline.when() == original
+            accepted.set()
+            await watch
+            assert deadline.when() < original - 20
+            await collect(agy_acp._stream_prompt(client, 's', '已接单', deadline, original, 90,
+                                                 dispatch_accepted=accepted))
+    assert deadline.expired()
 
 
 def test_mcp_servers_requires_explicit_stdio_command(tmp_path):
