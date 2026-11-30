@@ -40,8 +40,8 @@ const agy=["agy-native:gemini-4-neon", "Gemini 4 Neon", "agy-native"];
 const nextOrchestrator=["agy-native:gemini-pro-orchestrator-other", "Orchestrator (Other)", "agy-native"];
 const apiModel=["deepseek-flash", "DeepSeek Flash", "api"];
 const S={surface:"chat", model:hidden[0][0], models:{choices:[...hidden, variant, agy, nextOrchestrator, apiModel]}};
-const pop={querySelectorAll:()=>[]};
-const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, startQuotaResetClock=()=>{};
+const pop={querySelector:()=>null, querySelectorAll:()=>[]};
+const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, startQuotaResetClock=()=>{}, bindAgyQuota=()=>{};
 let quotaChoices;
 const loadModelQuotas=choices=>{ quotaChoices=choices; };
 const renders=([id])=>pop.innerHTML.includes('data-m="'+id+'"');
@@ -60,42 +60,64 @@ assert.deepEqual(quotaChoices,[apiModel]);
 ''')
 
 
-def test_agy_quota_uses_server_cache_and_marks_past_windows_as_history():
+def test_agy_quota_loads_on_expand_and_displays_official_groups():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
-    source = page[page.index("function loadUsage("):page.index("function metaRow(")]
+    source = page[page.index("async function loadUsage("):page.index("function metaRow(")]
     _run_node(source, r'''
 const assert=require("node:assert/strict");
-const quotaCache={}, esc=x=>x;
-let agyQuotaInFlight=null;
-const model="agy-native";
-let now=1800000000000, calls=0;
+const quotaCache={}, quotaGroupData={}, esc=x=>x;
+const QUOTA_GROUPS=["agy-native"];
+let now=1800000000000, calls=0, agyQuotaRequest=null;
+startQuotaResetClock=()=>{};
 Date.now=()=>now;
-const limit={label:"5 小时", remaining_fraction:0.25, utilization:0.75, resets_at:now/1000+10};
-let reply={status:200, body:{provider:"agy", source:"official_cli", fetched_at:now/1000,
-  primary_limit:limit, groups:[{name:"Gemini Models", limits:[limit]}], retry_after:295}};
-const api=async()=>{
+const limit={label:"5 小时", remaining_fraction:0.25, resets_at:now/1000+10};
+const weekly={label:"每周", remaining_fraction:0.8, resets_at:now/1000+7200};
+const data={provider:"agy", groups:[{name:"Gemini Models", limits:[limit,weekly]},
+  {name:"Claude and GPT models", limits:[weekly]}], expires_at:now/1000+86400};
+let reply={status:200, body:data};
+const api=async(path,opts,behavior)=>{
+  assert.equal(path,"/api/usage?model=agy-native");
+  assert.equal(behavior.trackService,false);
   calls++;
   const {status,body}=reply;
   return {ok:status===200, status, json:async()=>body};
 };
+function quotaDetails(){
+  const body={};
+  const details={body,open:false, isConnected:true, querySelector:()=>body, addEventListener:(type,fn)=>{
+    assert.equal(type,"toggle"); details.toggle=fn;
+  }};
+  bindAgyQuota(details);
+  return details;
+}
 (async()=>{
-  const pending=loadUsage(model);
-  assert.equal(loadUsage("agy-handoff"),pending,"同一页面并发打开额度只发一个请求");
-  const data=await pending;
-  assert.match(resetLabel(data), /^最低剩 25%/);
-  assert.match(renderQuotaTooltip(data), /官方 CLI · 查询于/);
+  const first=quotaDetails();
+  loadModelQuotas([["agy-native:gemini", "Gemini", "agy-native"]]);
+  await first.toggle();
+  assert.equal(calls,0);
+  first.open=true;
+  const pending=first.toggle();
+  assert.equal(first.body.textContent,"查询中…");
+  first.isConnected=false;
+  const details=quotaDetails(), body=details.body;
+  details.open=true;
+  await Promise.all([pending,details.toggle(),details.toggle()]);
+  assert.equal(calls,1,"重开模型菜单也复用进行中的请求");
+  assert.equal(first.body.innerHTML,undefined,"不更新已卸载的面板");
+  assert.match(body.innerHTML,/Gemini Models.*5 小时.*剩 25\.0%.*重置.*每周.*剩 80\.0%.*Claude and GPT models/);
   now+=10000;
-  assert.equal(resetLabel(await loadUsage(model)),"上次记录");
-  assert.match(renderQuotaTooltip(data), /当前额度未确认/);
-  assert.match(renderQuotaTooltip(data), /25\.0%/);
-  assert.match(renderQuotaTooltip(data), /已过原定重置时间/);
-  assert.equal(calls,1);
-  now+=285000;
-  reply={status:502, body:{provider:"agy", error:"官方 CLI 提示：当前地区不支持 Antigravity", retry_after:300}};
-  assert.equal(await loadUsage(model),reply.body);
-  assert.equal(resetLabel(reply.body),"额度未获取");
-  assert.equal(await loadUsage(model),reply.body);
-  assert.equal(calls,2);
+  assert.match(renderAgyQuota(data),/5 小时.*待更新.*每周.*剩 80\.0%/);
+  assert.doesNotMatch(renderAgyQuota(data),/25\.0%/);
+  const stale={...data,stale:true};
+  assert.match(renderAgyQuota(stale),/上次记录.*剩 25\.0%/);
+  assert.equal(renderAgyQuota(stale,stale.expires_at*1000),"暂无近期额度");
+  reply={status:502, body:{provider:"agy", error:"官方 CLI 提示：当前地区不支持 Antigravity"}};
+  details.open=false;
+  await details.toggle();
+  details.open=true;
+  await details.toggle();
+  assert.equal(calls,2,"展开时向服务端取数，不再在浏览器另存一份缓存");
+  assert.equal(body.innerHTML,reply.body.error);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 ''')
 
