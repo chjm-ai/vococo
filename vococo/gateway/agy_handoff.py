@@ -1,14 +1,16 @@
-"""本机 CLI 交接：准备可检查的文本快照，不读取会话正文或执行 agy。"""
+"""本机 CLI 交接：准备可检查的上下文和技能快照，不读取会话正文或执行 agy。"""
 
 import json
 import os
 import re
 import secrets
-import shutil
+import stat
 import sys
+import tomllib
 from contextlib import suppress
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
+from typing import NamedTuple
 
 _MAX_FILE = 128 * 1024
 
@@ -26,80 +28,156 @@ def _small_text(path: Path):
     return data.decode('utf-8', errors='replace')
 
 
-_WEBPPT_SKILL = 'webppt-maker'
-_SKILL_SUFFIXES = {'.md', '.txt', '.py', '.sh', '.zsh', '.js', '.mjs', '.ts', '.html', '.css', '.svg'}
+_SKILL_SUFFIXES = {'.md', '.txt', '.py', '.sh', '.zsh', '.js', '.mjs', '.ts', '.html', '.css', '.svg',
+                   '.json', '.toml'}
+_SKILL_SKIP_DIRS = {'.git', '.venv', '.cache', '.pytest_cache', '__pycache__', 'node_modules', 'private',
+                    'output', 'outputs', 'dist', 'build'}
+# 该 Skill 的安装目录同时存放未纳入公开模板的私有资产（见其 SKILL.md）。
+_PRIVATE_SKILL_RESOURCES = {'webppt-maker': ['data/templates']}
+_SKILL_SKIP_FILES = {'.git', '.gitignore', '.gitattributes', '.DS_Store'}
+_SKILL_METADATA = {'uv.lock', 'poetry.lock', 'LICENSE', 'COPYING', 'NOTICE'}
+_IMAGE_HEADERS = {'.png': b'\x89PNG\r\n\x1a\n', '.jpg': b'\xff\xd8\xff', '.jpeg': b'\xff\xd8\xff'}
+_MAX_SKILL_FILE = 2 * 1024 * 1024
+_MAX_SKILL_BYTES = 8 * 1024 * 1024
+_MAX_SKILL_FILES = 512
+_MAX_SKILL_TOTAL = 32 * 1024 * 1024
+_SKILL_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 _SKILL_SECRET_VALUE = re.compile(
-    r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_\-]{16,}|AIza[A-Za-z0-9_\-]{30,}|'
-    r'gh[pousr]_[A-Za-z0-9]{20,})|\b(?:api[_-]?key|password|access[_-]?token)\b["\']?\s*[:=]\s*'
-    r'["\'][A-Za-z0-9_+./=-]{12,}["\']', re.I,
+    rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_\-]{16,}|AIza[A-Za-z0-9_\-]{30,}|'
+    rb'gh[pousr]_[A-Za-z0-9]{20,})|\b(?:api[_-]?key|password|access[_-]?token|client[_-]?secret)\b["\']?\s*[:=]\s*'
+    rb'["\'][A-Za-z0-9_+./=-]{12,}["\']|\bhttps?://[^\s/:@]+:[^\s/@]+@|'
+    rb'\bauthorization["\']?\s*[:=]\s*["\']?(?:basic|bearer)\s+\S{8,}', re.I,
 )
 _SKILL_SECRET_NAME = re.compile(r'credential|password|secrets?|(?:^|[-_])token(?:[-_.]|$)|private[-_]?key', re.I)
+# 模板的设计 tokens 是普通数据；只拒绝凭据字段。
+_SECRET_CONFIG_KEYS = {
+    'token', 'apikey', 'xapikey', 'secret', 'authorization', 'password', 'passwd', 'privatekey',
+    'clientsecret', 'accesstoken', 'refreshtoken', 'idtoken', 'oauthtoken', 'credential', 'credentials', 'secretkey',
+}
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def _skill_text(path: Path) -> str | None:
-    if (path.name.startswith('.') or _SKILL_SECRET_NAME.search(path.name)
-            or path.suffix.lower() not in _SKILL_SUFFIXES):
-        return None
-    text = _small_text(path)
-    return text if text is not None and not _SKILL_SECRET_VALUE.search(text) else None
+class _SkillUnavailable(ValueError):
+    pass
 
 
-def _webppt_outline(folder: Path) -> dict[str, str]:
-    # 确认原入口有效，但不复制其中的制作指令；大纲只依赖单独的参考文档。
-    refs = folder / 'references'
-    if folder.is_symlink() or refs.is_symlink():
-        return {}
-    entry = _skill_text(folder / 'SKILL.md')
-    outline = _skill_text(refs / 'outline.md')
-    if not entry or not outline:
-        return {}
-    text = (
-        '---\nname: webppt-maker\n'
-        'description: 仅支持 PPT 或汇报文档的叙事大纲与制作大纲。\n---\n\n'
-        '# Antigravity 交接范围\n\n'
-        '当前 `SKILL.md` 使用原技能的 `references/outline.md` 作为正文，仅支持 A/B 大纲阶段。'
-        '下文提到 C 阶段仅用于判断何时停止，不执行 C 阶段。'
-        'HTML 制作、模板和 PPTX 导出未交接；如需要这些能力，请如实告知用户。\n\n'
-        f'{outline}'
-    )
-    return {'SKILL.md': text} if len(text.encode('utf-8')) <= _MAX_FILE else {}
+class _SkillFile(NamedTuple):
+    content: bytes
+    executable: bool
 
 
-def _portable_skill(folder: Path):
+def _check_skill_name(name: str) -> None:
+    if name.startswith('.') or _SKILL_SECRET_NAME.search(name) or not name.isprintable():
+        raise _SkillUnavailable('含不允许交接的隐藏、私有配置或凭据文件')
+
+
+def _read_skill_file(fd: int, name: str, relative: str) -> _SkillFile:
+    _check_skill_name(name)
+    suffix = Path(name).suffix.lower()
+    header = _IMAGE_HEADERS.get(suffix)
+    if not header and suffix not in _SKILL_SUFFIXES and name not in _SKILL_METADATA:
+        raise _SkillUnavailable(f'不支持的文件类型：{relative}')
+    try:
+        raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(raw, 'rb') as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise _SkillUnavailable(f'不是可交接的普通文件：{relative}')
+            data = file.read(((_MAX_FILE if relative == 'SKILL.md' else _MAX_SKILL_FILE)) + 1)
+    except OSError:
+        raise _SkillUnavailable(f'文件不可读或为链接：{relative}') from None
+    if len(data) > (_MAX_FILE if relative == 'SKILL.md' else _MAX_SKILL_FILE):
+        raise _SkillUnavailable(f'文件超过大小限制：{relative}')
+    if _SKILL_SECRET_VALUE.search(data):
+        raise _SkillUnavailable('检测到疑似凭据，未交接该 Skill')
+    if header:
+        if not data.startswith(header):
+            raise _SkillUnavailable(f'图片类型不匹配：{relative}')
+    else:
+        _validate_skill_text(data, name, suffix, relative)
+    return _SkillFile(data, bool(info.st_mode & stat.S_IXUSR))
+
+
+def _contains_config_credentials(value) -> bool:
+    if isinstance(value, dict):
+        return any((child and re.sub(r'[\W_]+', '', key.casefold()) in _SECRET_CONFIG_KEYS)
+                   or _contains_config_credentials(child) for key, child in value.items())
+    if isinstance(value, list):
+        return any(_contains_config_credentials(item) for item in value)
+    return False
+
+
+def _validate_skill_text(data: bytes, name: str, suffix: str, relative: str) -> None:
+    metadata = None
+    try:
+        if b'\0' in data:
+            raise ValueError
+        text = data.decode('utf-8')
+        if suffix == '.json':
+            metadata = json.loads(text)
+        elif suffix == '.toml' or name in {'uv.lock', 'poetry.lock'}:
+            metadata = tomllib.loads(text)
+        has_credentials = _contains_config_credentials(metadata)
+    except (ValueError, RecursionError):
+        raise _SkillUnavailable(f'文本或配置文件格式无效：{relative}') from None
+    if has_credentials:
+        raise _SkillUnavailable('检测到配置含凭据字段，未交接该 Skill')
+
+
+def _skill_walk_error(error):
+    raise error
+
+
+def _portable_skill(folder: Path) -> dict[str, _SkillFile]:
     if folder.is_symlink() or not folder.is_dir():
-        return {}
+        raise _SkillUnavailable('找不到 Skill 目录，或目录为链接')
     docs, total = {}, 0
-    for directory, dirs, files in os.walk(folder, followlinks=False):
-        dirs[:] = [name for name in dirs if name not in ('.git', '__pycache__')]
-        if any(name.startswith('.') or _SKILL_SECRET_NAME.search(name) or (Path(directory) / name).is_symlink()
-               for name in dirs):
-            return {}
-        for name in files:
-            if name == '.DS_Store':
-                continue
-            path = Path(directory) / name
-            if (text := _skill_text(path)) is None:
-                return {}  # 不把缺依赖或携带配置凭据的 Skill 当成已迁移
-            total += len(text.encode('utf-8'))
-            if total > 512 * 1024 or len(docs) >= 64:
-                return {}
-            docs[path.relative_to(folder).as_posix()] = text
-    return docs if docs.get('SKILL.md') else {}
+    private = set(_PRIVATE_SKILL_RESOURCES.get(folder.name, ()))
+    for root, dirs, files, fd in os.fwalk(folder, onerror=_skill_walk_error, follow_symlinks=False):
+        relative = Path(root).relative_to(folder)
+        # 安装目录里也可能混有私有模板、生成的作品和依赖缓存；这些不是 Skill 代码包。
+        dirs[:] = sorted(name for name in dirs if name not in _SKILL_SKIP_DIRS
+                         and (relative / name).as_posix() not in private)
+        for name in dirs:
+            _check_skill_name(name)
+            if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise _SkillUnavailable('目录含链接，未交接该 Skill')
+        for name in sorted(set(files) - _SKILL_SKIP_FILES):
+            path = (relative / name).as_posix()
+            item = _read_skill_file(fd, name, path)
+            total += len(item.content)
+            if total > _MAX_SKILL_BYTES or len(docs) >= _MAX_SKILL_FILES:
+                raise _SkillUnavailable('技能包超过体积或文件数限制')
+            docs[path] = item
+    if 'SKILL.md' not in docs or not docs['SKILL.md'].content.strip():
+        raise _SkillUnavailable('缺少有效的 SKILL.md')
+    return docs
 
 
 def _portable_skills(names):
     from . import settings_store
 
     root = settings_store._SKILLS_DIR.resolve()
-    docs, shared = {}, []
-    for name in dict.fromkeys(names):
-        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', name):
+    docs, shared, unavailable, remaining = {}, [], {}, _MAX_SKILL_TOTAL
+    for name in sorted({value for value in names if isinstance(value, str)}):
+        if not _SKILL_NAME.fullmatch(name):
+            unavailable[name] = '技能目录名不符合 AGY 交接格式'
             continue
-        load = _webppt_outline if name == _WEBPPT_SKILL else _portable_skill
-        if files := load(root / name):
-            docs.update({f'.agents/skills/{name}/{path}': text for path, text in files.items()})
-            shared.append(name)
-    return docs, sorted(shared)
+        try:
+            files = _portable_skill(root / name)
+            size = sum(len(item.content) for item in files.values())
+            if size > remaining:
+                raise _SkillUnavailable('本轮技能快照总量超过限制')
+        except _SkillUnavailable as exc:
+            unavailable[name] = str(exc)
+            continue
+        except (OSError, RecursionError):
+            unavailable[name] = '技能目录无法完整读取'
+            continue
+        remaining -= size
+        docs.update({f'.agents/skills/{name}/{path}': item for path, item in files.items()})
+        shared.append(name)
+    return docs, shared, unavailable
 
 
 def _skill_description(text: str) -> str:
@@ -173,11 +251,13 @@ def _context(key, draft_owner=None):
         skill_names = [item['name'] for item in settings_store.list_skills() if item['enabled']]
     mcp_names = set(runtime['mcp'] or ()) | set(session_store.get_external_mcp_names(key))
     mcp_names = sorted(settings_store.effective_external_mcp(mcp_names))
-    docs, shared = _portable_skills(skill_names)
+    docs, shared, unavailable = _portable_skills(skill_names)
     memory = _memory_docs(runtime)
     docs.update(memory)
     meta = dict(global_agent_id=agents.GENERAL_ID, agent_id=agent_id, source_project=str(source),
-                native_skills=shared, unmapped_skills=sorted(set(skill_names) - set(shared)),
+                native_skills=shared, unmapped_skills=sorted(unavailable), unmapped_skill_reasons=unavailable,
+                excluded_skill_resources={name: _PRIVATE_SKILL_RESOURCES[name] for name in shared
+                                          if name in _PRIVATE_SKILL_RESOURCES},
                 unmapped_vococo_mcp=mcp_names, memory_files=sorted(memory))
     return owner, source, docs, meta
 
@@ -242,24 +322,44 @@ def prepare(key: str, *, draft_owner: dict | None = None):
     return {'workspace': str(workspace), **meta}
 
 
-def _prune_skill_snapshots(workspace: Path, current_skills: set[str]):
-    root = workspace / '.agents/skills'
-    if _WEBPPT_SKILL in current_skills:
-        scoped = root / _WEBPPT_SKILL
-        if any(path.is_symlink() for path in (root.parent, root, scoped)):
+def _replace_skills(agents_fd: int, stage_fd: int) -> None:
+    had_previous = False
+    with suppress(FileNotFoundError):
+        previous = os.stat('skills', dir_fd=agents_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(previous.st_mode):
             raise ValueError('技能快照目录不可用')
-        # 只重建受管快照；不能让上一轮的完整技能资源跟着仅大纲入口一起留下。
-        if scoped.is_dir() and any(
-            path.name != 'SKILL.md' or path.is_symlink() or not path.is_file() for path in scoped.iterdir()
-        ):
-            shutil.rmtree(scoped)
-    # 移出名单的旧目录会让 agy 原生技能发现继续列出它。
-    if not root.is_symlink() and root.is_dir():
-        for folder in root.iterdir():
-            if (re.fullmatch(r'[a-z0-9][a-z0-9-]*', folder.name) and folder.name not in current_skills
-                    and folder.is_dir() and not folder.is_symlink()):
-                with suppress(OSError):
-                    shutil.rmtree(folder)
+        os.rename('skills', 'previous', src_dir_fd=agents_fd, dst_dir_fd=stage_fd)
+        had_previous = True
+    try:
+        os.rename('next', 'skills', src_dir_fd=stage_fd, dst_dir_fd=agents_fd)
+    except OSError:
+        if had_previous:
+            os.rename('previous', 'skills', src_dir_fd=stage_fd, dst_dir_fd=agents_fd)
+        raise
+
+
+def _write_skills(workspace: Path, files: dict[str, _SkillFile]):
+    folder = workspace / '.agents'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    agents_fd = os.open(folder, _DIR_FLAGS)
+    try:
+        # 只替换受管技能目录；旧轮留下的多余文件或链接不能进入新一轮。
+        with TemporaryDirectory(prefix='.skills-', dir=folder) as temp:
+            next_root = Path(temp) / 'next'
+            next_root.mkdir(mode=0o700)
+            for relative, item in files.items():
+                target = next_root / relative
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with target.open('xb') as handle:
+                    os.fchmod(handle.fileno(), 0o700 if item.executable else 0o600)
+                    handle.write(item.content)
+            stage_fd = os.open(Path(temp).name, _DIR_FLAGS, dir_fd=agents_fd)
+            try:
+                _replace_skills(agents_fd, stage_fd)
+            finally:
+                os.close(stage_fd)
+    finally:
+        os.close(agents_fd)
 
 
 def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None):
@@ -275,10 +375,10 @@ def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None):
         raise ValueError('交接目录不可用')
     server_name = f"vococo-context-{workspace.name.split('-', 1)[-1]}"
     meta['local_mcp'] = [server_name]
+    skill_prefix = '.agents/skills/'
     meta['skills'] = [
-        {'name': name, 'description': _skill_description(files['SKILL.md'])}
+        {'name': name, 'description': _skill_description(docs[f'{skill_prefix}{name}/SKILL.md'].content.decode('utf-8'))}
         for name in meta['native_skills']
-        if (files := _portable_skill_from_docs(docs, name))
     ]
     docs.update(_read_scope(source, owner['id']))
     skill_names = '、'.join(item['name'] for item in meta['skills']) or '无'
@@ -288,8 +388,11 @@ def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None):
         '开始任务前用下面的只读 MCP 读取 `agent-context.json`；需要时再读 '
         '`PROJECT-RULES.md`、`AGENT.md`、`GLOBAL-AGENT.md`。\n'
         f'可用 Skill：{skill_names}。任务匹配某个 Skill 时，先调用只读 MCP `{server_name}` 的 '
-        '`read_skill` 读取正文再遵循；不要臆测未读取的技能内容。'
-        'Skill 文件可能在本轮前被更新，每轮要使用时都要重新读取，不要沿用历史里的技能正文。\n'
+        '`read_skill` 读取正文再遵循；所需参考、脚本和素材按原相对路径在 `.agents/skills/<名称>/`。'
+        '在技能目录读取或调用脚本，作品和输出留在该目录之外。Skill 文件每轮可能更新，不要沿用历史正文。'
+        '缺文件或运行依赖就明确说明缺项，不要改用手写结果假装按 Skill 完成。'
+        '未交接的技能与原因见 `unmapped_skill_reasons`，未交接的私有资源路径见 `excluded_skill_resources`'
+        '（都在 `agent-context.json`）。若所需模板在私有目录，先说明权限缺口，不当成已交接。\n'
         f'项目规则、Agent 职责和项目说明通过只读 MCP `{server_name}` 的 `read_context_file` 读取'
         '（PROJECT-RULES.md / AGENT.md / GLOBAL-AGENT.md / README.md），不要假设自己已经读过。'
         f'涉及历史决策、习惯或经验时，先调用 `read_agent_memory`；'
@@ -304,17 +407,32 @@ def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None):
     docs['.agents/mcp_config.json'] = json.dumps({'mcpServers': {server_name: {
         'command': sys.executable, 'args': [str(Path(__file__).resolve()), '--serve', str(workspace)],
     }}})
-    # 配置变化后，本轮不再生成的交接文件要清掉，免得旧记忆/旧规则继续被 MCP 读到。
-    for name in _CONTEXT_FILES:
-        with suppress(OSError):
-            if f'context/{name}' not in docs:
-                (workspace / 'context' / name).unlink()
-    _prune_skill_snapshots(workspace, {item['name'] for item in meta['skills']})
-    for relative, text in docs.items():
-        target = workspace / relative
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_text(text, encoding='utf-8')
+    skills = {key.removeprefix(skill_prefix): docs.pop(key) for key in list(docs) if key.startswith(skill_prefix)}
+    _write_skills(workspace, skills)
+    _write_context(workspace, docs)
     return meta
+
+
+def _write_context(workspace: Path, docs: dict[str, str]) -> None:
+    from contextlib import ExitStack
+
+    with ExitStack() as cleanup:
+        root = os.open(workspace, _DIR_FLAGS)
+        cleanup.callback(os.close, root)
+        dirs = {'.': root}
+        for name in ('context', '.agents'):
+            with suppress(FileExistsError):
+                os.mkdir(name, mode=0o700, dir_fd=root)
+            dirs[name] = os.open(name, _DIR_FLAGS, dir_fd=root)
+            cleanup.callback(os.close, dirs[name])
+        # 旧记忆/规则不得在刷新后继续被只读 MCP 读到。
+        for name in _CONTEXT_FILES:
+            if f'context/{name}' not in docs:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=dirs['context'])
+        for relative, text in docs.items():
+            path = Path(relative)
+            _replace_context_file(dirs[str(path.parent)], text.encode('utf-8'), path.name)
 
 
 def record_external_mcp(workspace: Path, meta: dict, discovery: dict[str, str]) -> dict[str, str]:
@@ -341,22 +459,16 @@ def record_external_mcp(workspace: Path, meta: dict, discovery: dict[str, str]) 
     return reported
 
 
-def _replace_context_file(folder: int, payload: bytes) -> None:
-    temporary = f'.agent-context-{secrets.token_hex(12)}'
+def _replace_context_file(folder: int, payload: bytes, name: str = 'agent-context.json') -> None:
+    temporary = f'.handoff-{secrets.token_hex(12)}'
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(payload)
-        os.replace(temporary, 'agent-context.json', src_dir_fd=folder, dst_dir_fd=folder)
+        os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
     finally:
         with suppress(FileNotFoundError):
             os.unlink(temporary, dir_fd=folder)
-
-
-def _portable_skill_from_docs(docs, name):
-    prefix = f'.agents/skills/{name}/'
-    files = {path[len(prefix):]: text for path, text in docs.items() if path.startswith(prefix)}
-    return files if files.get('SKILL.md') else {}
 
 
 def _skill_files(workspace: Path):
@@ -383,9 +495,11 @@ def _serve(workspace: Path):
     memory = {name: text for name in ('MEMORY.md', 'AGENT-MEMORY.md')
               if (text := _small_text(path.parent / name))}
     try:
-        allowed = set(json.loads(payload).get('native_skills') or ())
+        meta = json.loads(payload)
+        allowed = set(meta.get('native_skills') or ())
+        unavailable = meta.get('unmapped_skill_reasons') or {}
     except (ValueError, AttributeError, TypeError):
-        allowed = set()
+        allowed, unavailable = set(), {}
     # 工作区会按轮刷新；技能从 Agent 名单移除后，旧目录不再对外暴露（不删除文件）。
     skills = {name: text for name, text in _skill_files(workspace).items() if name in allowed}
     server = MCPServer('vococo-context')
@@ -417,9 +531,12 @@ def _serve(workspace: Path):
 
     @server.tool()
     def read_skill(name: str) -> str:
-        """只读: 按名称读取本次交接的技能正文（SKILL.md）。"""
-        if not isinstance(name, str) or name not in skills:
+        """只读: 读取技能原始 SKILL.md；其相对资源在工作区 .agents/skills/<名称>/。"""
+        if not isinstance(name, str) or not _SKILL_NAME.fullmatch(name):
             raise ValueError('未找到该 Skill')
+        if name not in skills:
+            reason = unavailable.get(name) if isinstance(unavailable, dict) else None
+            raise ValueError(f'该 Skill 未交接：{reason}' if reason else '未找到该 Skill')
         return skills[name]
 
     server.run(transport='stdio')

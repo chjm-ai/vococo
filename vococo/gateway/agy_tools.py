@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
@@ -39,7 +40,7 @@ _APPROVE = (
     "update_workbench_task", "delete_workbench_task",
 )
 _OTHER = (
-    "send_image", "send_file", "send_video", "show_html", "prepare_repository",
+    "send_image", "send_file", "send_video", "show_html", "publish_website", "prepare_repository",
     "create_workbench_project", "create_workbench_task", "archive_workbench_project",
     "add_cron_job", "update_cron_job", "delete_cron_job", "set_cron_job_enabled",
 )
@@ -388,6 +389,18 @@ def _result(text: str, *, error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": error}
 
 
+def _publish_source_in_workspace(source_dir: str, cwd: str | None) -> bool:
+    if not cwd or not source_dir:
+        return False
+    try:
+        workspace, source = Path(cwd).resolve(strict=True), Path(source_dir)
+        relative = source.relative_to(workspace)
+        return (bool(relative.parts) and not any(part.startswith('.') for part in relative.parts)
+                and relative.parts[0] != 'context' and source.resolve(strict=True) == source)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
     from ..tools import danger
     from .agy_trial import VOCOCO_MCP_READ, VOCOCO_MCP_WRITE, _APPROVAL_SECRET, _AUTH_HEADER, _approve_vococo_tool
@@ -403,6 +416,8 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         schema = {**tool.input_schema, "additionalProperties": False}
         if not Draft202012Validator(schema, registry=Registry()).is_valid(args):
             return _result("参数不符合工具定义。", error=True)
+        if name == "publish_website" and not _publish_source_in_workspace(args["source_dir"], danger.current_cwd()):
+            return _result("请把静态成品单独放进本轮工作区的发布子目录；不能发布交接材料、链接或工作区外的目录。", error=True)
     # 外部 schema 只用于展示；正则和远程引用由工具自己的服务器处理，不在网关运行。
     detail = json.dumps(args, ensure_ascii=False, sort_keys=True)
     values = binding.external.values if binding.external else ()

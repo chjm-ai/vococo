@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -204,6 +205,17 @@ _PUBLIC_EXTENSIONS = {".html", ".css", ".js", ".mjs", ".json", ".svg", ".png", "
                       ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".pdf"}
 
 
+def _public_file(path: Path, remaining: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f'发布目录不能包含硬链接或特殊文件：{path.name}')
+        if info.st_size > remaining or len(data := handle.read(remaining + 1)) > remaining:
+            raise ValueError('发布目录超过 100MB 或 2000 个文件')
+        return data
+
+
 def _manifest(source: Path) -> dict[str, str]:
     entries, size = {}, 0
     for path in source.rglob("*"):
@@ -215,10 +227,10 @@ def _manifest(source: Path) -> dict[str, str]:
             continue
         if not path.is_file() or path.suffix.lower() not in _PUBLIC_EXTENSIONS:
             raise ValueError("发布目录只能包含白名单静态文件；不允许密钥、数据库或可执行脚本")
-        size += path.stat().st_size
-        if size > _MAX_BYTES or len(entries) >= _MAX_FILES:
+        if len(entries) >= _MAX_FILES:
             raise ValueError("发布目录超过 100MB 或 2000 个文件")
-        content = path.read_bytes()
+        content = _public_file(path, _MAX_BYTES - size)
+        size += len(content)
         if _SECRET_CONTENT.search(content):
             raise ValueError(f"发布目录包含疑似凭据：{path.name}；请移除后重试")
         entries[path.relative_to(source).as_posix()] = hashlib.sha256(content).hexdigest()

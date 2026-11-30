@@ -105,6 +105,25 @@ async def spawn_cli(args, cwd, stdin):
         raise
 
 
+async def _prepare_handoff(prepare, *args):
+    operation = asyncio.create_task(asyncio.to_thread(prepare, *args))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        # 等旧线程完成原地刷新再释放轮次；否则取消后立即续聊可能被旧快照覆盖。
+        with anyio.CancelScope(shield=True):
+            while not operation.done():
+                try:
+                    await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not operation.cancelled():
+                operation.exception()
+        raise
+
+
 async def read_events(pipe, first=None):
     total = 0
     if first is not None:
@@ -375,8 +394,9 @@ _ACP_NOTE = (
     "派发、续接、取消任务会先请主人在网页确认，被拒绝就如实说明。"
     "新任务的进度和结果会自动显示在原聊天。把后续验收要求一起交给执行者；接单即结束本轮，不用定时、等待或轮询。"
     "只在主人明确查询任务时用 vococo_get_task。"
-    "Skill 每轮可能更新：本轮要遵循任何 Skill 时，必须重新调用 read_skill 取最新正文，"
-    "不要沿用历史对话里的技能内容。"
+    "Skill 每轮可能更新：本轮要遵循任何 Skill 时，先调用 read_skill 取原始正文，"
+    "再按原相对路径访问 `.agents/skills/<名称>/` 里的参考、素材和脚本。不要沿用历史正文。"
+    "缺文件或运行依赖就明确说明；不要用手写结果冒充按 Skill 完成。"
     "长任务先回报已完成的部分。如果同一工具连续失败，停止盲试，说明阻碍并保留可用结果。"
     "续做中断任务时先核对已执行的操作，不要重复写入。"
 )
@@ -1003,7 +1023,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             bound = saved_bound if saved_bound and saved_bound.get("segment") == segment else None
             if bound:
                 cwd = _native_workspace(bound)
-                meta = await asyncio.to_thread(agy_handoff.prepare_into, Path(cwd), key)
+                meta = await _prepare_handoff(agy_handoff.prepare_into, Path(cwd), key)
                 if bound.get("agent_id") and bound["agent_id"] != meta["agent_id"]:
                     raise UpstreamError("agy_session_mismatch")
             else:
@@ -1075,6 +1095,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                                 f"{history}")
             attachment_note, image_blocks = await asyncio.to_thread(_native_attachment_prompt, images, files)
             tools_note = ("\n本轮可通过 `vococo-web` 工具访问作品库、工作台、飞书和定时任务；"
+                          "`show_html` 只展示预览。用户明确要求公开发布时才调用 `publish_website`，"
+                          "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
                           "以工具实际清单及审批回执为准。修改 Git 仓库前使用 prepare_repository 取得会话副本，"
                           "只在它返回的副本路径修改。" if builtin_server else "")
             if discovery:
