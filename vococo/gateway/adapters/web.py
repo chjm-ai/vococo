@@ -2605,8 +2605,8 @@ class WebAdapter:
         model = request.query.get("model")
         if model in ("agy-handoff", "agy-native") or agy_trial.is_trial_model(model):
             payload, status = await agy_trial.quota_usage(model)
-        else:
-            payload, status = await providers.usage_for_model(model)
+            return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
+        payload, status = await providers.usage_for_model(model)
         return web.json_response(payload, status=status)
 
     # ── 运行数据面板 ───────────────────────────────────────────────────────

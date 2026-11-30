@@ -141,8 +141,16 @@ async def test_trial_streams_through_web_and_does_not_leak_history(trial_web, mo
         assert len(captured) == 1
 
 
+@pytest.fixture
+def quota_state(monkeypatch):
+    monkeypatch.setattr(agy_trial, "_quota_snapshot", None)
+    monkeypatch.setattr(agy_trial, "_quota_retry_at", 0.0)
+    monkeypatch.setattr(agy_trial, "_quota_error", "")
+    monkeypatch.setattr(agy_trial, "_quota_refresh", None)
+
+
 @pytest.mark.anyio
-async def test_trial_quota_uses_authenticated_official_groups(trial_web, monkeypatch):
+async def test_trial_quota_uses_authenticated_official_groups(trial_web, quota_state, monkeypatch):
     _, app = trial_web
     calls = 0
     report = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
@@ -162,10 +170,11 @@ async def test_trial_quota_uses_authenticated_official_groups(trial_web, monkeyp
         await asyncio.sleep(0)
         return agy_trial._parse_quota(report)
 
+    clock = 1000
+    monkeypatch.setattr(agy_trial, "monotonic", lambda: clock)
+    monkeypatch.setattr(agy_trial, "time", lambda: 1795698800 + clock - 1000)
     monkeypatch.setattr(agy_trial, "enabled", lambda: True)
     monkeypatch.setattr(agy_trial, "_read_quota", fake_read)
-    monkeypatch.setattr(agy_trial, "_quota_cache", None)
-    monkeypatch.setattr(agy_trial, "_quota_refresh", None)
     url = "/api/usage"
     async with TestClient(TestServer(app)) as client:
         assert (await client.get(url, params={"model": MEDIUM})).status == 401
@@ -175,20 +184,76 @@ async def test_trial_quota_uses_authenticated_official_groups(trial_web, monkeyp
         assert all(reply.status == 200 for reply in replies)
         data = await replies[0].json()
         assert calls == 1
-        monkeypatch.setattr(agy_trial, 'enabled', lambda: False)
-        monkeypatch.setattr(agy_trial, '_quota_cli_ready', lambda: True)
-        cli_quota = await client.get(url, params={'model': 'agy-handoff'})
-        assert cli_quota.status == 200 and await cli_quota.json() == data
-        monkeypatch.setattr(agy_trial, 'enabled', lambda: True)
+        assert replies[0].headers["Cache-Control"] == "no-store"
+        assert data["source"] == "official_cli" and not data["stale"]
+        assert data["fetched_at"] == 1795698800 and data["retry_after"] == 300
         assert data["primary_limit"]["remaining_fraction"] == 0
         assert data["primary_limit"]["resets_at"] is None
         assert [len(group["limits"]) for group in data["groups"]] == [2, 1]
         assert data["groups"][0]["limits"][1]["resets_at"] == 1795698913
-        monkeypatch.setattr(agy_trial, "_quota_cache", None)
-        report["command"]["name"] = "unexpected"
+
+        monkeypatch.setattr(agy_trial, "_quota_cli_ready", lambda: True)
+        clock += 299  # 额度窗口已重置，但多个页面也不会提前重查。
+        cached = await client.get(url, params={"model": "agy-handoff"})
+        assert cached.status == 200 and await cached.json() == {**data, "retry_after": 1}
+        assert calls == 1
+
+        monkeypatch.setattr(agy_trial, "_quota_cli_ready", lambda: False)
+        offline = await client.get(url, params={"model": "agy-native"})
+        offline_data = await offline.json()
+        assert offline.status == 200 and offline_data["stale"] and offline_data["retry_after"] == 0
+        assert offline_data["groups"] == data["groups"] and calls == 1
+        monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+        blocked = await client.get(url, params={"model": "agy-native"})
+        assert blocked.status == 503 and "groups" not in await blocked.json()
+        monkeypatch.setattr(config, "WEB_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr(agy_trial, "_quota_cli_ready", lambda: True)
+
+        clock += 1
+        report.update(status="ERROR", error="It is not currently available in your location. private-details")
+        failed = await client.get(url, params={"model": "agy-native"})
+        assert failed.status == 200
+        stale = await failed.json()
+        assert stale["groups"] == data["groups"] and stale["fetched_at"] == data["fetched_at"]
+        assert stale["stale"] and stale["retry_after"] == 300
+        assert "当前地区不支持" in stale["refresh_error"] and "private-details" not in str(stale)
+        assert await (await client.get(url, params={"model": MEDIUM})).json() == stale
+        assert calls == 2
+
+        clock = 1000 + 24 * 3600
+        empty = await client.get(url, params={"model": MEDIUM})
+        assert empty.status == 502
+        empty_data = await empty.json()
+        assert "groups" not in empty_data and "当前地区不支持" in empty_data["error"]
         assert (await client.get(url, params={"model": MEDIUM})).status == 502
+        assert calls == 3
+
+        clock += 300
+        report.update(status="SUCCESS")
+        recovered = await (await client.get(url, params={"model": MEDIUM})).json()
+        assert calls == 4 and not recovered["stale"]
+        assert recovered["fetched_at"] > stale["fetched_at"]
         monkeypatch.setattr(agy_trial, "enabled", lambda: False)
         assert (await client.get(url, params={"model": MEDIUM})).status == 404
+
+
+@pytest.mark.anyio
+async def test_official_quota_nonzero_exit_reports_only_known_region_error(monkeypatch):
+    from types import SimpleNamespace
+
+    async def wait():
+        return 1
+
+    async def spawn(args, cwd, stdin):
+        assert args[-4:] == ("--print", "/usage", "--output-format", "json")
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b'{"status":"ERROR","error":"It is not currently available in your location."}\n')
+        stdout.feed_eof()
+        return SimpleNamespace(stdout=stdout, wait=wait)
+
+    monkeypatch.setattr(agy_trial, "spawn_cli", spawn)
+    with pytest.raises(agy_trial.UpstreamError, match="agy_quota_region"):
+        await agy_trial._read_quota()
 
 
 @pytest.mark.anyio
@@ -221,10 +286,8 @@ async def test_trial_accepts_three_overlapping_streams(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_trial_shutdown_cancels_chat_and_quota(monkeypatch):
+async def test_trial_shutdown_cancels_chat_and_quota(quota_state, monkeypatch):
     monkeypatch.setattr(agy_trial, "enabled", lambda: True)
-    monkeypatch.setattr(agy_trial, "_quota_cache", None)
-    monkeypatch.setattr(agy_trial, "_quota_refresh", None)
     entered = asyncio.Queue()
     closed = set()
 
@@ -255,6 +318,9 @@ async def test_trial_shutdown_cancels_chat_and_quota(monkeypatch):
         await asyncio.gather(*tasks, return_exceptions=True)
     assert closed == {"chat", "quota"}
     assert not agy_trial._active_trials
+    retry, status = await asyncio.wait_for(agy_trial.quota_usage(MEDIUM), 1)
+    assert status == 502 and retry["retry_after"] == 300
+    assert entered.empty()  # 取消后的重查也不能重新启动 CLI。
 
 
 def test_global_hook_and_mcp_are_not_inherited(tmp_path, monkeypatch):
