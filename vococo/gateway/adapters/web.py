@@ -317,11 +317,13 @@ class _WebSink(Sink):
         self.a._emit({**session_store.session_summary(key), "conv": self.conv, "type": "usage"})
 
     async def done(self, reply: AgentReply, turn_id: int | None = None) -> None:
+        # 先让侧栏收起工作提示，不让它排在最后几帧全文之后；气泡仍由 done 收尾。
+        self.a._emit({"conv": self.conv, "type": "reply_finished"})
         # 发 done 前先输出最终全文快照,补全限流可能漏掉的尾巴,确保重连缓冲里有完整版
         if self._think:
-            self.a._emit({"conv": self.conv, "type": "thinking", "text": self._think})
+            self.a._emit({"conv": self.conv, "type": "thinking", "text": self._think, "reply_finished": True})
         if self._text:
-            self.a._emit({"conv": self.conv, "type": "text", "seg": self._seg, "text": self._text})
+            self.a._emit({"conv": self.conv, "type": "text", "seg": self._seg, "text": self._text, "reply_finished": True})
         # converse() 已在此之前写好 token 计量,读回最新明细推给前端(实时刷新顶栏)
         key = config.resolve_session_key("web", self.conv)
         meta = session_store.session_summary(key)
@@ -736,6 +738,9 @@ class WebAdapter:
         self._buffer.append((seq, data))
         self._track_live(payload, seq)  # 维护「进行中那一轮」快照,供刷新恢复
         for q in list(self._clients):
+            # 拥塞时先舍弃可选提示，给随后原有的 thinking、text、done 留出位置。
+            if payload.get("type") == "reply_finished" and q.maxsize and q.maxsize - q.qsize() < 4:
+                continue
             try:
                 q.put_nowait((seq, data))
             except asyncio.QueueFull:

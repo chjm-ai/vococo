@@ -40,6 +40,29 @@ function restoreComposerState(conv){
 }
 
 // ── 发送 ────────────────────────────────────────────────────────────────
+// 只乐观改变侧栏，不向回放缓冲塞假事件，也不把头像状态当成发送确认。
+function clearAvatarSend(conv, id){
+  if(!S.avatarSends.has(conv) || (id && S.avatarSends.get(conv)!==id)) return;
+  S.avatarSends.delete(conv); scheduleConvsRender();
+}
+function beginAvatarSend(conv,id,text){
+  // 与网关 is_command 一致：/tmp/a 这样的路径不是命令。
+  if(!id || /^\/[^/\s]*(?:\s|$)/.test((text||"").trimStart())) return false;
+  if(S.avatarSends.get(conv)!==id){ S.avatarSends.set(conv,id); scheduleConvsRender(); }
+  return true;
+}
+async function postComposerTurn(payload){
+  const {conv,client_request_id:id}=payload, show=!payload.publish_reply && beginAvatarSend(conv,id,payload.text);
+  try{
+    const response=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    if(show && S.avatarSends.get(conv)===id){
+      if(!response.ok) clearAvatarSend(conv,id);
+      // HTTP 先于 user 推送时不要闪回空闲；断流未收到回显也不能永久显示忙碌。
+      else setTimeout(()=>clearAvatarSend(conv,id),10000);
+    }
+    return response;
+  }catch(error){ if(show) clearAvatarSend(conv,id); throw error; }
+}
 // /send 已入队但 HTTP 回执在代理/网络层丢失时，服务端会先广播带同一 id 的 user SSE
 // 事件。该事件是唯一可靠的"已接收"凭据，不能用同会话的任意 start/user 事件猜测。
 function newClientRequestId(){
@@ -130,16 +153,20 @@ async function send(text, display, opts){
     }
   }
   // 音频和通用文件都先上传，拿到临时 id 后再发送，避免服务端静默跳过。
+  const clientRequestId=newClientRequestId(), avatarConv=String(sendConv).replace(/^local-/,"");
   if(uploads.some(item=>!item.id)){
+    if(!S.stream || opts.forceSend) beginAvatarSend(avatarConv,clientRequestId,text);
     const wbtn=$("#sendBtn");
     if(wbtn) wbtn.disabled=true;
     try{ await Promise.all(uploads.map(item=>item.done||Promise.resolve())); }
+    catch(error){ clearAvatarSend(avatarConv,clientRequestId); throw error; }
     finally{
       if(wbtn){ wbtn.disabled=false; updateSendBtn(); }
     }
   }
   // 上传失败的附件还没到服务器，保留「忽略并发送」以免卡住文字消息。
   if(uploads.some(item=>item.status==="error")){
+    clearAvatarSend(avatarConv,clientRequestId);
     if(meRow) meRow.remove();
     if(S.audioLoading) S.audioLoading=null;
     const pending=S.inflightComposer[sendConv];
@@ -163,6 +190,7 @@ async function send(text, display, opts){
   // 当前会话上一个任务还没结束 → 不打断,排进待发送队列,任务完成后自动发。
   // 已切到别的会话时,S.stream 属于别的会话,不能因此吞掉本轮后台发送。
   if(S.stream && !opts.forceSend && !publishReply && isCurrent()){
+    clearAvatarSend(avatarConv,clientRequestId);
     if(meRow) meRow.remove();
     if(S.audioLoading) S.audioLoading=null;
     const queued=queuePending(text, sendImages, sendAudios, sendFiles, sendLibraryRefs, agyTrialModel, modelRoute);
@@ -184,7 +212,6 @@ async function send(text, display, opts){
     if(auds.some(a=>!a.text)) S.stream.audioPending = true;
     if(meRow) S.stream.userRow=meRow;
   }
-  const clientRequestId=newClientRequestId();
   S.sendAcks[clientRequestId]=false;
   const payload={
     conv:sendConv, text, ...ownership, ...modelRoute,
@@ -232,7 +259,7 @@ async function send(text, display, opts){
   }
   let sendError=null;
   try{
-    const r=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const r=await postComposerTurn(payload);
     if(!r.ok){
       let data={};
       try{ data=await r.json(); }catch(e){}
@@ -305,7 +332,7 @@ async function sendCmd(cmd, conv){
     if(entry){ entry.conv=conv; entry.turns=1; }
   }
   try{
-    const response=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const response=await postComposerTurn(payload);
     if(!response.ok) throw new Error((await response.json()).error||"发送失败");
     const entry=S.convs.find(x=>x.conv===conv); if(entry) entry.draft=false;
     if(isCurrent) renderProjSelChip();
@@ -378,6 +405,7 @@ async function stopReply(){
   // 收尾耗时不固定，按会话拦住旧帧，直到终态或下一条用户消息，不能只等两秒。
   S.stopping = S.stopping || {};
   S.stopping[conv] = true;
+  clearAvatarSend(conv);
   // 顺手清掉该会话的进行中缓冲:done 到达时本来也会清,提前清掉更稳——
   // 避免切走再切回时 maybeReplayStream 把已停止回合的旧帧重放成新的流式气泡
   // (侧栏「正在回复」橙点也随之熄灭,由 markLive 重绘)。
@@ -541,7 +569,7 @@ async function sendPendingSnapshot(conv,item){
     videos:(item.files||[]).filter(x=>x.kind==="video").map(x=>({id:x.id})),
   };
   try{
-    const response=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const response=await postComposerTurn(payload);
     if(!response.ok){
       let data={}; try{ data=await response.json(); }catch(e){}
       const error=new Error(data.error || "请求失败（"+response.status+"）");
@@ -1412,7 +1440,7 @@ async function sendVoiceText(conv,text,route,marker){
     ...(marker ? {agy_trial_model:marker} : {})};
   S.sendAcks[requestId]=false;
   try{
-    const response=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const response=await postComposerTurn(payload);
     if(!response.ok){
       const detail=await response.json().catch(()=>({}));
       if(response.status<500 || !await waitForSendAck(requestId)){

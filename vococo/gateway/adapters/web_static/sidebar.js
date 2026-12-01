@@ -506,6 +506,9 @@ function bindRowSwipeActions(row, body, conv, archived){
   row.append(act);
   bindSwipe(row, body, act);
 }
+function sidebarConvLive(conv){
+  return (!!S.live[conv] && !S.live[conv].avatarFinished) || !!(S.avatarSends?.size && S.avatarSends.has(String(conv).replace(/^local-/,"")));
+}
 function buildVoiceTaskRow(t, inCall, withAvatar){
   const arch=!!t.archived;
   if(S.convFilter==="archived"&&!arch) return null;
@@ -513,13 +516,13 @@ function buildVoiceTaskRow(t, inCall, withAvatar){
   const row=el("div","conv ingroup"+(!inCall && t.conv===S.conv?" active":""));
   row.dataset.conv=t.conv;
   const body=el("div","cvbody");
-  const busy=!!S.live[t.conv] || t.task_status==="queued" || t.task_status==="running";
+  const busy=sidebarConvLive(t.conv) || t.task_status==="queued" || t.task_status==="running";
   if(withAvatar) body.append(convAgentAvatar(row, t.conv, busy));
   // 任务还在跑(queued/running)→ 复用普通会话行的闪烁圆点(带头像时由头像动效代替);终态未读 → 灰点,跟
   // 普通会话/定时任务行同一套 pending_review 语义(2026-07-29:推翻 ab77594 当时
   // "终态不挂点"的简化决定,统一三类侧栏行的完成态标记)。
   if(busy){
-    if(!withAvatar){ const dot=el("span","livedot"); dot.title=S.live[t.conv]?"AI 正在回复中":t.task_status==="running"?"任务进行中":"排队中"; body.append(dot); }
+    if(!withAvatar){ const dot=el("span","livedot"); dot.title=sidebarConvLive(t.conv)?"AI 正在回复中":t.task_status==="running"?"任务进行中":"排队中"; body.append(dot); }
   } else if(t.pending_review || S.pendingReview[t.conv]){
     const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot);
   }
@@ -544,8 +547,9 @@ function buildConvRow(c, inCall, withAvatar){
   const e=el("div","conv ingroup"+(!inCall && c.conv===S.conv?" active":""));
   e.dataset.conv=c.conv;
   const body=el("div","cvbody");
-  if(withAvatar) body.append(convAgentAvatar(e, c.conv, !!S.live[c.conv]));
-  if(S.live[c.conv]){ if(!withAvatar){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); } }   // 带头像时由头像动效代替
+  const busy=sidebarConvLive(c.conv);
+  if(withAvatar) body.append(convAgentAvatar(e, c.conv, busy));
+  if(busy){ if(!withAvatar){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); } }   // 带头像时由头像动效代替
   else if(c.pending_review || S.pendingReview[c.conv]){ const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }   // 完成未读:灰色圆点
   const ct=el("div","ct"); ct.textContent=(isMain && agentById("general")?.name) || c.title || "新任务"; body.append(ct);
   const tm=fmtTime(c.last_ts); if(tm){ const tmEl=el("span","ctime"); tmEl.textContent=tm; body.append(tmEl); }   // 会话时刻:名称右侧
@@ -792,7 +796,19 @@ function scheduleDoneHide(){
 var _voiceSidebarRequestId = 0;
 async function loadVoiceSidebar(){
   const requestId=++_voiceSidebarRequestId;
-  try{ const r=await api("/voice/sidebar"); const d=await r.json(); if(requestId!==_voiceSidebarRequestId) return; S.voiceSidebar=d; }
+  try{
+    const r=await api("/voice/sidebar"), d=await r.json();
+    if(requestId!==_voiceSidebarRequestId) return;
+    // 在途旧快照还可更新标题和未读，但不能把已经完成的任务改回运行中。
+    const previous=new Map((S.voiceSidebar.tasks||[]).map(t=>[t.task_id,t]));
+    for(const row of d.tasks||[]){
+      const prev=previous.get(row.task_id);
+      if(prev && prev.task_updated_at>row.task_updated_at){
+        row.task_status=prev.task_status; row.task_updated_at=prev.task_updated_at;
+      }
+    }
+    S.voiceSidebar=d;
+  }
   catch(e){ if(requestId!==_voiceSidebarRequestId) return; }  // 不能把旧数据清空伪装成“服务端没有任务”
   S.voiceSidebarLoaded=true;   // 拉完(成功/失败)都算到位,「语音通话」骨架行退场
   renderConvs();
@@ -801,9 +817,11 @@ async function loadVoiceSidebar(){
 }
 // SSE task_update → 同步侧边栏任务行的状态点:状态没变(纯进度文案)不重绘,
 // 新派发的任务侧栏还没有这行则整个重拉一次
-function syncSidebarTaskStatus(t){
-  const row=(S.voiceSidebar.tasks||[]).find(x=>x.task_id===t.id || x.conv===t.session_key);
-  if(!row){ loadVoiceSidebar(); return; }
+function syncSidebarTaskStatus(t, refreshMissing=true){
+  const row=(S.voiceSidebar.tasks||[]).find(x=>x.task_id===t.id);
+  if(!row){ if(refreshMissing) loadVoiceSidebar(); return; }
+  if(t.updated_at && row.task_updated_at>t.updated_at) return;
+  if(t.updated_at) row.task_updated_at=t.updated_at;
   if(row.task_status===t.status) return;
   row.task_status=t.status; scheduleConvsRender();
 }

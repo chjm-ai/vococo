@@ -35,6 +35,7 @@ const S = {
   docPreview: {},       // conv → {kind,target,title,highlight}:文档预览面板按会话独立记忆,
                          // 切会话时据此显示/隐藏并重新渲染(见 openConv、markdown.js 的 openDocPreview/closeDocPreview)
   stream: null,         // 当前正在流式的 assistant 气泡 DOM 引用
+  avatarSends: new Map(), // 已发起、尚未收到服务器回显的普通发送，仅用于侧栏
   localSent: {},        // conv → bool:本客户端刚在该会话发了消息,收到它的 "user" 事件时跳过
                         // (避免重复气泡)。必须按会话记:手机端同时在发、或 cron/语音后台任务
                         // 也会产生 user 事件,共用一个全局布尔会被别的会话误消费,导致本会话

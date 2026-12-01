@@ -111,7 +111,7 @@ function agentOwnItems(a){
   const tasks=agentTasks(a);
   return [main, ...S.convs.filter(c=>!isChatConversation(c) && !c.pinned && !isChildTask(c) && agentOwnsConv(a, c.conv)), ...tasks];
 }
-const agentItemBusy=c=>S.live[c.conv] || c.task_status==="queued" || c.task_status==="running";   // 同行内显示橙色闪点的条件
+const agentItemBusy=c=>sidebarConvLive(c.conv) || c.task_status==="queued" || c.task_status==="running";   // 同行内显示橙色闪点的条件
 function agentWorking(a){ return agentOwnItems(a).some(agentItemBusy); }
 // 还在跑的不算未读:那一行显示的是闪点,数字跟着行走
 function agentUnread(a){
@@ -190,7 +190,7 @@ function buildAgentMainRow(a, inCall){
   const e=el("div","conv ingroup agmain"+(!inCall && S.conv===a.main_conv?" active":""));
   e.dataset.conv=a.main_conv;
   const body=el("div","cvbody");
-  if(S.live[c.conv]){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
+  if(sidebarConvLive(c.conv)){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
   else if(c.pending_review || S.pendingReview[c.conv]){ const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
   const ct=el("div","ct"); ct.textContent="主会话"; body.append(ct);
   const tm=fmtTime(c.last_ts); if(tm){ const tmEl=el("span","ctime"); tmEl.textContent=tm; body.append(tmEl); }

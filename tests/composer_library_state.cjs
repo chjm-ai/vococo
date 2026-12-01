@@ -7,16 +7,17 @@ const source=fs.readFileSync(path.join(__dirname,'../vococo/gateway/adapters/web
 const input={value:'原草稿'}, callView={hidden:true};
 const S={conv:'one',images:[{data:'image',media_type:'image/png'}],audios:[{id:'audio',filename:'audio'}],
   files:[{id:'file',filename:'file'}],libraryRefs:[{id:'art',title:'作品'}],composerAttachments:{},
-  sending:{},inflightComposer:{},localSent:{},sendAcks:{},convs:[],stream:null};
+  avatarSends:new Map(),pendingChoice:{},streamSnap:{},sending:{},inflightComposer:{},localSent:{},sendAcks:{},convs:[],stream:null};
 const original=JSON.parse(JSON.stringify({images:S.images,audios:S.audios,files:S.files,libraryRefs:S.libraryRefs}));
 const drafts={};
 const ownership={agent_id:'general',project_hash:null};
 const noop=()=>{};
 let payload,release;
 const context=vm.createContext({S,console,setTimeout,clearTimeout,Promise,_chatAnchor:null,
+  scheduleConvsRender:noop,isModelSwitching:()=>false,discardStream:()=>S.stream=null,
   $:selector=>selector==='#ta'?input:callView,renderThumbs:noop,autoGrow:noop,closeCmdMenu:noop,
   saveDraft:(conv,text)=>drafts[conv]=text??input.value,restoreDraft:conv=>input.value=drafts[conv]||'',
-  clearDraft:conv=>delete drafts[conv],ensureStream:()=>S.stream={},
+  readDraft:conv=>drafts[conv]||'',clearDraft:conv=>delete drafts[conv],ensureStream:()=>S.stream={},
   convOwnership:conv=>{assert.equal(conv,'one');return ownership;},
   addBubble:()=>({closest:()=>({remove:noop}),append:noop}),
   api:async(url,options)=>{payload=JSON.parse(options.body);return await new Promise(resolve=>release=resolve);}
@@ -41,6 +42,7 @@ const plain=value=>JSON.parse(JSON.stringify(value));
       {images:[],audios:[],files:[],libraryRefs:[]});
     assert.equal(input.value,'');
     assert.deepEqual(plain(S.inflightComposer.one),{text:'原草稿',...original});
+    assert.equal(S.avatarSends.get('one'),payload.client_request_id); // 请求悬而未决也要立即显示
     assert.equal(payload.conv,'one');
     assert.equal(payload.agent_id,ownership.agent_id);
     assert.equal(payload.project_hash,ownership.project_hash);
@@ -51,6 +53,7 @@ const plain=value=>JSON.parse(JSON.stringify(value));
     }
     release({ok:false,status:400,json:async()=>({error:'拒绝'})});
     await pending;
+    assert.equal(S.avatarSends.size,0);
     assert.deepEqual(plain(S.composerAttachments.one),original);
     assert.equal(drafts.one,'原草稿');
     assert.equal(S.sending.one,undefined);
