@@ -262,7 +262,7 @@ def prompt_note(copies: tuple[RepositoryCopy, ...]) -> str:
         "工具负责按当前权限授权并准备隔离副本，不要先要求主人到设置里关联仓库。"
         "并发开发默认在本地仓库创建会话分支和独立工作目录（git worktree），无需完整克隆；未列出的仓库也按此处理，不能把开发隔离当作权限拒绝。"
         "修改前读取目标仓库的 AGENTS.md/CLAUDE.md，保留已有未提交修改。"
-        "业务部署沿用仓库部署脚本或 CI/CD；独立 HTML 报告分享仍走 publish_website。"
+        "临时作品发布工具不适用于业务部署，业务部署沿用仓库部署脚本或 CI/CD；独立报告和仓库内的临时 HTML 分享仍走 publish_website。"
         "推送、发布按当前有效权限处理，不能一律宣称需要审批。"
     )
     if not copies:

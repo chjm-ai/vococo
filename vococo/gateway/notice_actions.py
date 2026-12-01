@@ -199,7 +199,7 @@ async def act(notice_id: str, label: str) -> dict:
                 approvals.add_rule(n["rule_kind"], n["rule_scope"], n["rule_label"] or "")
             elif label in ("本次会话都允许", "本轮任务都允许"):
                 danger.grant_round(n["session_key"], n["reason"])
-            danger.grant_once(n["session_key"], n["reason"])
+            danger.grant_once(n["session_key"], n["reason"], n["operation_key"])
         text = (
             f"刚才等批准的操作,主人已批准({label}):{n['reason']}\n{n['detail']}\n"
             "请重新执行这一步,并把之前因此没做完的部分补完。"
@@ -230,6 +230,28 @@ def label_for_token(n: dict, token: str) -> str | None:
 
 
 # ── 系统通知上的快捷按钮 ────────────────────────────────────────────────────
+def accept_publish_reply(session_key: str, reply_to: str) -> tuple[bool, str]:
+    """仅用于已认证网页的「发布」：回答现场弹窗，或把原快照的许可交给紧接的一轮。"""
+    from ..memory import session_store
+    from ..tools import danger
+    from . import clarify
+
+    turn = session_store.latest_turn_id(session_key)
+    n = notices.single_turn_approval(session_key, turn) if turn else None
+    if (not n or n['reason'] != danger.PUBLISH_REASON or not n['operation_key']
+            or _approval_scope(n)[2]):
+        return False, ''
+    if clarify.has_pending(session_key):
+        if n['status'] == 'pending' and reply_to == n['clarify_id']:
+            return clarify.resolve_only_pending(session_key, reply_to, '允许一次'), ''
+        return False, ''
+    if (n['status'] == 'expired' and n['answer'] == '等待超时' and time.time() - n['updated_at'] <= 1800
+            and reply_to in ('expired', n['clarify_id'])
+            and notices.set_status(n['id'], 'answered', '允许一次', expected='expired')):
+        return False, n['operation_key']
+    return False, ''
+
+
 def quick_labels(n: dict) -> list[str]:
     """通知上最多放两个按钮:审批 = 允许一次 + 拒绝;提问 = 前两个选项。"""
     opts = n.get("options") or []

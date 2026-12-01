@@ -984,13 +984,17 @@ class WebAdapter:
     async def present_choice(self, chat_id: int | str, choice: Choice) -> None:
         from ...memory import chats
 
+        from ...tools.danger import PUBLISH_REASON
+
         conv = str(chat_id)
+        n = self._notice_for_choice(choice)
         is_chat = chats.mode(config.resolve_session_key("web", conv)) == "chat"
         self._emit(
             {
                 "conv": conv,
                 "type": "choice",
                 "chat_mode": is_chat,
+                "publish_approval": bool(n and n['reason'] == PUBLISH_REASON),
                 "clarify_id": choice.clarify_id,
                 "prompt": choice.prompt,
                 "options": [[cmd, label] for cmd, label in choice.options],
@@ -999,7 +1003,6 @@ class WebAdapter:
         # 场景②「需要审批/确认」:高优先级,SW 前台也会弹,确保不漏。
         # 对应铃铛里有这条通知时:通知上带「允许一次 / 拒绝」按钮(安卓/电脑),点通知本身打开铃铛
         url, extra = None, None
-        n = self._notice_for_choice(choice)
         if n is not None:
             from .. import notice_actions
 
@@ -1340,8 +1343,17 @@ class WebAdapter:
             if isinstance(message, web.Response):
                 return message
             await check_model()
+            publish_key = ''
+            reply_to = body.get('publish_reply')
+            if (config.WEB_AUTH_TOKEN and isinstance(reply_to, str) and reply_to and message.text == '发布'
+                    and not any(body.get(k) for k in ('images', 'audios', 'files', 'videos', 'library_refs'))):
+                from .. import notice_actions
+
+                replied, publish_key = notice_actions.accept_publish_reply(key, reply_to)
+                if replied:
+                    return web.json_response({'ok': True})
             await self._ingest(
-                conv, message.text, images=message.images, audios=message.audios,
+                conv, message.text, publish_key=publish_key, images=message.images, audios=message.audios,
                 files=message.files, videos=message.videos,
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
                 agy_trial_model=trial_model if expected == trial_model else "",
@@ -1475,6 +1487,7 @@ class WebAdapter:
         source_access: dict | None = None,
         ownership: dict | None = None,
         agy_trial_model: str = "",
+        publish_key: str = "",
     ) -> None:
         """把一条消息塞进指定会话的处理流水线——浏览器发送(_handle_send)和外部注入
         (语音跨端续聊,见 inject()/gateway/web_bridge.py)共用同一份逻辑,保证标题
@@ -1524,7 +1537,7 @@ class WebAdapter:
             Incoming(
                 self.platform, conv, text,
                 images=images, audios=audios, files=files, videos=videos,
-                source_access=source_access, agy_trial_model=agy_trial_model,
+                source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
             )
         )
 

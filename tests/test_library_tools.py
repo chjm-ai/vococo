@@ -302,6 +302,72 @@ def test_generate_registers_before_auto_send_and_never_repeats(isolated, monkeyp
             clarify.reset_current(token)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize('case', ['live', 'expired', 'changed', 'other_site', 'ambiguous', 'refused',
+                                  'queued', 'not_delivered', 'prior_answer'])
+async def test_web_publish_reply(isolated, publish_dirs, monkeypatch, case):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from vococo import config
+    from vococo.gateway import clarify
+    from vococo.gateway.adapters.web import WebAdapter
+    from vococo.memory import notices, session_store
+
+    from unittest.mock import AsyncMock
+
+    adapter, shown = WebAdapter(), []
+    monkeypatch.setattr(adapter, '_start_server', AsyncMock())
+    monkeypatch.setattr(adapter, '_summarize_title', AsyncMock())
+    conv = 'session:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    monkeypatch.setattr(config, 'WEB_AUTH_TOKEN', 'test-web')
+    monkeypatch.setattr(config, 'CLARIFY_TIMEOUT', 0)
+    app = web.Application()
+    app.router.add_post('/send', adapter._handle_send)
+    async with TestClient(TestServer(app), headers={'X-Auth-Token': 'test-web'}) as client:
+        async def send(reply_to='expired'):
+            response = await client.post('/send', json={'conv': conv, 'text': '发布', 'agent_id': 'general', 'publish_reply': reply_to})
+            assert response.ok, await response.text()
+
+        async def present(_chat, choice):
+            shown.append(choice)
+            if case == 'live' and len(shown) == 1:
+                await send(choice.options[0][0].split()[1])
+            if case == 'not_delivered':
+                raise ConnectionError('未送达')
+            if case == 'refused':
+                clarify.resolve(choice.options[0][0].split()[1], '拒绝')
+
+        monkeypatch.setattr(adapter, 'present_choice', present)
+        async def attempt(text, publish_key=''):
+            turn = session_store.start_turn(conv, text)
+            outer = clarify.set_current(conv, adapter, conv, publish_key=publish_key)
+            inner = clarify.bind_turn(conv, turn)
+            try:
+                return (await publishing.publish(publish_dirs))['activation']
+            finally:
+                clarify.unbind_turn(conv, turn, inner)
+                clarify.reset_current(outer)
+
+        if case == 'live':
+            assert await attempt('更新网页') == 'succeeded' and len(shown) == 1
+            return
+        assert await attempt('更新网页') == 'denied'
+        if case in ('ambiguous', 'prior_answer'):
+            notices.add(session_key=conv, source_turn_id=session_store.latest_turn_id(conv), kind='approval',
+                        prompt='另一个操作', status='expired' if case == 'ambiguous' else 'answered')
+        await send(None if case == 'queued' else 'expired')
+        message = await asyncio.wait_for(anext(adapter.receive()), 1)
+        succeeds = case in ('expired', 'prior_answer')
+        assert bool(message.publish_key) == (succeeds or case in ('changed', 'other_site'))
+        if case == 'changed':
+            (isolated / 'site' / 'index.html').write_text('不同版本')
+        if case == 'other_site':
+            publish_dirs['slug'] = 'other-site'
+        assert await attempt(message.text, message.publish_key) == ('succeeded' if succeeds else 'denied')
+        assert len(shown) == (1 if succeeds else 2)
+        assert await attempt('再试') == 'denied'
+
+
 def test_publish_denied_never_writes(isolated, publish_dirs, monkeypatch):
     from vococo import config
     async def deny(*args, **kwargs): return False
@@ -349,7 +415,7 @@ def test_cancelled_local_publish_finishes_before_next_activation_and_registers(
     async def scenario():
         entered = asyncio.Event()
         loop = asyncio.get_running_loop()
-        def delayed(source, slug, version, manifest):
+        def delayed(source, slug, version, manifest, root):
             calls.append(version)
             if len(calls) == 1:
                 loop.call_soon_threadsafe(entered.set)
@@ -357,7 +423,7 @@ def test_cancelled_local_publish_finishes_before_next_activation_and_registers(
                     raise TimeoutError("测试未释放发布线程")
                 if activation_fails:
                     raise OSError("模拟写入失败")
-            return original(source, slug, version, manifest)
+            return original(source, slug, version, manifest, root)
         monkeypatch.setattr(publishing, "_activate", delayed)
         first = asyncio.create_task(builtin.publish_website.handler(publish_dirs))
         second = None

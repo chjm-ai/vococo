@@ -82,6 +82,8 @@ async function send(text, display, opts){
   if(S.surface==="call" && !window.callTextCanSend()) return;
   text=(text||"").trim();
   const choice=S.pendingChoice[S.conv];
+  const barePublish=opts.manualText && text==="发布" && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length;
+  const publishReply=barePublish && (choice?.publish_approval ? choiceId(choice) : !S.stream && !choice ? "expired" : "");
   if(choice?.chat_mode && (!choice.options.length || choice.awaitingText)){
     if(text) await sendChatChoiceText(choice, text);
     return;
@@ -160,7 +162,7 @@ async function send(text, display, opts){
   }
   // 当前会话上一个任务还没结束 → 不打断,排进待发送队列,任务完成后自动发。
   // 已切到别的会话时,S.stream 属于别的会话,不能因此吞掉本轮后台发送。
-  if(S.stream && !opts.forceSend && isCurrent()){
+  if(S.stream && !opts.forceSend && !publishReply && isCurrent()){
     if(meRow) meRow.remove();
     if(S.audioLoading) S.audioLoading=null;
     const queued=queuePending(text, sendImages, sendAudios, sendFiles, sendLibraryRefs, agyTrialModel, modelRoute);
@@ -186,6 +188,7 @@ async function send(text, display, opts){
   S.sendAcks[clientRequestId]=false;
   const payload={
     conv:sendConv, text, ...ownership, ...modelRoute,
+    ...(publishReply ? {publish_reply:publishReply} : {}),
     ...(agyTrialModel ? {agy_trial_model:agyTrialModel} : {}),
     images:sendImages.map(x=>({data:x.data,media_type:x.media_type})),
     audios:sendAudios.map(x=>({id:x.id})),

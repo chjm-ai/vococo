@@ -259,8 +259,9 @@ def _check_existing(destination: Path, manifest_file: Path) -> None:
         raise ValueError("已发布目录有未登记的改动，拒绝覆盖；请先保留这些改动或使用新 slug")
 
 
-def _activate(source: Path, slug: str, version: str, approved_manifest: dict) -> dict:
-    root = config.PUBLISHED_DIR.resolve()
+def _activate(source: Path, slug: str, version: str, approved_manifest: dict, root: Path) -> dict:
+    if config.PUBLISHED_DIR.resolve() != root or root.resolve() != root:
+        raise ValueError('审批期间本机发布目录已改变，请重新审批')
     root.mkdir(parents=True, exist_ok=True)
     manifests = config.DATA_DIR / "publish_manifests"
     manifests.mkdir(parents=True, exist_ok=True)
@@ -299,8 +300,8 @@ def _activate(source: Path, slug: str, version: str, approved_manifest: dict) ->
             shutil.rmtree(stage)
 
 
-async def _activate_local(source: Path, slug: str, version: str, approved_manifest: dict) -> dict:
-    operation = asyncio.create_task(asyncio.to_thread(_activate, source, slug, version, approved_manifest))
+async def _activate_local(source: Path, slug: str, version: str, approved_manifest: dict, root: Path) -> dict:
+    operation = asyncio.create_task(asyncio.to_thread(_activate, source, slug, version, approved_manifest, root))
     cancellation_requested = False
     while True:
         try:
@@ -324,16 +325,18 @@ def _restore_state(target: str, slug: str, previous: dict | None) -> None:
         _write_state(target, slug, previous)
 
 
-async def _publish_receipt(source: Path, target: str, slug: str, approved_manifest: dict, deployment: dict | None = None) -> dict:
+async def _publish_receipt(source: Path, target: str, slug: str, approved_manifest: dict, deployment: dict) -> dict:
     if target == 'kimmy':
         from . import publishing_kimmy
         return await publishing_kimmy.publish(source, slug, approved_manifest, target=deployment)
     version = uuid.uuid4().hex
     try:
-        metadata = await _activate_local(source, slug, version, approved_manifest)
+        if config.WEB_PORT != deployment['port']:
+            raise ValueError('审批期间本机发布端口已改变，请重新审批')
+        metadata = await _activate_local(source, slug, version, approved_manifest, Path(deployment['root']))
     except ValueError as exc:
         raise ActivationNotStartedError(str(exc)) from exc
-    return {'url': f'http://127.0.0.1:{config.WEB_PORT}/pub/{slug}/',
+    return {'url': f"http://127.0.0.1:{deployment['port']}/pub/{slug}/",
             'source_key': f'publish:local:{slug}', 'metadata': metadata,
             'activation': 'succeeded', 'event_key': f'publish:{version}'}
 
@@ -352,18 +355,21 @@ async def publish(args: dict) -> dict:
     approved_manifest = _manifest(source)
     if source == config.PUBLISHED_DIR.resolve() or source.is_relative_to(config.PUBLISHED_DIR.resolve()):
         raise ValueError("source_dir 不能位于发布目录内")
-    deployment = kimmy_target() if target == "kimmy" else None
+    deployment = kimmy_target() if target == 'kimmy' else {'root': str(config.PUBLISHED_DIR.resolve()), 'port': config.WEB_PORT}
     channel = (f"{deployment['ssh_host']} SSH + rsync 上传 + {deployment['deploy_root']}/deploy.sh；公开地址 {deployment['public_origin']}/"
                if target == "kimmy" else "本机 /pub/（不要求登录，绑定外网或隧道时可公开访问）")
     detail = f"目标 {target}；站点 {slug}；来源 {source}；{channel}；先备份，拒绝覆盖未登记/未提交改动"
-    if not await danger.require_approval("发布网站(SSH/上传/公开文件/覆盖站点)", detail):
+    scope = [target, slug, str(source), approved_manifest, deployment, args.get('title')]
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+    detail += f"；发布快照 {digest}"
+    if not await danger.require_approval(danger.PUBLISH_REASON, detail):
         return {"activation": "denied", "error": "发布未获批准，未改动站点"}
     async with _site_lock(target, slug):
         previous = publication_state(f'publish:{target}:{slug}')
         if previous and previous.get('status') == 'publishing':
             previous = previous.get('previous')
         binding = {}
-        if deployment is not None:
+        if target == 'kimmy':
             if kimmy_target() != deployment:
                 raise ValueError('审批期间部署配置已改变，请重新审批')
             require_target_binding(previous, deployment)

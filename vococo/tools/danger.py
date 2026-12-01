@@ -1697,6 +1697,7 @@ def _audit(tool: str, tier: str, reason: str, detail: str, decision: str) -> Non
         print(f"[danger] 审批记录写入失败:{exc}", flush=True)
 
 
+PUBLISH_REASON = "发布网站(SSH/上传/公开文件/覆盖站点)"
 _OPT_ONCE = "允许一次"
 _OPT_SESSION = "本次会话都允许"
 _OPT_TASK = "本轮任务都允许"
@@ -1842,6 +1843,10 @@ async def _approve(
     if _is_group_session(ctx.session_key):
         return done("group_deny", False)
     cat = _category(reason)
+    if (reason == PUBLISH_REASON and operation_key and ctx.turn_id is not None
+            and getattr(ctx, 'publish_key', '') == operation_key):
+        ctx.publish_key = ""
+        return done("approved_once", True)
     if _take_one_shot(ctx.session_key, cat, operation_key):
         return done("approved_once", True)  # 铃铛里事后补批发的一次性许可
     if _is_session_approved(ctx.session_key, cat):
@@ -1929,7 +1934,7 @@ def grant_round(session_key: str, reason: str) -> None:
 
 
 def _one_shot_key(cat: str, operation_key: str | None) -> str | None:
-    if cat == "lark_data":
+    if cat in {"lark_data", PUBLISH_REASON}:
         return f"{cat}:{operation_key}" if operation_key else None
     return cat
 
@@ -2035,6 +2040,9 @@ async def require_approval(
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
+    # 发布器已把来源、目标、部署配置和文件内容的摘要纳入详情。
+    if reason == PUBLISH_REASON:
+        immutable_tool = 'publish_website'
     # 只有调用方能保证详情包含完整、不可变的待执行参数时，才允许补批复用。
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
