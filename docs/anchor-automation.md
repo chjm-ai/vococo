@@ -1,24 +1,14 @@
 # 隔热业务迁移指引与冻结历史
 
-## 当前入口（2026-11-02）
+## 当前入口
 
-- 唯一维护源是独立 `anchor-mail-ops` Skill；正式操作以其 `SKILL.md` 与 `references/migration.md` 为准，不使用本仓库旧脚本。
-- vococo 只负责调度、审批、通知。现有正式任务已迁移；本次不改新 Skill、任务配置、邮箱状态或邮件。
-- 本仓库六个旧业务脚本保留作历史参考与离线回归，不删除。五个带 CLI 的旧入口默认均非零拒绝运行，输出停用提示与 `##CRON_SIGNAL:1##`；包括旧只读参数也不能运行。不自动跳转新 Skill，不读取业务状态，不发信、不落业务台账。
-- `anchor_checks.py` 仅保留显式 `--fixture` 离线验收；必须指定与生产回执目录独立、互不包含的 `--raw-dir`。只读取指定 fixture 和该独立目录、写入测试回执，不启动扫描或网络。fixture 最后一行仍为信号 0，错误仍以非零退出码报告。
-- `anchor_report.py` 模板函数和其余旧库函数仅为离线测试保留，并非生产支持入口；导入旧函数不构成运行真实业务的授权。
-- `scripts/patches/yxx_anchor_isolation.patch` 仅保留历史，不应重新应用到已迁移业务。旧副本不得直接恢复生产；回退需另行核验和授权。
-
-离线验收示例（fixture 必须是测试数据，不用真实邮箱验证）：
-
-```sh
-python3 scripts/anchor_checks.py --fixture /path/to/test-fixture.json --raw-dir /tmp/anchor-fixture-raw
-uv run python -m pytest tests/test_anchor_legacy.py tests/test_anchor_report.py tests/test_anchor_automation.py tests/test_anchor_mail_safety.py tests/test_anchor_reply_association.py tests/test_anchor_warmup_migration.py -q
-```
+- 隔热业务唯一源码和业务测试在独立 `AI_Skills/anchor-mail-ops`，正式入口与离线验收详见该 Skill 的 `SKILL.md` 和 `references/migration.md`。
+- vococo 只负责调度、审批、通知；原任务 `13f146ce` 调用独立 Skill 的 `scripts/anchor_checks.py`。仓库内旧脚本与其专用测试已移除，通用调度测试仍在 `tests/test_cron_scheduler.py`。
+- `scripts/patches/yxx_anchor_isolation.patch` 仅为历史记录，不应重新应用。
 
 ## 以下仅为历史记录，不代表当前行为或配置
 
-下列 2026-10-27 的生产命令、授权状态、任务编号及验收数据均已过时，**禁止照此操作**。旧默认扫描、转发和读取入口现在全部拒绝执行；历史副本也未同步新 Skill 的后续业务修复。
+下列 2026-10-27 的生产命令、授权状态、任务编号及验收数据均已过时，**禁止照此操作**。这些仓库内入口在移除前曾主动拒绝执行；历史副本没有同步新 Skill 的后续业务修复。
 
 ## 历史：范围与入口
 

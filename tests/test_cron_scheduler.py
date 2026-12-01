@@ -434,6 +434,47 @@ async def test_tracked_script_run_ids_are_unique_and_running_is_persisted(cron_e
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_tracked_real_script_receipt_and_notification(cron_env, monkeypatch, exit_code):
+    import shlex
+    import sys
+
+    script = cron_env / "fixture.py"
+    receipt = cron_env / "receipt.txt"
+    script.write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(os.environ['VOCOCO_CRON_RUN_ID'])\n"
+        "if int(sys.argv[2]): print('fixture failed')\n"
+        "print('##CRON_SIGNAL:0##')\nsys.exit(int(sys.argv[2]))\n"
+    )
+    command = shlex.join([sys.executable, str(script), str(receipt), str(exit_code)])
+    job = _make_script_job(command=command, track_script_runs=True,
+                           summarize_prompt="不应使用", failure_policy="always_notify_script")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("信号 0 不得触发总结或派发")
+
+    monkeypatch.setattr(scheduler.providers, "sidecar_chat", forbidden)
+    monkeypatch.setattr(task_runner, "dispatch", forbidden)
+    pushes = []
+
+    async def push(*args):
+        pushes.append(args[-1])
+
+    _capture_delivery(monkeypatch, push)
+    await scheduler._run_script_job(job, push)
+    saved, = scheduler.load_jobs()
+    assert saved["last_status"] == ("error" if exit_code else "success")
+    assert saved["last_run_id"] == receipt.read_text()
+    assert not saved.get("running_run_id")
+    if exit_code:
+        notice, = pushes
+        assert "fixture failed" in notice and "CRON_SIGNAL" not in notice
+    else:
+        assert not pushes
+
+
+@pytest.mark.anyio
 async def test_tracked_cron_persists_original_due_slot_but_manual_run_clears_it(cron_env, monkeypatch):
     due = int(scheduler.time.time()) - 7200
     slots = []
