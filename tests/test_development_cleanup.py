@@ -117,6 +117,59 @@ async def test_development_worktree_is_discarded_at_ten_days(repository, alterna
 
 
 @pytest.mark.anyio
+async def test_expired_bound_checkout_of_unlisted_project(repository):
+    root, clock = repository
+    old = root.parent / "old-project"
+    git(root, "clone", str(root), str(old))
+    key, path = add_worktree(old, "archived")
+    _, sibling = add_worktree(old, "ongoing")
+    (path / "draft").write_text("已归档的改动")
+    session_store.set_conv_archived(key, True)
+    clock[0] += 10 * 86400 - 1
+    assert await cleanup.sweep() == []
+    clock[0] += 1
+    row, = await cleanup.sweep()
+    assert row["removed"] and row["path"] == str(path), row
+    assert not path.exists() and session_store.get_worktree(key) is None
+    assert sibling.exists() and git(old, "branch", "--list", "vococo/archived")
+
+
+@pytest.mark.anyio
+async def test_unlisted_project_rejects_detached_expired_checkout(repository):
+    root, clock = repository
+    old = root.parent / "old-project"
+    git(root, "clone", str(root), str(old))
+    key, path = add_worktree(old)
+    git(path, "checkout", "--detach")
+    session_store.set_conv_archived(key, True)
+    clock[0] += 10 * 86400
+    row, = await cleanup.sweep()
+    assert row["path"] == str(path) and not row["removed"] and path.exists()
+    assert session_store.get_worktree(key) == str(path)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["alias", "recreated"])
+async def test_expired_binding_cannot_discard_reused_checkout(repository, mode):
+    root, clock = repository
+    key, path = add_worktree(root)
+    clock[0] = cleanup.time.time_ns() / 1e9
+    session_store.set_conv_archived(key, True)
+    if mode == "alias":
+        alias = root.parent / "other-path"
+        alias.symlink_to(path, target_is_directory=True)
+        session_store.set_worktree("session:other", str(alias))
+    else:
+        git(root, "worktree", "remove", str(path))
+        git(root, "worktree", "add", str(path), "vococo/test")
+    (path / "draft").write_text("保留新成果")
+    clock[0] += 10 * 86400
+    target = next(row for row in await cleanup.sweep() if row["path"] == str(path))
+    assert not target["removed"] and ("其它路径绑定" if mode == "alias" else "重建") in target["reason"]
+    assert (path / "draft").exists() and session_store.get_worktree(key) == str(path)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("days", [5, 10])
 async def test_cleanup_rejects_same_device_mount(repository, monkeypatch, days):
     root, clock = repository

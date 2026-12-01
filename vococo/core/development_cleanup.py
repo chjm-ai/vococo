@@ -138,6 +138,28 @@ def _listing(root: Path) -> list[dict]:
     return entries
 
 
+def _expired_bound_paths(sessions: dict):
+    # 项目从列表移除后，只补查仍有唯一到期绑定的目录，不扩大到同仓库的其它工作树。
+    now = time.time()
+    for value, rows in sessions.items():
+        if len(rows) != 1 or not rows[0]["owner"] or not archive_expired(rows[0]["archived_at"], now):
+            continue
+        path = Path(value)
+        if not path.is_absolute() or len(path.parents) < 4:
+            continue
+        root = path.parents[3]
+        try:
+            if path.resolve(strict=True) != path or (root / ".git").is_symlink():
+                continue
+            if path.parent != root / "data" / "worktrees" / session_store.project_hash(str(root)):
+                continue
+            if not (root / ".git").exists() or not (path / ".git").is_file():
+                continue
+        except (OSError, RuntimeError):
+            continue
+        yield path, root
+
+
 def _candidates(roots: list[Path], sessions: dict) -> dict[Path, Path]:
     result = {}
     legacy_base = config.DATA_DIR.resolve() / "worktrees"
@@ -156,6 +178,8 @@ def _candidates(roots: list[Path], sessions: dict) -> dict[Path, Path]:
         for path in legacy_base.glob("*/*"):
             if path.is_dir() or path.is_symlink():
                 result.setdefault(path.absolute(), roots[0])
+    for path, root in _expired_bound_paths(sessions):
+        result[path] = root  # 按绑定的布局选根；删除前仍需核验 Git 的反向登记。
     return result
 
 
@@ -433,7 +457,13 @@ def _finish_expired_collection(root: Path, path: Path, sessions: list[dict], res
         task_reason, _ = _task_state(sessions, path)
         if task_reason or _runtime_busy(sessions):
             return task_reason or "会话或任务正在执行/排队"
-        branch, _ = _validate(root, candidate)
+        branch, git_dir = _validate(root, candidate)
+        if (git_dir / "gitdir").read_text().strip() != str(candidate / ".git"):
+            return "工作树反向登记不匹配"
+        if (git_dir / "HEAD").lstat().st_ctime >= sessions[0]["archived_at"]:
+            return "归档后工作树被重建或分支状态变化"
+        if _has_binding_alias(path, candidate):
+            return "同一工作树有其它路径绑定"
         return "分支不是该会话的标准分支" if branch not in {
             f"refs/heads/vococo/{path.name}", f"refs/heads/hermes/{path.name}",
         } else ""
@@ -444,6 +474,19 @@ def _finish_expired_collection(root: Path, path: Path, sessions: list[dict], res
     result.update(_retire(root, path, check, expired=True))
     if result["removed"]:
         _clear_bindings(path, sessions)
+
+
+def _has_binding_alias(original: Path, candidate: Path) -> bool:
+    with session_store._db.read_connection():
+        paths = session_store._conn().execute(
+            "SELECT DISTINCT worktree_path FROM session_meta WHERE worktree_path != '' AND worktree_path != ?",
+            (str(original),),
+        )
+        for value, in paths:
+            with suppress(RuntimeError):  # 循环软链不指向任何实际目录。
+                if Path(value).expanduser().resolve() in {original, candidate}:
+                    return True
+    return False
 
 
 def _open_handles(path: Path) -> bool:
