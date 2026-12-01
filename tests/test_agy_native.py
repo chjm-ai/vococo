@@ -458,9 +458,9 @@ async def test_write_tool_approval_shows_prompt_and_allows(monkeypatch):
 
     monkeypatch.setattr(clarify, 'wait', wait)
     decision, note = await agy_trial._approve_vococo_tool(
-        'vococo_create_task', {'rawInput': {'title': '测试派单', 'prompt': '具体任务'}})
+        'vococo_continue_task', {'rawInput': {'id': '测试会话', 'instruction': '具体任务'}})
     assert (decision, note) == ('allow', '')
-    assert shown and '测试派单' in shown[0][1] and '具体任务' in shown[0][1]
+    assert shown and '测试会话' in shown[0][1] and '具体任务' in shown[0][1]
     assert shown[0][2] == ['允许一次', '拒绝']
     assert '````text' in shown[0][1]
     assert registered and registered[0]['kind'] == 'approval'
@@ -511,7 +511,7 @@ async def test_approval_present_failure_abandons_pending(monkeypatch):
     monkeypatch.setattr(clarify, 'register', lambda key, choices, notice=None: Pending())
     monkeypatch.setattr(clarify, 'abandon', abandoned.append)
     decision, note = await agy_trial._approve_vococo_tool(
-        'vococo_create_task', {'rawInput': {'title': 'x', 'prompt': '任务'}})
+        'vococo_cancel_task', {'rawInput': {'id': '待取消任务'}})
     assert decision == 'deny' and '没有送达' in note
     assert abandoned == ['cid']
 

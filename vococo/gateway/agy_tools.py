@@ -76,6 +76,7 @@ class DispatchReceipt:
     accepted: asyncio.Event = field(default_factory=asyncio.Event)
     task: dict | None = None
     denied_note: str = ""
+    creation_blocked: bool = False
 
     def accept(self, task: dict) -> None:
         self.task = task
@@ -450,8 +451,12 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
             if not await danger.require_approval(f"Antigravity 请求 {name}", detail):
                 return _result("未批准，本次操作未执行。", error=True)
         if binding.dispatch is not None and name in VOCOCO_MCP_WRITE:
+            if name == "vococo_create_task" and binding.dispatch.creation_blocked:
+                return _result("本轮续接或取消未获批准，不能改派新任务。", error=True)
             decision, note = await _approve_vococo_tool(name, {"rawInput": args})
             if decision != "allow":
+                if name in {"vococo_continue_task", "vococo_cancel_task"}:
+                    binding.dispatch.creation_blocked = True
                 binding.dispatch.denied_note = note
                 return _result(note, error=True)
         if (not _active(binding) or (internal and not vococo_enabled()) or not _brain_available(binding, name)
