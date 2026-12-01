@@ -1406,12 +1406,27 @@ $("#messages").addEventListener("scroll", ()=>{
 
 // 按 conv id 找会话对象:普通会话在 S.convs,后台任务(语音/cron)行分别在 S.voiceSidebar.tasks / S.cronJobs
 // (2026-07-29:定时任务漏查这里,导致打开定时任务会话时顶部上下文占用图标读不到数据而隐藏)
+function convLookupLists(){ return [S.convs, S.voiceSidebar?.tasks, S.cronJobs, S.searchConvs, S.homeConvs]; }
+// Agent 状态汇总会反复按 id 查会话。索引仅在本次同步渲染内有效，下一帧不会拿到旧行。
+let renderConvLookup=null;
+function withConvLookupIndex(draw){
+  if(renderConvLookup) return draw();
+  const lists=[...new Set(convLookupLists())].filter(Boolean), index=new Map();
+  let next=0;
+  renderConvLookup=conv=>{
+    // 前面的来源命中就不碰后面的搜索结果和全量历史；同 id 始终保留第一条。
+    while(!index.has(conv) && next<lists.length){
+      for(const row of lists[next++]){ if(!index.has(row.conv)) index.set(row.conv,row); }
+    }
+    return index.get(conv);
+  };
+  try{ return draw(); }finally{ renderConvLookup=null; }
+}
 function findConv(conv){
-  return S.convs.find(x=>x.conv===conv)
-    || (S.voiceSidebar.tasks||[]).find(x=>x.conv===conv)
-    || (S.cronJobs||[]).find(x=>x.conv===conv)
-    || (S.searchConvs||[]).find(x=>x.conv===conv)
-    || (S.homeConvs||[]).find(x=>x.conv===conv);
+  if(renderConvLookup) return renderConvLookup(conv);
+  for(const list of convLookupLists()){
+    const row=list?.find(x=>x.conv===conv); if(row) return row;
+  }
 }
 async function delConv(conv){
   // 语音/定时任务行不在 S.convs 里,从各自所在的列表里乐观移除(定时任务目前走 openConvMenu 的

@@ -263,7 +263,7 @@ def test_search_opened_archived_conversation_keeps_title_and_menu_state():
     assert "async function openSearchResult(r, q){" in html
     assert "S.searchConvs.push({" in html
     assert "openSearchResult(r, q);" in html
-    assert "|| (S.searchConvs||[]).find(x=>x.conv===conv)" in html
+    assert "S.searchConvs" in html.split("function convLookupLists(){", 1)[1].split("}", 1)[0]
     assert "? S.searchConvs" in html
     assert "const activeConv=findConv(S.conv);" in html
     assert "syncMoreHeader();   // 搜索先打开任务、列表后到时,收起普通会话的旧菜单" in html
@@ -473,6 +473,43 @@ S.convs=[]; S.voiceSidebar=null;
 assert.deepEqual(agentConvs(a),[]);
 assert.equal(agentUnread(a),0);
 """
+    subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+
+
+def test_agent_status_uses_known_rows_without_searching_the_sidebar_again():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行 Agent 状态判断")
+    js = STATIC_AGENTS.read_text(encoding="utf-8")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = "\n".join([
+        js[js.index("function agentById("):js.index("// Agent 主会话在")],
+        js[js.index("function agentOwnsConv("):js.index("function agentKey(")],
+        js[js.index("function renderAgentsTab("):js.index("function renderAgentGroup(")],
+        sidebar[sidebar.index("function convProject("):sidebar.index("// 取所有稍后处理行")],
+        sidebar[sidebar.index("function convLookupLists("):sidebar.index("async function delConv(")],
+        """
+const assert=require('node:assert/strict');
+const a={id:'a',project_hash:'abc',main_conv:'a-main'}, b={id:'general',main_conv:'main'};
+const S={agents:[a,b],convs:[{conv:'session:1',agent_id:'a'}, {conv:'pabc:legacy'},
+  {conv:'other',agent_id:'missing',project_hash:null},{conv:'local-draft'}],live:{},pendingReview:{},
+  homeConvs:[{conv:'session:1',agent_id:'general'},{conv:'draft',project_hash:'abc'}]};
+const isChatConversation=()=>false, isChildTask=()=>false, el=()=>({}), openAgentModal=()=>{};
+function renderAgentGroup(box, agent){
+  assert.deepEqual(agentConvs(agent).map(c=>c.conv), agent===a ? ['session:1','pabc:legacy','local-draft'] : ['other']);
+  assert.equal(agentWorking(agent),agent===a && !!S.live['local-draft']);
+  assert.equal(agentUnread(agent),agent===a && S.pendingReview['local-draft'] ? 1 : 0);
+}
+let scans=0; S.convs.find=function(fn){scans++;return Array.prototype.find.call(this,fn);};
+S.live['local-draft']=[]; renderAgentsTab({append(){}},false);
+delete S.live['local-draft']; S.pendingReview['local-draft']=true; renderAgentsTab({append(){}},false);
+assert.ok(scans<=8); // 每次绘制每个 Agent 只有工作中、未读各一次查主会话，不逐行回查。
+assert.throws(()=>withConvLookupIndex(()=>{throw Error('模拟绘制异常');}));
+S.convs=[]; assert.equal(findConv('session:1').agent_id,'general');
+S.convs=[{conv:'active'}]; S.homeConvs[Symbol.iterator]=()=>{throw Error('命中活跃列表不应扫描全部历史');};
+withConvLookupIndex(()=>assert.equal(findConv('active'),S.convs[0]));
+""",
+    ])
     subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
 
