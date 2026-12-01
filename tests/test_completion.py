@@ -1,5 +1,6 @@
 """执行完成只走统一通知入口，不由会话展示或来源类型决定。"""
 import asyncio
+import json
 
 import pytest
 
@@ -58,9 +59,26 @@ async def test_sink_only_renders_without_looking_up_execution_type(outbox, monke
 
     monkeypatch.setattr(tasks, "task_id_from_session_key", unexpected)
     monkeypatch.setattr(adapter, "_push_notify", unexpected)
-    await _WebSink(adapter, key).done(AgentReply("结果", [], None, False), turn_id)
-    assert [event["type"] for event in events] == ["start", "done"]
+    sink = _WebSink(adapter, key)
+    await sink.text("结果")
+    events.clear()
+    await sink.done(AgentReply("结果", [], None, False), turn_id)
+    assert events[0] == {"conv": key, "type": "reply_finished"}
+    assert [event["type"] for event in events[1:]] == ["text", "done"]
     assert outbox == []
+
+
+@pytest.mark.anyio
+async def test_slow_subscriber_keeps_final_text_and_done(outbox):
+    adapter = WebAdapter()
+    sink = _WebSink(adapter, "session:slow")
+    await sink.text("最终全文")
+    queue = asyncio.Queue(maxsize=2)
+    adapter._clients.add(queue)
+    await sink.done(AgentReply("最终全文", [], None, False))
+    text, done = [json.loads(queue.get_nowait()[1]) for _ in range(2)]
+    assert text["type"] == "text" and text["reply_finished"]
+    assert done["type"] == "done"
 
 
 @pytest.mark.anyio

@@ -1471,17 +1471,14 @@
     });
     es.addEventListener("task_done", e=>{
       const data = JSON.parse(e.data);
+      // 旧轮的音频补帧可能晚于下一轮 running，只补音频，不重放终态。
+      if(data.audio_patch){ applyAnnouncementAudio(data); return; }
       taskTree.schedule();
       tasksBadge.classList.add("on");
       loadTasks();
-      loadVoiceSidebar();  // 任务终态 → 同步刷新侧边栏默认项目里那条后台任务的状态点
-      upsertTaskBar(data);  // 终态 → 状态条里标记"已完成",留在条里等用户手动点叉关闭
-      // 音频补发(2026-08-10):服务端广播先行、TTS 合成后补,同 id 的 audio_patch
-      // 事件带 audio_b64——第一条通常没有音频,播报文字先到;合成完这条才来。
-      if(data.audio_patch){
-        applyAnnouncementAudio(data);
-        return;
-      }
+      syncSidebarTaskStatus(data,false);  // 状态先就地更新，全量请求只校准列表和未读
+      loadVoiceSidebar();
+      upsertTaskBar(data);
       // 当前处于语音视图时,同一会话创建的任务都可以进入语音播报。
       if(!$("#callView").hidden && isCurrentConversationTask(data)){
         pendingAnnouncements.push(data);

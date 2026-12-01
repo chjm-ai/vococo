@@ -404,7 +404,7 @@ def test_sidebar_task_rows_never_show_stop_button():
     if not node:
         pytest.skip("需要 Node 执行侧栏任务行函数")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
-    source = sidebar[sidebar.index("function buildVoiceTaskRow(") : sidebar.index("function buildConvRow(")]
+    source = sidebar[sidebar.index("function sidebarConvLive(") : sidebar.index("function buildConvRow(")]
     script = f"""
 const assert = require('node:assert/strict');
 const S = {{convFilter:'active', conv:'task:1', live:{{}}, pendingReview:{{}}}};
@@ -445,6 +445,7 @@ def test_agent_tab_hides_pinned_children_and_their_unread_badges():
     convs = source[source.index("function agentConvs(") : source.index("// Agent 行的两种状态提示")]
     items = source[source.index("function agentTasks(") : source.index("function agentKey(")]
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    live = sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")]
     chat_filter = sidebar[sidebar.index("function isChatConversation(") : sidebar.index("function isRecentMainConv(")]
     script = f"""
 const assert=require('node:assert/strict');
@@ -459,6 +460,7 @@ const isChildTask=item=>item?.relation==='child';
 const agentOwnsConv=(a,conv)=>conv!=='main';
 const agentById=()=>a;
 {chat_filter}
+{live}
 {convs}
 {items}
 assert.deepEqual(agentConvs(a).map(c=>c.conv),['normal']);
@@ -483,6 +485,7 @@ def test_agent_status_uses_known_rows_without_searching_the_sidebar_again():
     js = STATIC_AGENTS.read_text(encoding="utf-8")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     script = "\n".join([
+        sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")],
         js[js.index("function agentById("):js.index("// Agent 主会话在")],
         js[js.index("function agentOwnsConv("):js.index("function agentKey(")],
         js[js.index("function renderAgentsTab("):js.index("function renderAgentGroup(")],
@@ -513,6 +516,35 @@ withConvLookupIndex(()=>assert.equal(findConv('active'),S.convs[0]));
     subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
 
+def test_task_completion_beats_inflight_sidebar_snapshot():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行状态推送")
+    js = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    functions = js[js.index("var _voiceSidebarRequestId"):js.index("async function loadCronSidebar(")]
+    script = functions + """
+const assert=require('node:assert/strict');
+const row={conv:'parent',task_id:'t',task_status:'running',task_updated_at:1};
+const S={voiceSidebar:{tasks:[{...row}]}};
+let resolve, renders=0;
+const api=()=>new Promise(r=>resolve=r),scheduleConvsRender=()=>renders++,renderConvs=()=>{},
+  $=()=>({style:{}}),refillCurrentMeta=()=>{};
+(async()=>{
+  const stale=loadVoiceSidebar();
+  syncSidebarTaskStatus({id:'research',conversation_id:'parent',status:'failed',updated_at:4},false);
+  assert.equal(S.voiceSidebar.tasks[0].task_status,'running');
+  syncSidebarTaskStatus({id:'t',status:'done',updated_at:3},false);
+  assert.equal(S.voiceSidebar.tasks[0].task_status,'done'); assert.equal(renders,1);
+  resolve({json:async()=>({tasks:[{...row,title:'更新标题'}]})}); await stale;
+  assert.equal(S.voiceSidebar.tasks[0].task_status,'done'); assert.equal(S.voiceSidebar.tasks[0].title,'更新标题');
+  syncSidebarTaskStatus({id:'t',status:'running',updated_at:5});
+  syncSidebarTaskStatus({id:'t',status:'done',updated_at:3},false);
+  assert.equal(S.voiceSidebar.tasks[0].task_status,'running');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
 def test_agent_row_state_covers_main_children_and_tasks():
     """工作中/未读都要算上主会话 + 名下子会话(+ 归它的后台任务),同一份清单判断。"""
     js = STATIC_AGENTS.read_text(encoding="utf-8")
@@ -522,7 +554,7 @@ def test_agent_row_state_covers_main_children_and_tasks():
     assert "t.agent_id===a.id" in items   # 后台任务按 agent_id 归属,无主才归总助理
 
     busy = js[js.index("const agentItemBusy=") : js.index("function agentWorking(")]
-    assert "S.live[c.conv]" in busy and '"running"' in busy
+    assert "sidebarConvLive(c.conv)" in busy and '"running"' in busy
     working = js[js.index("function agentWorking(") : js.index("function agentUnread(")]
     assert "agentOwnItems(a)" in working and "agentItemBusy" in working
     assert "!t.pinned" in items   # 置顶语音任务不在展开列表里,也不能算进数字

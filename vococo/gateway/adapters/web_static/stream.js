@@ -774,6 +774,8 @@ const STREAMY = ["user","start","thinking","text","tool_start","tool_input","too
 // text 按段(seg)各留最后一条 —— 段的先后顺序就是与工具卡交错的顺序,不能压掉。
 function bufPush(conv, e){
   const b = S.live[conv] || (S.live[conv]=[]);
+  if(e.reply_finished && !b.avatarFinished){ b.avatarFinished=true; scheduleConvsRender(); }  // 回放可能从最后的全文快照开始
+  else if(b.avatarFinished && (e.type==="start" || e.type==="user")){ delete b.avatarFinished; scheduleConvsRender(); }
   if(e.type==="start" && !e._t0) e._t0=Date.now(); // 记录真实开始时刻,切回重放时恢复计时
   if(e.type==="text"||e.type==="thinking"){
     for(let i=b.length-1;i>=0;i--){
@@ -803,6 +805,11 @@ function deferCallTerminal(e){
   return true;
 }
 function handleEvent(e){
+  if(e.type==="reply_finished"){
+    const live=S.live[e.conv];
+    if(live){ live.avatarFinished=true; scheduleConvsRender(); }
+    return;
+  }
   taskTree.event(e);
   if(e.conv===S.conv && ["start","sidebar_refresh","done","cancelled"].includes(e.type)){
     window.refreshPerm?.(e.conv);
@@ -853,7 +860,9 @@ function handleEvent(e){
   }
   // /send 的 HTTP 回执可能在代理/网络层丢失；带同一 client_request_id 的 user 事件
   // 说明服务端已完成 _ingest 并入队，可作为这条 POST 的可靠成功确认。
-  if(e.type==="user" && e.client_request_id) acknowledgeSend(e.client_request_id);
+  if(e.type==="user" && e.client_request_id){
+    clearAvatarSend(e.conv,e.client_request_id); acknowledgeSend(e.client_request_id);
+  }
   // 后台标题总结完成 → 刷新侧边栏/标题栏(loadConvs 会顺带同步顶栏标题),无论前后台会话
   if(e.type==="title"){ window.updateCallChatTitle?.(e); loadConvs(); return; }
   if(e.type==="video_preview"){ onVideoPreviewReady(e); return; }
