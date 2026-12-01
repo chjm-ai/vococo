@@ -321,6 +321,10 @@ async def test_prepare_tool_initializes_only_requested_repository(isolated, monk
     assert str(policy.repositories[0].checkout) in result["content"][0]["text"]
     assert (policy.repositories[0].checkout / "article.md").read_text() == "原文\n"
     assert not policy.repositories[1].checkout.exists()
+    from vococo.tools import repository_gate
+    for target, allowed in [(policy.repositories[0].checkout, True), (source, False),
+                            (policy.repositories[1].checkout, False), (policy.workspace, False)]:
+        assert (repository_gate.reason("Write", {"file_path": str(target / "app.py")}, None, key) is None) == allowed
     assert not (await builtin.prepare_repository.handler({"path": str(source)})).get("isError")
     agents.update(owner["id"], repositories=[])
     assert (await builtin.prepare_repository.handler({"path": str(source)}))["isError"]

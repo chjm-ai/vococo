@@ -1672,6 +1672,15 @@ def current_session_key() -> str:
     return _current_session_key()
 
 
+def repository_session_key() -> str:
+    """TUI 有轮次但没有审批适配器；仅用于匹配仓库，不改变审批身份。"""
+    from ..gateway import clarify
+
+    key = current_session_key()
+    turn = clarify.get_context() if not key else None
+    return key or (turn.session_key if turn and turn.turn_id is not None else "")
+
+
 def _current_session_key() -> str:
     try:
         from ..gateway import clarify
@@ -2061,6 +2070,13 @@ async def pretool_guard_hook(input_data, tool_use_id, context):
     tool_input = input_data.get("tool_input") or {}
     try:
         hard = _hard_guard(tool_name, tool_input, current_cwd())
+        if not hard and (tool_name in _WRITE_TOOLS or tool_name == "Bash"):
+            import asyncio
+            from .repository_gate import reason
+
+            why = await asyncio.to_thread(reason, tool_name, tool_input, current_cwd(), repository_session_key())
+            if why:
+                hard = _deny(why)
         if hard:
             why = (hard.get("hookSpecificOutput") or {}).get("permissionDecisionReason", "")
             _audit(tool_name, "guard", why[:80] or "常开防线", _describe(tool_name, tool_input), "blocked")

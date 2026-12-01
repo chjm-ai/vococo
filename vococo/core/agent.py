@@ -1152,9 +1152,12 @@ async def stream_turn(
     elif session_key and not isolated:
         root = project_root
         checkout = session_store.get_worktree(session_key)
+        if checkout and worktree.policy_for_session(session_key) is not None:
+            checkout = None  # 业务会话可能仍保留切换身份前的开发绑定。
         system_prompt_extra += (
             f"\n当前为任务模式，原项目：{root}。只读分析不创建分支。"
-            "仅当目标属于 Git 仓库时，修改、构建或测试前必须先调用 "
+            "持久代码先定仓再写：查找用户指定或关联的主仓，多个候选先确认；确属新项目在专用代码目录 git init。"
+            "不复制工程目录代替分支；交付时说明主仓、分支、提交和未提交状态。修改、构建或测试前必须先调用 "
             "prepare_repository(path=目标原仓库绝对路径)，只在成功返回的副本路径操作；"
             "Git 副本准备失败不得回退原仓库修改。"
             "非 Git 目录（如 Obsidian 笔记库）不要求准备仓库副本，不得为此初始化 Git；"
