@@ -31,6 +31,8 @@ class Incoming:
     source_access: dict | None = None
     agy_trial_model: str = ""  # 只由已认证的 Web 发送入口对已选试用模型设置
 
+    publish_key: str = ""  # 仅已认证网页对上一轮具体发布的答复可携带
+
     @property
     def session_key(self) -> str:
         # 统一开关下各入口共享同一会话(跨入口连续);否则按平台隔离

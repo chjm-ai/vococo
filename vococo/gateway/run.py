@@ -295,7 +295,7 @@ class GatewayRunner:
         # 请求入队后切模型：拒绝旧请求，不把它悄悄交给新供应商。
         model = inc.agy_trial_model or model
         # 设置本轮路由上下文(供 ask_user 工具反问时找到该发给谁),随 contextvar 传入工具
-        token = clarify.set_current(key, adapter, inc.chat_id)
+        token = clarify.set_current(key, adapter, inc.chat_id, publish_key=inc.publish_key)
         clarify.mark_active(key)  # 全局登记"我在跑了",供 restart_self 等查"还有谁没结束"
         scope = anyio.CancelScope()
         finished = anyio.Event()

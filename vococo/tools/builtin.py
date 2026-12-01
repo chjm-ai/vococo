@@ -2110,7 +2110,8 @@ async def collect_library_item(args: dict) -> dict:
     "业务仓库既有部署脚本、CI/CD 不受本工具限制，沿用仓库流程及原有审批。"
     "只有本工具管理的临时作品禁止手写 rsync/SSH 绕过发布审批及登记。"
     "target 白名单 local/kimmy/site；支持 local/kimmy static，site及后端类型明确未支持。"
-    "source_dir 是含 index.html 的干净静态目录绝对路径。需要危险审批；拒绝覆盖未登记改动。"
+    "source_dir 是含 index.html 的干净静态目录绝对路径。需要危险审批；已登录网页在唯一发布选项待答时可直接回复「发布」，"
+    "也可在该轮超时后30分钟内补答一次，无需再点卡。补答只批准原站点和原文件；拒绝覆盖未登记改动。"
     "local不是私密空间：/pub/无需登录，绑定外网或有隧道时可能公开访问。"
     "Kimmy复用原deploy.sh，检查远端git/内容变更并备份后发布；回执区分激活与HTTP验活。"
     "收录失败用 collect_library_item 补记账，激活unknown不能盲目重新发布。",

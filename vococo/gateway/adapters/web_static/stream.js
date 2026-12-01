@@ -1029,7 +1029,7 @@ function handleEvent(e){
       }
       loadConvs(); flushHistoryRefresh(e.conv); flushPending(e.conv); break;
     case "choice":
-      if(e.chat_mode) S.pendingChoice[e.conv]=e;
+      if(e.chat_mode || e.publish_approval) S.pendingChoice[e.conv]=e;
       else delete S.pendingChoice[e.conv];
       if(S.histLoading!==e.conv || !e.chat_mode) renderChoice(e);
       window.refreshChatHistoryBadges?.();

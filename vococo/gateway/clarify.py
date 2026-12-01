@@ -32,6 +32,7 @@ class _Ctx:
     chat_id: object
     turn_id: int | None = None
     model: str = ""
+    publish_key: str = ""
     # generate_image 在 Web 渠道已自动展示的文件。本轮内 send_image 不得重复发送。
     auto_sent_image_paths: set[str] = field(default_factory=set)
 
@@ -60,8 +61,8 @@ _by_session: dict[str, list[str]] = {}
 
 # ── 轮上下文(网关侧设置)──
 def set_current(session_key: str, adapter: object, chat_id: object,
-                turn_id: int | None = None) -> contextvars.Token:
-    return _current.set(_Ctx(session_key, adapter, chat_id, turn_id))
+                turn_id: int | None = None, *, publish_key: str = "") -> contextvars.Token:
+    return _current.set(_Ctx(session_key, adapter, chat_id, turn_id, publish_key=publish_key))
 
 
 def reset_current(token: contextvars.Token) -> None:
@@ -92,7 +93,10 @@ def bind_turn(session_key: str, turn_id: int, *, model: str = "") -> contextvars
     ctx = current()
     adapter = ctx.adapter if ctx and ctx.session_key == session_key else background_adapter()
     chat_id = ctx.chat_id if ctx and ctx.session_key == session_key else session_key
-    return _source_current.set(_Ctx(session_key, adapter, chat_id, turn_id, model))
+    publish_key = ''
+    if ctx and ctx.session_key == session_key:
+        publish_key, ctx.publish_key = ctx.publish_key, ''
+    return _source_current.set(_Ctx(session_key, adapter, chat_id, turn_id, model, publish_key=publish_key))
 
 
 def unbind_turn(session_key: str, turn_id: int, token: contextvars.Token) -> None:
@@ -211,12 +215,12 @@ async def wait(clarify_id: str, timeout: float) -> Optional[str]:
     if p is None:
         return None
     try:
-        with anyio.move_on_after(timeout):
+        with anyio.move_on_after(timeout) as scope:
             await p.event.wait()
     finally:
         # 外层取消(任务被停 / hook 被掐)也要收尾,否则铃铛里这条永远卡在「等你回答」
         _drop(clarify_id)
-        _settle_notice(p)
+        _settle_notice(p, timed_out=scope.cancelled_caught)
     return p.response
 
 
@@ -229,7 +233,7 @@ def waiting_ids() -> list[str]:
     return list(_pending)
 
 
-def _settle_notice(p: _Pending) -> None:
+def _settle_notice(p: _Pending, *, timed_out: bool = False) -> None:
     """只有待答通知才需要收尾；不能把已经忽略的条目改回超时。"""
     if not p.notice_id or p.dismissed:
         return
@@ -239,7 +243,10 @@ def _settle_notice(p: _Pending) -> None:
         if p.response:
             notices.set_status(p.notice_id, "answered", p.response, expected="pending")
         else:
-            notices.set_status(p.notice_id, "expired", expected="pending")
+            from ..tools.danger import PUBLISH_REASON
+
+            publish_timeout = timed_out and (notices.get(p.notice_id) or {}).get('reason') == PUBLISH_REASON
+            notices.set_status(p.notice_id, "expired", '等待超时' if publish_timeout else None, expected="pending")
     except Exception as exc:  # noqa: BLE001
         print(f"[clarify] 更新通知失败:{exc}", flush=True)
 
@@ -289,6 +296,14 @@ def resolve(clarify_id: str, response: str) -> bool:
     p.response = str(response) if response is not None else ""
     p.event.set()
     return True
+
+
+def resolve_only_pending(session_key: str, clarify_id: str, answer: str) -> bool:
+    p = _pending.get(clarify_id)
+    if (_by_session.get(session_key) != [clarify_id] or not p or p.event.is_set()
+            or answer not in p.choices):
+        return False
+    return resolve(clarify_id, answer)
 
 
 def has_pending(session_key: str) -> bool:

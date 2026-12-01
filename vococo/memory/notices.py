@@ -134,6 +134,15 @@ def get(nid: str) -> dict | None:
     return _row(r) if r else None
 
 
+def single_turn_approval(session_key: str, turn_id: int) -> dict | None:
+    rows = _conn().execute(
+        f"SELECT {_COLS} FROM notices WHERE session_key=? AND source_turn_id=? AND kind='approval' "
+        "AND status IN ('pending','expired') LIMIT 2",
+        (session_key, turn_id),
+    ).fetchall()
+    return _row(rows[0]) if len(rows) == 1 else None
+
+
 def by_clarify(clarify_id: str) -> dict | None:
     r = _conn().execute(
         f"SELECT {_COLS} FROM notices WHERE clarify_id=?", (clarify_id,)
