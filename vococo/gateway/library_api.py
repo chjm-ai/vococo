@@ -53,10 +53,8 @@ def _source_conv(session_key: str) -> str:
     return candidate if candidate and config.resolve_session_key("web", candidate) == session_key else ""
 
 
-def _local_open_url(row: dict) -> str:
-    if row["kind"] != "website" or not any(
-        source.get("metadata", {}).get("target") == "local" for source in row["sources"]
-    ):
+def _local_open_url(row: dict, local_target: bool) -> str:
+    if row["kind"] != "website" or not local_target:
         return ""
     parsed = urlsplit(library.validate_url(row["url"]))
     if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or not parsed.path.startswith("/pub/"):
@@ -69,7 +67,9 @@ def _local_open_url(row: dict) -> str:
 
 
 def _public_item(row: dict) -> dict:
-    for source in row["sources"]:
+    local_target = row.pop("local_target", False)
+    for source in row.get("sources", ()):
+        local_target = local_target or source.get("metadata", {}).get("target") == "local"
         source["conv"] = _source_conv(source["session_key"])
         deleted = bool(source.get("deleted") or source.get("metadata", {}).get("deleted"))
         if source["conv"] and session_store.find_session(source["session_key"]) is None:
@@ -77,7 +77,7 @@ def _public_item(row: dict) -> dict:
         source["can_open"] = bool(source["conv"]) and not deleted
         if deleted:
             source["deleted"] = True
-    open_url = _local_open_url(row)
+    open_url = _local_open_url(row, local_target)
     if open_url:
         row["open_url"] = open_url
     return row
@@ -89,7 +89,7 @@ async def items(request):
     rows = await asyncio.to_thread(
         library.list_items, kind=query.get("kind", ""), agent_id=query.get("agent_id", ""),
         state=query.get("state", "visible"), search=query.get("search", ""),
-        limit=int(query.get("limit", "60")), offset=int(query.get("offset", "0")),
+        limit=int(query.get("limit", "60")), offset=int(query.get("offset", "0")), cards=query.get("view") == "cards",
     )
     owners = await asyncio.to_thread(agents.list_agents)
     return web.json_response({"items": [_public_item(row) for row in rows], "agents": [
@@ -99,7 +99,7 @@ async def items(request):
 
 @_endpoint
 async def item(request):
-    row = await asyncio.to_thread(library.get_item, _id(request))
+    row = await asyncio.to_thread(library.get_item, _id(request), card=request.query.get("view") == "cards")
     if row is None:
         raise KeyError("作品不存在")
     return web.json_response(_public_item(row))
@@ -143,7 +143,7 @@ async def thumbnail(request):
     except library.ThumbnailVersionError as exc:
         return web.json_response({"error": str(exc)}, status=409,
                                  headers={"Cache-Control": "private, no-store"})
-    row = await asyncio.to_thread(library.get_item, _id(request))
+    row = await asyncio.to_thread(library.get_item, _id(request), card=True)
     if row is None:
         raise KeyError("作品不存在或已下线")
     # 网站可随时下线；即使版本未变，也必须回源核对可用状态。

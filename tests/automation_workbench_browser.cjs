@@ -1,4 +1,4 @@
-const {chromium}=require('playwright');
+const {chromium}=require(process.env.AWB_PLAYWRIGHT||'playwright');
 const assert=require('node:assert/strict');
 async function checkWorkbenchSafeArea(page,output){
   const cdp=await page.context().newCDPSession(page);
@@ -36,7 +36,10 @@ async function checkWorkbenchSafeArea(page,output){
   const errors=[];
   try{
     const page=await browser.newPage({viewport:{width:1440,height:1000}});
-    page.on('pageerror',e=>errors.push(e.message));
+    page.on('pageerror',e=>{errors.push(e.message);console.error(e.message);});
+    const requests=[];
+    page.on('request',r=>requests.push(new URL(r.url())));
+    const reads=path=>requests.filter(u=>u.pathname===path);
     await page.goto(origin);await page.fill('#pw',token);await page.click('#loginBtn');
     await page.waitForFunction(()=>!$('#app').hidden);
     await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
@@ -44,7 +47,11 @@ async function checkWorkbenchSafeArea(page,output){
     assert.equal(await page.locator('.awb-owner-toggle').count(),3);
     assert.ok(await page.locator(`[data-owner="${emptyAgent}"]`).evaluate(n=>!n.checkVisibility()),'无任务 Agent 默认折叠');
     const recent=page.locator(`[data-owner="${agent}"] .awb-recent`);
-    const expectedDays=await page.evaluate(agent=>AWB.data.agents.find(a=>a.id===agent).run_days,agent);
+    assert.ok(await page.evaluate(()=>AWB.data.dates.length===30 && !AWB.data.agents[0].run_days));
+    const expectedDays=await page.evaluate(async agent=>{
+      const legacy=await (await api('/workbench/automation')).json();
+      return legacy.agents.find(a=>a.id===agent).run_days;
+    },agent);
     assert.equal(await recent.locator('.awb-tick').count(),30);
     assert.deepEqual(await recent.locator('.awb-tick').evaluateAll(nodes=>nodes.map(n=>n.dataset.date)),expectedDays.map(d=>d.date));
     assert.deepEqual(await recent.locator('.awb-tick').evaluateAll(nodes=>nodes.map(n=>n.className)),expectedDays.map(d=>'awb-tick '+d.status));
@@ -110,6 +117,7 @@ async function checkWorkbenchSafeArea(page,output){
     assert.equal(await page.locator('[data-awb="tab"]').count(),0,'展开 Agent 直接展示定时任务，不再有 Tab');
     assert.equal(await page.locator('[data-awb="create"]').count(),0,'工作台不提供新建定时任务入口');
     assert.equal(await page.locator('.awb-history').count(),0,'历史只在展开具体任务后读取');
+    assert.equal(reads('/workbench/automation/runs').length,0,'显示图表与悬浮提示不读取历史明细');
     const jobRecent=page.locator(`.awb-job-recent[data-id="${job}"]`);
     assert.equal(await jobRecent.locator('.awb-tick').count(),30);
     assert.deepEqual(await jobRecent.locator('.awb-tick').evaluateAll(nodes=>nodes.map(n=>n.className)),expectedDays.map(d=>'awb-tick '+d.status));
@@ -152,7 +160,7 @@ async function checkWorkbenchSafeArea(page,output){
     }
     assert.equal(new Set(allIds).size,35,'每页5条，7页无重复');
     assert.ok(await history.locator('[data-awb="job-next"]').isDisabled(),'末页禁止继续翻页');
-    const target=await page.evaluate(({agent,job})=>AWB.histories.get(awbHistoryKey(agent,job)).items.at(-1).target,{agent,job});
+    const targetResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/workbench/automation/run');
     let releaseDetail,detailStarted;
     const detailGate=new Promise(resolve=>{releaseDetail=resolve;}),detailSeen=new Promise(resolve=>{detailStarted=resolve;});
     await page.route('**/workbench/automation/run?*',async route=>{detailStarted();await detailGate;await route.continue();});
@@ -162,13 +170,16 @@ async function checkWorkbenchSafeArea(page,output){
     await recent.click();
     assert.equal(await sourceButton.evaluate(n=>n.isConnected),false,'复现其他操作造成来源按钮被重绘');
     releaseDetail();
+    const {target}=await (await targetResponse).json();
     await page.waitForFunction(target=>S.surface==='chat' && S.conv===target.conv && document.querySelector('#wrap [data-tid="'+target.turn_id+'"]'),target);
     await page.unroute('**/workbench/automation/run?*');
     assert.ok((await page.locator('#wrap').innerText()).includes('完整结果正文'),'真实打开来源会话并定位轮次');
-    const returnedOverview=page.waitForResponse(r=>new URL(r.url()).pathname==='/workbench/automation');
+    // 固定快照年龄，避免慢速 CI 的前七页翻页耗时左右这个断言。
+    await page.evaluate(()=>{ awbFetchedAt=Date.now(); });
+    const beforeReturn=reads('/workbench/automation').length;
     await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
-    await (await returnedOverview).finished();
-    await page.waitForFunction(()=>!AWB.loading && document.querySelector('.awb-pager')?.textContent.includes('第 7 页') && document.querySelectorAll('.awb-history .aprun').length===5);
+    await page.waitForFunction(()=>awbVisible() && !AWB.loading && document.querySelector('.awb-pager')?.textContent.includes('第 7 页') && document.querySelectorAll('.awb-history .aprun').length===5);
+    assert.equal(reads('/workbench/automation').length,beforeReturn,'复用有效快照和已展开的历史页');
     let releaseStale,staleStarted;
     const staleGate=new Promise(resolve=>{releaseStale=resolve;}),staleSeen=new Promise(resolve=>{staleStarted=resolve;});
     await page.route('**/workbench/automation/run?*',async route=>{staleStarted();await staleGate;await route.continue();});
@@ -182,8 +193,11 @@ async function checkWorkbenchSafeArea(page,output){
     await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
     await page.waitForFunction(()=>document.querySelectorAll('.awb-history .aprun').length===5);
     assert.equal(await page.locator('[data-awb="products"], .awb-products, .awb-artifact').count(),0,'展开及返回工作台后不出现附件与作品入口或内容');
+    const configReads=()=>requests.filter(u=>u.pathname==='/cron/jobs/detail' || (u.pathname==='/cron/sidebar'&&!u.search)).length;
+    const beforeMenu=configReads();
     await page.locator(`[data-awb="menu"][data-id="${job}"]`).click();
     await page.waitForSelector('.convmenu');
+    assert.equal(configReads(),beforeMenu,'只展开菜单不取任务配置');
     assert.equal(await page.locator('.convmenu button').count(),6);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.convmenu').count(),0);
@@ -204,8 +218,10 @@ async function checkWorkbenchSafeArea(page,output){
     assert.equal(await page.locator('#awbOwners>.awb-owner').count(),0,'只有停用任务的 Agent 随任务一起隐藏');
     assert.equal(await page.locator('[data-awb-fold="orphan"]').count(),0,'未归属的停用任务同样隐藏');
     assert.ok((await page.locator('#awbOwners').innerText()).includes('没有符合条件的定时任务'));
+    const beforeRefresh=reads('/workbench/automation/runs').length;
     await page.locator('[data-awb="refresh"]').click();
     await page.waitForFunction(()=>!AWB.loading && !AWB.error);
+    assert.equal(reads('/workbench/automation/runs').length,beforeRefresh,'刷新隐藏的任务不预取历史');
     assert.ok(!await showDisabled.isChecked(),'刷新数据不重置用户的勾选状态');
     await page.getByText('显示已停用',{exact:true}).click();
     await page.waitForFunction(()=>document.querySelectorAll('.awb-history .aprun').length===5);
@@ -228,7 +244,7 @@ async function checkWorkbenchSafeArea(page,output){
         AWB.data.jobs.push({...structuredClone(job),id:'layout-state-'+i,enabled:true,
           name:i?'用于验证任务长名称省略及单行布局的定时任务':'未运行',
           last_status:state==='error'?'error':'success',activity:state,runs:i?1234567:0,
-          recent_runs:i?job.recent_runs:[],run_days:i?job.run_days:job.run_days.map(d=>({...d,runs:0,status:'unknown'}))});
+          calendar:i?job.calendar:[]});
       }
       renderAutomationWorkbench();
     },agent);
@@ -365,13 +381,13 @@ async function checkWorkbenchSafeArea(page,output){
     assert.equal(await page.locator('#cfTrigger').inputValue(),'preserve');
     await page.fill('#cfName','一次性任务仅改名');await page.click('#cfSave');
     await page.waitForFunction(()=>$('#cronModal').hidden && !AWB.loading);
-    assert.equal(await page.evaluate(()=>AWB.data.jobs.find(j=>j.id==='deadbeef').schedule.kind),'once');
+    assert.equal(await page.evaluate(()=>AWB.data.jobs.find(j=>j.id==='deadbeef').schedule_desc),'一次性');
     // 加载失败必须可见，可重试；保留上一次成功数据。
-    await page.route('**/workbench/automation',route=>route.fulfill({status:500,contentType:'application/json',body:JSON.stringify({error:'测试读取失败'})}));
+    await page.route('**/workbench/automation?view=compact',route=>route.fulfill({status:500,contentType:'application/json',body:JSON.stringify({error:'测试读取失败'})}));
     await page.locator('[data-awb="refresh"]').click();
     await page.waitForSelector('.awb-error');
     assert.ok((await page.locator('.awb-error').first().innerText()).includes('测试读取失败'));
-    await page.unroute('**/workbench/automation');
+    await page.unroute('**/workbench/automation?view=compact');
     await page.locator('[data-awb="refresh"]').click();
     await page.waitForFunction(()=>!AWB.loading && !AWB.error);
     // 复制、移动后的任务历史继续可读；全部操作都只命中隔离数据。

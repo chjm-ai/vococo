@@ -35,7 +35,6 @@ const S = {
   docPreview: {},       // conv → {kind,target,title,highlight}:文档预览面板按会话独立记忆,
                          // 切会话时据此显示/隐藏并重新渲染(见 openConv、markdown.js 的 openDocPreview/closeDocPreview)
   stream: null,         // 当前正在流式的 assistant 气泡 DOM 引用
-  avatarSends: new Map(), // 已发起、尚未收到服务器回显的普通发送，仅用于侧栏
   localSent: {},        // conv → bool:本客户端刚在该会话发了消息,收到它的 "user" 事件时跳过
                         // (避免重复气泡)。必须按会话记:手机端同时在发、或 cron/语音后台任务
                         // 也会产生 user 事件,共用一个全局布尔会被别的会话误消费,导致本会话
@@ -356,8 +355,8 @@ async function tryEnter(){
   const cachedConvs = await idbGet("convs");
   if(cachedConvs){ applyConvs(cachedConvs); setServiceState("cached"); }  // 缓存先画,但明确不是已同步数据
   try{
-    const qs = (S.convFilter==="active"||S.convFilter==="archived") ? ("?filter="+S.convFilter) : "";
-    const r = await fetch("/conversations"+qs, {headers:{"X-Auth-Token":S.token}});
+    const sidebarStartedAt=S.sidebarRevision||0;
+    const r = await fetch(sidebarPageUrl("conversations"), {headers:{"X-Auth-Token":S.token}});
     if(r.status===401){ $("#loginErr").textContent="口令错误"; showLogin(); return; }
     if(!r.ok) throw new Error("HTTP "+r.status);
     const d = await r.json();
@@ -372,21 +371,21 @@ async function tryEnter(){
     const hasSavedExpanded = localStorage.getItem("vococo_expanded") !== null;
     loadExpanded();
     if(!hasSavedExpanded){ S.expanded.add("__default__"); }  // 从没手动折叠过 → 默认项目首次展开
-    applyConvs(d);   // 这次 /conversations 顺便验证了口令,数据直接拿来用,不用再多打一次
-    prefetchHistories();   // 后台预热最近会话历史(有 2.5s 延迟,不抢首屏带宽)
+    applyConvs(d,false,sidebarStartedAt);   // 这次 /conversations 顺便验证了口令,数据直接拿来用,不用再多打一次
+    prefetchHistories();   // 只安装用户指向某个会话时的空闲预取
     // 独立窗口打开的工作台(?view=workbench,见 workbench.js 的 wb-win-btn):跳过通话视图,
     // 直接落地工作台内容区。sb-collapsed 把桌面侧边栏收起到宽度 0(跟手动收起是同一套
     // CSS/状态),但保留 wb-hamb 展开图标——收起不等于砍掉入口,想展开还是能点开。
     // wb-standalone 只用来藏"独立窗口"按钮本身,不做二次开窗。
-    if(S.standaloneWorkbench){ document.body.classList.add("wb-standalone", "sb-collapsed"); vococoLazy.run("workbench", ()=>openWorkbench()); }
-    else { openCallView(); }  // 默认进入统一对话视图:文本和语音共用一个输入区,主会话入口不再单独占一行。
+    let primary;
+    if(S.standaloneWorkbench){ document.body.classList.add("wb-standalone", "sb-collapsed"); primary=vococoLazy.run("workbench", ()=>openWorkbench()); }
+    else { primary=openCallView(); }  // 默认进入统一对话视图:文本和语音共用一个输入区,主会话入口不再单独占一行。
     // 侧边栏用得到的次要数据(主题偏好/项目列表/模型/斜杠命令)并行去拉,不再堵在落地页前面。
-    const secondary = Promise.all([loadPrefs(), loadProjects(), loadModels(), loadCommands(), loadVoiceOmniConfig()])
+    loadAgents(); loadVoiceSidebar(); // Agent 身份与全局状态用于当前侧栏
+    await primary;
+    const secondary = Promise.all([loadPrefs(), loadProjects(), loadCommands(), loadVoiceOmniConfig(), loadCronSidebar()])
       .then(updateFilterBtn).catch(()=>{});
-    loadVoiceSidebar();  // 不阻塞主流程,拉到即刷新侧边栏
-    loadCronSidebar();   // 同上,定时任务分组
-    loadAgents();        // 同上,「Agent」Tab(agents.js)
-    loadSystemTasks();   // 同上,「定时」Tab 里的本机系统任务(launchd/crontab)区块
+    if(S.standaloneWorkbench) loadModels(); // 普通落地页 openConv 已按目标会话加载模型
     // 登录这一波已经把各 Tab 的数据都拉了一遍,记下时间戳,避免落地后立刻点 Tab 又空转一次请求
     const _loginTs=Date.now();
     S.tabLastFetch.projects=_loginTs; S.tabLastFetch.pinned=_loginTs; S.tabLastFetch.recent=_loginTs; S.tabLastFetch.cron=_loginTs; S.tabLastFetch.agents=_loginTs;

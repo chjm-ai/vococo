@@ -965,9 +965,12 @@
     return S.conv === "voice-chat:main" ? "main" : (S.conv || "main");
   }
 
-  async function loadTasks(){
+  function loadTasks(dirty=false){
+    const sessionKey=taskSessionKey();
+    return coalesceSidebarRead("taskbar:"+sessionKey,()=>readTaskBar(sessionKey),dirty===true);
+  }
+  async function readTaskBar(sessionKey){
     try{
-      const sessionKey = taskSessionKey();
       // 语音和文本任务按同一个会话查询,输入方式不再决定任务归属。
       const url = `/tasks?session_key=${encodeURIComponent(sessionKey)}`;
       const main = await fetch(url, {headers:{"X-Auth-Token":S.token}});
@@ -1475,9 +1478,10 @@
       if(data.audio_patch){ applyAnnouncementAudio(data); return; }
       taskTree.schedule();
       tasksBadge.classList.add("on");
-      loadTasks();
+      loadTasks(true);
       syncSidebarTaskStatus(data,false);  // 状态先就地更新，全量请求只校准列表和未读
-      loadVoiceSidebar();
+      if(data.job_id || data.origin==="cron") loadCronSidebar(true);
+      else if(data.kind!=="research") loadVoiceSidebar(true);
       upsertTaskBar(data);
       // 当前处于语音视图时,同一会话创建的任务都可以进入语音播报。
       if(!$("#callView").hidden && isCurrentConversationTask(data)){

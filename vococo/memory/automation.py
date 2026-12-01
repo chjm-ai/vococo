@@ -20,6 +20,10 @@ def metrics(rows: list[dict]) -> dict:
             'median_duration': median(durations) if durations else None}
 
 
+def _failed(row: dict) -> bool:
+    return row['status'].startswith('error') or row['status'] == 'failed'
+
+
 def _run_days(rows: list[dict], now: float) -> list[dict]:
     # 按服务器本地日历日分桶；空记录不代表已确认「触发条件未满足」。
     today = datetime.fromtimestamp(now).date()
@@ -32,7 +36,7 @@ def _run_days(rows: list[dict], now: float) -> list[dict]:
     days = []
     for day, items in buckets.items():
         stats = metrics(items)
-        failed = sum(r['status'].startswith('error') or r['status'] == 'failed' for r in items)
+        failed = sum(map(_failed, items))
         unknown = len(items) - stats['ok'] - failed
         days.append({'date': day, **stats, 'failed': failed, 'unknown': unknown,
                      'status': 'error' if failed else 'ok' if stats['ok'] else 'unknown',
@@ -90,6 +94,57 @@ def overview(jobs: list[dict], now: float | None = None) -> dict:
             'works': sum(works.values()), 'generated_at': now}
 
 
+def compact_overview(jobs: list[dict], now: float | None = None) -> dict:
+    """工作台首屏：日期轴共享，空日省略，不读正文、附件、作品或窗口外的运行明细。"""
+    now = time.time() if now is None else now
+    start = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=29)
+    dates = [(start.date() + timedelta(days=i)).isoformat() for i in range(30)]
+    c = agents._conn()
+    owner_counts, job_counts, latest = Counter(), Counter(), {}
+    for aid, jid, count, ts in c.execute('SELECT agent_id,job_id,COUNT(*),MAX(ts) FROM agent_runs GROUP BY agent_id,job_id'):
+        owner_counts[aid] += count
+        job_counts[jid] += count
+        latest[aid] = max(ts, latest.get(aid, ts))
+
+    owner_days, job_days = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
+    recent, owner_recent = [], defaultdict(list)
+    for aid, jid, ts, status, tokens, duration in c.execute(
+        'SELECT agent_id,job_id,ts,status,tokens,duration FROM agent_runs WHERE ts BETWEEN ? AND ?',
+        (start.timestamp(), now),
+    ):
+        row = {'ts': ts, 'status': status, 'tokens': tokens, 'duration': duration}
+        i = (datetime.fromtimestamp(ts).date() - start.date()).days
+        owner_days[aid][i].append(row)
+        job_days[jid][i].append(row)
+        if ts >= now - 7 * 86400:
+            recent.append(row)
+            owner_recent[aid].append(row)
+
+    def calendar(buckets):
+        # 每个非空日：[日期序号，总数，成功数，失败数，Token，中位耗时，最近时间]。
+        cells = []
+        for i, rows in sorted(buckets.items()):
+            stats = metrics(rows)
+            cells.append([i, stats['runs'], stats['ok'], sum(map(_failed, rows)), stats['tokens'],
+                          stats['median_duration'], max(r['ts'] for r in rows)])
+        return cells
+
+    owners = []
+    for a in agents.list_agents():
+        aid = a['id']
+        stats = metrics(owner_recent[aid])
+        owners.append({'id': aid, 'name': a['name'], 'avatar': a['avatar'], 'runs': owner_counts[aid],
+                       'stats': {'tokens': stats['tokens'], 'median_duration': stats['median_duration']},
+                       'latest_ts': latest.get(aid), 'calendar': calendar(owner_days[aid])})
+    items = []
+    for j in jobs:
+        jid, status = j['id'], j.get('last_status') or ''
+        items.append({'id': jid, 'name': j.get('name') or '定时任务', 'agent_id': j.get('agent_id') or '',
+                      'enabled': bool(j.get('enabled')), 'runs': job_counts[jid], 'calendar': calendar(job_days[jid]),
+                      'last_status': ('success' if status.startswith('success') else 'error') if status else ''})
+    return {'dates': dates, 'agents': owners, 'jobs': items, 'stats': metrics(recent), 'runs': sum(owner_counts.values())}
+
+
 def _public_job(job: dict, stats: dict, count: int, recent_runs: list[dict], run_days: list[dict]) -> dict:
     # 概览不回传 prompt、命令、目录或 webhook 密钥；编辑仍走原接口。
     sch = job.get('schedule') or {}
@@ -102,7 +157,7 @@ def _public_job(job: dict, stats: dict, count: int, recent_runs: list[dict], run
             'recent_runs': recent_runs, 'run_days': run_days}
 
 
-def runs(agent_id: str, job_id: str = '', before: int = 0, limit: int = 30) -> dict:
+def runs(agent_id: str, job_id: str = '', before: int = 0, limit: int = 30, *, compact: bool = False) -> dict:
     c = agents._conn()
     # 任务移动后 ID 不变，任务历史应包含转移前的运行；Agent 总历史仍按原归属读取。
     clauses, args = (['job_id=?'], [job_id]) if job_id else (['agent_id=?'], [agent_id])
@@ -115,6 +170,10 @@ def runs(agent_id: str, job_id: str = '', before: int = 0, limit: int = 30) -> d
     rows = c.execute('SELECT ' + ','.join(fields) + ' FROM agent_runs WHERE ' +
                      ' AND '.join(clauses) + ' ORDER BY id DESC LIMIT ?', (*args, limit + 1)).fetchall()
     items = [_run_summary(dict(zip(fields, row))) for row in rows[:limit]]
+    if compact:
+        items = [{'id': r['id'], 'ts': r['ts'], 'tokens': r['tokens'], 'duration': r['duration'],
+                  'status': 'success' if r['status'].startswith('success') else 'error' if _failed(r) else 'unknown',
+                  'linked': bool(r['target'])} for r in items]
     return {'items': items, 'next': items[-1]['id'] if len(rows) > limit else None}
 
 
@@ -160,7 +219,7 @@ def _run_summary(run: dict) -> dict:
     return run
 
 
-def run_detail(run_id: int) -> dict:
+def run_detail(run_id: int, *, target_only: bool = False) -> dict:
     c = agents._conn()
     fields = ('id', 'agent_id', 'job_id', 'job_name', 'ts', 'status', 'text',
               'turn_id', 'source_turn_id', 'tokens', 'duration', 'tool_calls', 'source_text_hash')
@@ -170,6 +229,8 @@ def run_detail(run_id: int) -> dict:
     run = dict(zip(fields, row))
     source = _verified_turn(run, run['source_turn_id'])
     result = source or _verified_turn(run, run['turn_id'], copied=True)
+    if target_only:
+        return {'target': _turn_target(result)}
     run['text'] = result['text'] if result else run['text']
     run.pop('source_text_hash', None)
     run['source_linked'] = bool(source)

@@ -269,12 +269,37 @@ def test_search_opened_archived_conversation_keeps_title_and_menu_state():
     assert "syncMoreHeader();   // 搜索先打开任务、列表后到时,收起普通会话的旧菜单" in html
 
 
-def test_unarchive_search_result_refreshes_active_sidebar():
-    """历史搜索打开的归档会话取消归档后，应重拉当前筛选的侧栏列表。"""
+def test_archive_refreshes_only_own_sidebar_after_success():
+    """两种归档方向和强制确认按实际来源标脏；取消、失败都不刷新。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行归档与校准")
     html = _shell()
-    archive_fn = html[html.index("async function toggleArchive(conv){") : html.index("function dirtyBits(")]
-
-    assert "if(!next) await loadConvs();" in archive_fn
+    archive = html[html.index("async function toggleArchive(conv){"):html.index("function dirtyBits(")]
+    sidebar = STATIC_SIDEBAR.read_text()
+    route = sidebar[sidebar.index("function refreshEventSidebar("):sidebar.index("function sidebarPageUrl(")]
+    pin = sidebar[sidebar.index("async function pinConv("):sidebar.index("// 目录浏览器弹窗")]
+    subprocess.run([node, "-e", archive + route + pin + """
+const assert=require('node:assert/strict'), S={conv:'other',cronJobs:[]};
+let row,confirm=false,choice='archive',failed=false,posts=[],reads=[];
+const findConv=()=>row,renderConvs=()=>{},dirtyBits=()=>'',archConfirmChoice=async()=>choice;
+const loadCronSidebar=d=>reads.push(['cron',d]),loadVoiceSidebar=d=>reads.push(['tasks',d]),loadConvs=d=>reads.push(['convs',d]);
+const api=async (url,opts)=>{const body=JSON.parse(opts.body);posts.push([url,body]);
+  return {ok:!failed,json:async()=>({ok:!failed,need_confirm:url==='/conv/archive' && confirm && !body.force})};};
+(async()=>{
+  for(const [meta,source] of [[{},'convs'],[{task_id:'run'},'tasks'],[{job_id:'job',task_id:'run'},'cron']]){
+    row={conv:'session:21',archived:false,...meta}; reads=[];
+    await toggleArchive(row.conv); assert.equal(row.archived,true);
+    await toggleArchive(row.conv); assert.equal(row.archived,false);
+    assert.deepEqual(reads,[[source,true],[source,true]]);
+  }
+  row={conv:'session:21',task_id:'run',archived:false,pinned:true};confirm=true;posts=[];reads=[];
+  await toggleArchive(row.conv);assert.equal(posts[1][1].force,true);assert.equal(posts[2][0],'/conv/pin');
+  assert.deepEqual(reads,[['tasks',true]]);assert.equal(row.archived,true);assert.equal(row.pinned,false);
+  reads=[];row.archived=false;choice='cancel';await toggleArchive(row.conv);assert.equal(row.archived,false);
+  confirm=false;failed=true;await toggleArchive(row.conv);assert.equal(row.archived,false);assert.deepEqual(reads,[]);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""], check=True)
 
 
 def _declarations(styles: str, selector: str) -> str:
@@ -504,7 +529,8 @@ function renderAgentGroup(box, agent){
   assert.equal(agentUnread(agent),agent===a && S.pendingReview['local-draft'] ? 1 : 0);
 }
 let scans=0; S.convs.find=function(fn){scans++;return Array.prototype.find.call(this,fn);};
-S.live['local-draft']=[]; renderAgentsTab({append(){}},false);
+S.live['local-draft']=[{type:'user'}]; assert.equal(sidebarConvLive('local-draft'),false);
+S.live['local-draft'].push({type:'start'}); renderAgentsTab({append(){}},false);
 delete S.live['local-draft']; S.pendingReview['local-draft']=true; renderAgentsTab({append(){}},false);
 assert.ok(scans<=8); // 每次绘制每个 Agent 只有工作中、未读各一次查主会话，不逐行回查。
 assert.throws(()=>withConvLookupIndex(()=>{throw Error('模拟绘制异常');}));
@@ -516,12 +542,138 @@ withConvLookupIndex(()=>assert.equal(findConv('active'),S.convs[0]));
     subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
 
+def test_cron_sidebar_requests_summary_and_keeps_last_good_rows():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时侧栏读取")
+    js = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = js[js.index("const sidebarReads="):js.index("function refreshEventSidebar(")]
+    script += js[js.index("let cronDirtyRead="):js.index("async function loadSystemTasks(")] + """
+const assert=require('node:assert/strict');
+const S={token:'a'},calls=[],rows=[{job_id:'x'}];
+const api=url=>{assert.equal(url,'/cron/sidebar?summary=1');return new Promise(r=>calls.push(r));};
+const renderConvs=()=>{},syncCronHeader=()=>{},syncMoreHeader=()=>{},refillCurrentMeta=()=>{};
+let refreshes=0; const refreshAutomationWorkbench=()=>++refreshes;
+const flush=()=>new Promise(r=>setImmediate(r)), good={ok:true,json:async()=>({jobs:rows})};
+(async()=>{
+  const first=loadCronSidebar(), shared=loadCronSidebar(); await flush(); assert.equal(calls.length,1);
+  calls[0](good); await Promise.all([first,shared]); assert.equal(refreshes,0); assert.equal(S.cronJobs,rows);
+  const plain=loadCronSidebar(); await flush(); const dirty=loadCronSidebar(true), again=loadCronSidebar(true);
+  calls[1](good); await flush(); assert.equal(calls.length,3); assert.equal(refreshes,0);
+  calls[2]({ok:false,json:async()=>({error:'error'})}); await Promise.all([plain,dirty,again]);
+  assert.equal(S.cronJobs,rows); assert.equal(refreshes,1); // 已知发生变更，即使侧栏读取失败也要校准工作台
+  const stale=loadCronSidebar(true); await flush(); S.token='b'; S.cronJobs=[];
+  calls[3](good); await stale; assert.deepEqual(S.cronJobs,[]); assert.equal(refreshes,1);
+  const write=loadCronSidebar(true), also=loadCronSidebar(); await flush(); calls[4](good);
+  await Promise.all([write,also]); assert.equal(calls.length,5); assert.equal(refreshes,2);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_cron_actions_use_detail_or_abort_without_writing():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时任务操作")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    agents = STATIC_AGENTS.read_text(encoding="utf-8")
+    script = sidebar[sidebar.index("async function fetchCronJobDetail("):sidebar.index("function syncCronMode(")]
+    script += agents[agents.index("function jobBody("):agents.index("// 目标:GOAL.md")]
+    script += """
+const assert=require('node:assert/strict');
+const S={}, modal={}, forms=[], posts=[], errors=[], dirty=[];
+const $=()=>modal, showCronForm=j=>forms.push(j), alert=m=>errors.push(m);
+const agentPost=(url,data)=>posts.push([url,data]), agentById=()=>({workdir:'/old'});
+const loadCronSidebar=flag=>dirty.push(flag), loadAgents=()=>{}, renderAgentPanel=()=>{};
+const row={job_id:'x/y'}, dest={id:'b',workdir:'/new'};
+const full={...row,title:'任务',mode:'script',command:'run',prompt:'完整',summarize_prompt:'总结',
+  target:{platform:'web',chat_id:'test'},cwd:'/old',model:'m',agent_id:'a',schedule:{kind:'webhook',secret:'s'}};
+let detail,list; const reads=[];
+let api=async (url,opts)=>{reads.push(url);assert.equal(opts.cache,'no-store');
+  if(url==='/cron/jobs/detail?id=x%2Fy') return detail(); assert.equal(url,'/cron/sidebar');return list();};
+const json=(data,status=200)=>Response.json(data,{status}), ok=job=>json({job});
+const unsupported=()=>new Response('404: Not Found',{status:404});
+const actions=async()=>{await openCronModal(row); await copyJobTo(row,dest); await moveJobTo(row,dest);};
+(async()=>{
+  for(detail of [()=>json({error:'已删除'},404),()=>json({},401),()=>json({},403),()=>json({},500),
+      ()=>new Response('无详情'),()=>{throw Error('断网')},()=>ok({...full,job_id:'wrong'}),()=>ok(row)]){
+    await actions();
+  }
+  assert.ok(reads.every(u=>u.includes('/detail?'))); assert.equal(forms.length,0); assert.equal(posts.length,0);
+  detail=unsupported;
+  for(list of [()=>json({jobs:[{...full,job_id:'other',title:row.job_id}]}),()=>json({jobs:[row]}),
+      ()=>json({jobs:[full]},403),()=>json({jobs:[full],error:'禁止'}),()=>json({}),()=>{throw Error('断网')}]){
+    await actions();
+  }
+  assert.equal(forms.length,0); assert.equal(posts.length,0); assert.equal(modal.hidden,true); assert.equal(errors.length,42);
+  for(const legacy of [false,true]){
+    reads.length=posts.length=dirty.length=0;
+    detail=legacy?unsupported:()=>ok(full); list=()=>json({jobs:[{...full,job_id:'other'},full]});
+    await actions(); assert.deepEqual(forms.at(-1),full); assert.deepEqual(S.cronEditTarget,full.target);
+    assert.equal(reads.filter(u=>u==='/cron/sidebar').length,legacy?3:0);
+    assert.equal(posts[0][0],'/cron/jobs/create'); assert.deepEqual(posts[0][1].schedule,{kind:'webhook'});
+    assert.equal(posts[0][1].command,'run'); assert.equal(posts[0][1].cwd,'/new');
+    assert.equal(posts[1][0],'/cron/jobs/update'); assert.deepEqual(posts[1][1].target,full.target);
+    assert.equal(posts[1][1].summarize_prompt,'总结'); assert.deepEqual(dirty,[true,true]);
+  }
+  const written=posts.length;
+  detail=()=>{S.token='b';return unsupported()}; S.token='a'; reads.length=0;
+  await copyJobTo(row,dest); assert.equal(reads.length,1); assert.equal(posts.length,written);
+  detail=unsupported; list=()=>{S.token='c';return json({jobs:[full]})};
+  await moveJobTo(row,dest); assert.equal(posts.length,written);
+  detail=()=>{S.token='d';return ok(full)}; const shown=forms.length;
+  await openCronModal(row); assert.equal(forms.length,shown);
+  let finish; api=()=>new Promise(resolve=>finish=resolve);
+  const pending=openCronModal(row); openCronModal(null); assert.equal(forms.at(-1),null);
+  finish(ok(full)); await pending; assert.equal(forms.at(-1),null);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_automation_cron_menu_only_reads_config_for_old_editors():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时任务菜单")
+    js = STATIC_WORKBENCH.with_name("automation-workbench.js").read_text(encoding="utf-8")
+    script = js[js.index("async function awbManage("):js.index("async function awbClick(")] + """
+const assert=require('node:assert/strict');
+const id='x', btn={isConnected:true}, S={agents:[{id:'b'}]}, AWB={data:{jobs:[{id,name:'测试',enabled:true}]}},
+  apMenuEl=null, awbVisible=()=>true, pickAgentMenu=(b,agents,fn)=>fn(agents[0]);
+let menu, fetchCronJobDetail=()=>{}, confirmRun=false, refreshes=0, legacyRow;
+const apMenuAt=(b,items)=>menu=items, confirm=()=>confirmRun, alert=e=>{throw Error(e)};
+const ops=[],reads=[], openCronModal=j=>ops.push(['edit',j]), copyJobTo=j=>ops.push(['copy',j]),
+  moveJobTo=j=>ops.push(['move',j]), deleteCronJob=(...args)=>ops.push(['delete',...args]),
+  toggleCronJob=(...args)=>ops.push(['toggle',...args]), agentPost=(...args)=>ops.push(['run',...args]),
+  refreshAutomationWorkbench=()=>++refreshes;
+const full={job_id:id,title:'测试',prompt:'完整',mode:'agent',command:null,summarize_prompt:null,
+  cwd:null,target:null,model:null,agent_id:null,schedule:{kind:'once',run_at:123},conv:'session:exact'};
+async function awbJson(url){reads.push(url); if(url==='/cron/sidebar?summary=1') return {jobs:[legacyRow]};
+  assert.equal(url,'/cron/jobs/detail?id=x'); return {job:full};}
+(async()=>{
+  await awbManage(btn,id); assert.equal(menu.length,6); assert.equal(reads.length,0);
+  S.cronJobs=[full]; for(const item of menu) await item.run();
+  assert.equal(reads.length,0); assert.equal(refreshes,0); // 写操作由共用入口校准，取消试跑不刷新
+  assert.deepEqual(ops.map(o=>o[0]),['edit','toggle','copy','move','delete']);
+  assert.deepEqual(ops.at(-1),['delete',id,'测试','session:exact']);
+  confirmRun=true; await menu[2].run(); assert.equal(refreshes,1); assert.deepEqual(ops.at(-1),['run','/cron/jobs/run',{id}]);
+  fetchCronJobDetail=undefined;
+  for(legacyRow of [full,{job_id:id}]){
+    reads.length=0; await awbManage(btn,id); await menu[0].run(); assert.equal(ops.at(-1)[1],full);
+    assert.deepEqual(reads,legacyRow===full?['/cron/sidebar?summary=1']:['/cron/sidebar?summary=1','/cron/jobs/detail?id=x']);
+  }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
 def test_task_completion_beats_inflight_sidebar_snapshot():
     node = shutil.which("node")
     if not node:
         pytest.skip("需要 Node 执行状态推送")
     js = STATIC_SIDEBAR.read_text(encoding="utf-8")
-    functions = js[js.index("var _voiceSidebarRequestId"):js.index("async function loadCronSidebar(")]
+    functions = js[js.index("function nextSidebarRevision("):js.index("function sidebarListRow(")]
+    functions += js[js.index("async function readVoicePage("):js.index("// ── 定时任务:侧边栏固定分组")]
     script = functions + """
 const assert=require('node:assert/strict');
 const row={conv:'parent',task_id:'t',task_status:'running',task_updated_at:1};
@@ -530,7 +682,7 @@ let resolve, renders=0;
 const api=()=>new Promise(r=>resolve=r),scheduleConvsRender=()=>renders++,renderConvs=()=>{},
   $=()=>({style:{}}),refillCurrentMeta=()=>{};
 (async()=>{
-  const stale=loadVoiceSidebar();
+  const stale=readVoicePage('/voice/sidebar?limit=20',S.convFilter);
   syncSidebarTaskStatus({id:'research',conversation_id:'parent',status:'failed',updated_at:4},false);
   assert.equal(S.voiceSidebar.tasks[0].task_status,'running');
   syncSidebarTaskStatus({id:'t',status:'done',updated_at:3},false);
@@ -592,7 +744,7 @@ def test_agent_expanded_lists_main_conversation_first():
 
     # 默认露 5 行 = 主会话 + 4 个子会话,其余折进「展开更多」
     assert "const AGENT_CONV_SHOW_MAX = 4;" in js
-    assert "rows.slice(0, AGENT_CONV_SHOW_MAX)" in row
+    assert "||AGENT_CONV_SHOW_MAX" in row and "rows.slice(0,want)" in row
 
 
 def test_conversation_find_bar_is_wired():

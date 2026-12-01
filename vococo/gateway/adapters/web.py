@@ -1155,7 +1155,7 @@ class WebAdapter:
             # 把旧的去重游标(上次进程的最大编号)重置掉——否则新事件 id 全小于旧游标,
             # 被前端当"补发的旧事件"丢弃,页面就此静默断流,只能靠手动刷新救回来。
             hello = json.dumps(
-                {"type": "hello", "boot_id": self._boot_id, "seq": self._seq},
+                {"type": "hello", "boot_id": self._boot_id, "seq": self._seq, "active_convs": list(self._live)},
                 ensure_ascii=False,
             )
             # 首连/重连都两阶段恢复「进行中那一轮」——先秒推状态帧(几十字节,让用户立刻看到
@@ -1675,15 +1675,27 @@ class WebAdapter:
         from ...cron import scheduler
 
         cron_keys = {j.get("conv") or f"task:{j['id']}" for j in scheduler.load_jobs()}
-        convs = [c for prefix in ("web:", "session:")
-                 for c in _rows_with_conv(prefix, archived=archived, include_empty=False)
-                 if not c["task_id"] and c["key"] not in cron_keys
-                 and c["conversation_mode"] != "chat"]
         # 主会话(与 TG/CLI 共享的统一会话)固定置顶,conv id 用 "main"
         main = session_store.session_summary(config.resolve_session_key("web", "main"))
         main.update(key=config.SESSION_KEY, title="主会话", pinned=True, conv="main")
         _session_metadata(main)
+        if "limit" in request.query or "cursor" in request.query:
+            return self._sidebar_page(request, main, cron_keys, voice=False)
+        convs = [c for prefix in ("web:", "session:")
+                 for c in _rows_with_conv(prefix, archived=archived, include_empty=False)
+                 if not c["task_id"] and c["key"] not in cron_keys
+                 and c["conversation_mode"] != "chat"]
         return _compressed_json({"main": main, "conversations": convs})
+
+    def _sidebar_page(self, request, main, cron_keys, *, voice):
+        from .sidebar_pages import read_page
+
+        # _live 只在真正 start 后建立；user 的入队回显不是开工。
+        live = {config.resolve_session_key("web", conv) for conv in self._live.copy()}
+        page = read_page(request.query, voice=voice, cron_keys=cron_keys, live=live, metadata=_session_metadata)
+        if not voice:
+            main.update(page.get("agent_summary", {}).get("general", {}).get("main", {}))
+        return _compressed_json({"main": main, **page})
 
     @_authed
     @_sidebar_read
@@ -1691,8 +1703,11 @@ class WebAdapter:
         """侧边栏全局搜索(⌘F):标题优先、正文其次,含归档会话;被删除的
         会话已物理删除,天然不在结果里。"""
         q = (request.query.get("q") or "").strip()
-        items = _search_session_rows(q)
+        from .sidebar_pages import add_search_flags
         from ...cron import scheduler
+
+        items = _search_session_rows(q)
+        add_search_flags(items)
 
         jobs = {config.resolve_session_key("web", j.get("conv") or f"task:{j['id']}"): j
                 for j in scheduler.load_jobs()}
@@ -1738,6 +1753,8 @@ class WebAdapter:
         main = session_store.session_summary("voice-chat:main")
         main.update(key="voice-chat:main", conv="voice-chat:main", title="语音通话", pinned=True)
         _session_metadata(main)
+        if "limit" in request.query or "cursor" in request.query:
+            return self._sidebar_page(request, main, cron_keys, voice=True)
         task_convs = []
         for prefix in ("task:", "session:"):
             for c in _rows_with_conv(prefix):
@@ -1791,6 +1808,21 @@ class WebAdapter:
                                   "message": "已停止"})
 
     # ── 定时任务 ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _cron_job_fields(job: dict, *, summary: bool) -> dict:
+        from ...cron import scheduler
+
+        fields = dict(job_id=job["id"], title=job.get("name") or "定时任务",
+                      schedule_desc=scheduler.describe_schedule(job.get("schedule", {})),
+                      enabled=bool(job.get("enabled")), last_status=job.get("last_status"),
+                      model=job.get("model"), agent_id=job.get("agent_id"))
+        if not summary:
+            # 只有旧客户端和单条详情需要原始配置（schedule 可能含 Webhook 密钥）。
+            fields.update({key: job.get(key) for key in
+                           ("prompt", "schedule", "target", "cwd", "command", "summarize_prompt")})
+            fields["mode"] = job.get("mode") or "agent"
+        return fields
+
     @_authed
     @_sidebar_read
     def _handle_cron_sidebar(self, request: web.Request) -> web.Response:
@@ -1799,6 +1831,7 @@ class WebAdapter:
         跟"语音任务"同一个模板。只在有任务时前端才渲染这个分组。"""
         from ...cron import scheduler
 
+        summary = request.query.get("summary") == "1"
         jobs = scheduler.load_jobs()
         # session_summary() 不带 pending_review(那是 list_sessions 的字段),这里单独查一遍
         # 补上,否则任务跑完了侧边栏也不会冒未读灰点(见 _pending_map 的说明)。task: 前缀
@@ -1811,27 +1844,27 @@ class WebAdapter:
             row = session_store.session_summary(key)
             row["key"] = key
             _session_metadata(row)
-            row.update(
-                conv=conv,
-                job_id=j["id"],
-                title=j.get("name") or "定时任务",
-                schedule_desc=scheduler.describe_schedule(j.get("schedule", {})),
-                enabled=bool(j.get("enabled")),
-                pending_review=pending_by_conv.get(key, False),
-                last_status=j.get("last_status"),
-                # 下面三个字段是给管理界面「编辑」表单回填用的原始数据
-                prompt=j.get("prompt"),
-                schedule=j.get("schedule"),
-                target=j.get("target"),
-                cwd=j.get("cwd"),
-                model=j.get("model"),
-                mode=j.get("mode") or "agent",
-                command=j.get("command"),
-                summarize_prompt=j.get("summarize_prompt"),
-                agent_id=j.get("agent_id"),
-            )
+            row.update(conv=conv, pending_review=pending_by_conv.get(key, False),
+                       **self._cron_job_fields(j, summary=summary))
             rows.append(row)
         return _compressed_json({"jobs": rows})
+
+    @_authed
+    async def _handle_cron_job_detail(self, request: web.Request) -> web.Response:
+        """按准确 ID 只读一条编辑配置，不触发旧任务迁移。"""
+        from ...cron import scheduler
+
+        job_id = request.query.get("id", "").strip()
+        if not job_id:
+            return web.json_response({"error": "缺少任务 ID"}, status=400)
+        jobs = await asyncio.to_thread(scheduler.load_jobs, migrate=False)
+        job = next((j for j in jobs if j.get("id") == job_id), None)
+        if job is None:
+            return web.json_response({"error": "任务不存在"}, status=404)
+        conv = job.get("conv") or f"task:{job_id}"
+        if conv.startswith("cron-task:"):
+            conv = f"task:{job_id}"
+        return _compressed_json({"job": {"conv": conv, **self._cron_job_fields(job, summary=False)}})
 
     @_authed
     @_json_body
@@ -3301,48 +3334,43 @@ class WebAdapter:
 
     @_authed
     async def _handle_settings(self, request: web.Request) -> web.Response:
-        """设置页初始快照:技能清单 + MCP(内置 vococo + 外部)+ 记忆/AGENTS 文件列表。"""
-        # active = 当前实际在用的模型,算法跟 _handle_models 的 default 保持一致
-        active_model = settings_store.get_web_default_model() \
-            or config.MODEL
-        disabled = set(settings_store.list_disabled_models())
-        # 设置页的显示开关必须和聊天模型面板同源；include_disabled 让已隐藏模型仍可恢复。
-        model_choices = [
-            {"id": model_id, "label": label, "group": group, "disabled": model_id in disabled,
-             **providers.model_configuration(model_id, MODEL_CHOICES)}
-            for model_id, label, group in providers.available_models(MODEL_CHOICES, True)
-        ]
-        return web.json_response(
-            {
-                "skills": {
-                    "mode": settings_store.skills_mode(),
-                    "coding_mode": settings_store.coding_skills_mode(),
-                    "items": settings_store.list_skills(),
-                },
-                "mcp": {
-                    "vococo_enabled": settings_store.vococo_enabled(),
-                    "external": settings_store.list_external(),
-                },
-                "models": {
-                    "active": active_model,
-                    "summaries": {
-                        item["id"]: providers.summary_state(item["id"])
-                        for item in model_choices if providers.summary_choices_for_model(item["id"])
-                    },
-                    "verbosities": {
-                        item["id"]: providers.verbosity_state(item["id"])
-                        for item in model_choices if providers.verbosity_choices_for_model(item["id"])
-                    },
-                    "choices": model_choices,
-                    # 旧前端缓存仍读取 builtin，保留同一份全量名单直到缓存自然更新。
-                    "builtin": model_choices,
-                    "custom": settings_store.list_web_extra_models(),
-                    "providers": settings_store.list_web_providers(),
-                },
-                "files": self._list_brain_files(),
-                "brain_dir": str(config.AI_BRAIN_DIR),
+        """按页签读取配置；无 section 时保留旧客户端的完整快照。"""
+        section = request.query.get("section")
+        if section is not None and section not in {"skills", "mcp", "models", "memory"}:
+            return web.json_response({"error": "未知设置分区"}, status=400)
+        data = {}
+        if section in (None, "skills"):
+            data["skills"] = {"mode": settings_store.skills_mode(),
+                              "coding_mode": settings_store.coding_skills_mode(),
+                              "items": settings_store.list_skills()}
+        if section in (None, "mcp"):
+            data["mcp"] = {"vococo_enabled": settings_store.vococo_enabled(),
+                           "external": settings_store.list_external()}
+        if section in (None, "models"):
+            disabled = set(settings_store.list_disabled_models())
+            # 与聊天模型面板同源，同时保留已隐藏模型和原始可编辑配置。
+            choices = [
+                {"id": model_id, "label": label, "group": group, "disabled": model_id in disabled,
+                 **providers.model_configuration(model_id, MODEL_CHOICES)}
+                for model_id, label, group in providers.available_models(MODEL_CHOICES, True)
+            ]
+            data["models"] = {
+                "active": settings_store.get_web_default_model() or config.MODEL,
+                "summaries": {m["id"]: providers.summary_state(m["id"]) for m in choices
+                              if providers.summary_choices_for_model(m["id"])},
+                "verbosities": {m["id"]: providers.verbosity_state(m["id"]) for m in choices
+                                if providers.verbosity_choices_for_model(m["id"])},
+                "choices": choices,
+                "custom": settings_store.list_web_extra_models(),
+                "providers": settings_store.list_web_providers(),
             }
-        )
+            if section is None:
+                data["models"]["builtin"] = choices
+        if section in (None, "memory"):
+            data["files"] = self._list_brain_files(memory_only=section == "memory")
+        if section is None:
+            data["brain_dir"] = str(config.AI_BRAIN_DIR)
+        return web.json_response(data)
 
     @_authed
     @_json_body
@@ -3477,12 +3505,13 @@ class WebAdapter:
         return web.json_response({"ok": True})
 
     # ── 设置:记忆 / AGENTS.md 文件读写(限定在 AI_BRAIN 内)──────────────
-    def _list_brain_files(self) -> list[dict]:
+    def _list_brain_files(self, *, memory_only: bool = False) -> list[dict]:
         """列出可编辑的长期记忆 / 人设文件(全部在 AI_BRAIN 下)。"""
         root = config.AI_BRAIN_DIR
         out: list[dict] = []
         # 固定文件:AGENTS.md(人设) + MEMORY.md(索引) + USER.md(画像)
-        out.append({"rel": "AGENTS.md", "group": "agents"})
+        if not memory_only:
+            out.append({"rel": "AGENTS.md", "group": "agents"})
         out.append({"rel": "MEMORY.md", "group": "memory"})
         out.append({"rel": "USER.md", "group": "memory"})
         mem_dir = root / "memory"
@@ -4324,6 +4353,7 @@ class WebAdapter:
                 web.get("/voice/sidebar", self._handle_voice_sidebar),
                 web.post("/voice/tasks/cancel", self._handle_voice_task_cancel),
                 web.get("/cron/sidebar", self._handle_cron_sidebar),
+                web.get("/cron/jobs/detail", self._handle_cron_job_detail),
                 web.post("/cron/jobs/create", self._handle_cron_create),
                 web.post("/cron/jobs/update", self._handle_cron_update),
                 web.post("/cron/jobs/enable", self._handle_cron_set_enabled),

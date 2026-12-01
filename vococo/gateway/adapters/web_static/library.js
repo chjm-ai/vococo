@@ -1,6 +1,6 @@
 "use strict";
 // 独立作品库 surface；沿用现有全局工具、导航和 composer，不建立第二套应用。
-const LIB = {items:[], agents:[], filters:{kind:"", agent_id:"", state:"visible", search:""}, version:0, detailVersion:0, selected:null, returnConv:null, blobs:new Map(), pageSize:60, offset:0, hasMore:false, total:null, loading:false};
+const LIB = {items:[], agents:[], filters:{kind:"", agent_id:"", state:"visible", search:""}, version:0, detailVersion:0, selected:null, returnConv:null, blobs:new Map(), pageSize:60, offset:0, hasMore:false, total:null, loading:false, listController:null, searchTimer:null};
 function libraryText(value){ return esc(String(value ?? "")); }
 function libraryDate(value){
   if(!value) return "时间未知";
@@ -36,9 +36,9 @@ function initLibrary(){
   for(const [id,key] of [["libraryState","state"],["libraryAgent","agent_id"],["libraryKind","kind"]]){
     $("#"+id).onchange=e=>{ LIB.filters[key]=e.target.value; loadLibrary(); };
   }
-  let timer; $("#librarySearch").oninput=e=>{
-    LIB.filters.search=e.target.value; clearTimeout(timer); resetLibraryPage();
-    timer=setTimeout(loadLibrary,250);
+  $("#librarySearch").oninput=e=>{
+    LIB.filters.search=e.target.value; resetLibraryPage();
+    LIB.searchTimer=setTimeout(loadLibrary,250);
   };
 }
 async function openLibrary(){
@@ -50,36 +50,43 @@ async function openLibrary(){
   navRecord({kind:"library"}); closeSidebar(); renderConvs();
   await loadLibrary();
 }
+function cancelLibraryList(){
+  clearTimeout(LIB.searchTimer); LIB.searchTimer=null;
+  LIB.version++; LIB.listController?.abort(); LIB.listController=null; LIB.loading=false;
+}
 function closeLibrary(){
+  if($("#libraryView").hidden) return;
   $("#libraryView").hidden=true;
+  cancelLibraryList(); closeLibraryViewer();
   if($("#libraryDetail").open) $("#libraryDetail").close();
-  LIB.version++; LIB.detailVersion++; libraryReleaseImages();
+  LIB.detailVersion++; libraryReleaseImages();
 }
 async function libraryJson(path, options={}){
   const epoch=libraryImages.epoch, token=S.token;
   const response=await fetch(path,{...options,headers:{...options.headers,"X-Auth-Token":token},cache:"no-store"});
+  if(options.signal?.aborted) throw new DOMException("请求已取消","AbortError");
   if(epoch!==libraryImages.epoch || token!==S.token) throw new Error("登录状态已变化");
   if(response.status===401){ showLogin(); throw new Error("请重新登录"); }
   if(!response.ok) throw new Error(response.status===404 ? "作品不存在或接口尚未就绪" : `请求失败（${response.status}）`);
   return response.status===204 ? {} : response.json();
 }
 async function loadLibrary(more=false){
-  if(more && (LIB.loading || !LIB.hasMore)) return;
+  if(S.surface!=="library" || $("#app").hidden || $("#libraryView").hidden || (more && (LIB.loading || !LIB.hasMore))) return;
   if(!more) resetLibraryPage();
-  const version=LIB.version, offset=LIB.offset;
-  LIB.loading=true; $("#libraryMore").disabled=true;
+  const version=LIB.version, offset=LIB.offset, controller=new AbortController();
+  LIB.listController=controller; LIB.loading=true; $("#libraryMore").disabled=true;
   $("#libraryMessage").textContent=more ? "正在加载更多…" : "正在读取作品…";
   try{
-    const params=new URLSearchParams({...LIB.filters,limit:String(LIB.pageSize),offset:String(offset)});
-    const data=await libraryJson("/library/items?"+params);
+    const params=new URLSearchParams({...LIB.filters,view:"cards",limit:String(LIB.pageSize),offset:String(offset)});
+    const data=await libraryJson("/library/items?"+params,{signal:controller.signal});
     if(version!==LIB.version || S.surface!=="library") return;
     applyLibraryPage(data,more);
     renderLibraryAgents(); renderLibrary(more);
   }catch(error){ if(version===LIB.version) $("#libraryMessage").textContent="读取失败："+error.message; }
-  finally{ if(version===LIB.version){ LIB.loading=false; $("#libraryMore").disabled=false; } }
+  finally{ if(version===LIB.version){ LIB.listController=null; LIB.loading=false; $("#libraryMore").disabled=false; } }
 }
 function resetLibraryPage(){
-  LIB.version++; LIB.items=[]; LIB.offset=0; LIB.hasMore=false; LIB.total=null; LIB.loading=false;
+  cancelLibraryList(); LIB.items=[]; LIB.offset=0; LIB.hasMore=false; LIB.total=null;
   libraryReleaseImages($("#libraryView"));
   $("#libraryWorks").replaceChildren(); $("#libraryMore").hidden=true;
 }
@@ -105,8 +112,10 @@ function libraryCover(item,detail=false){
 }
 function libraryCard(item){
   const id=`data-id="${libraryText(item.id)}"`, isWebsite=item.kind==="website";
-  const source=(item.sources||[]).find(entry=>librarySourceConv(entry));
-  return `<article class="lib-card"><button class="lib-card-open" type="button" data-lib-action="${isWebsite ? "website" : "preview"}" ${id}>${libraryCover(item)}<div class="lib-card-copy"><h3>${libraryText(item.title||"未命名作品")}</h3></div></button>${source ? libraryButton("source","查看会话","external",`data-conv="${libraryText(librarySourceConv(source))}" ${id} aria-label="查看来源会话"`) : ""}</article>`;
+  // 老服务直接返回可跳转来源；新卡片只在用户点来源时取详情。
+  const source=item.sources?.find(entry=>librarySourceConv(entry));
+  const sourceButton=source ? libraryButton("source","查看会话","external",`data-conv="${libraryText(librarySourceConv(source))}" ${id} aria-label="查看来源会话"`) : !item.sources ? libraryButton("lookup-source","查看来源","external",id) : "";
+  return `<article class="lib-card"><button class="lib-card-open" type="button" data-lib-action="${isWebsite ? "website" : "preview"}" ${id}>${libraryCover(item)}<div class="lib-card-copy"><h3>${libraryText(item.title||"未命名作品")}</h3></div></button>${sourceButton}</article>`;
 }
 function renderLibrary(more=false){
   $("#libraryMore").hidden=!LIB.hasMore;
@@ -136,7 +145,7 @@ function libraryReleaseImages(root=document){
   });
 }
 function libraryClearPrivateImages(){
-  libraryImages.epoch++; LIB.version++; LIB.detailVersion++;
+  libraryImages.epoch++; cancelLibraryList(); LIB.detailVersion++;
   libraryImages.observer?.disconnect(); libraryImages.queue=[];
   for(const controller of libraryImages.controllers.keys()) controller.abort();
   libraryImages.cache.clear(); libraryImages.bytes=0; libraryReleaseImages();
@@ -203,7 +212,7 @@ async function libraryReadImage(job,controller,retried=false){
   if(!response.ok) await response.arrayBuffer();
   if(response.status!==409 || retried || job.root.id!=="libraryView" || !libraryImageCurrent(job)) return response;
   // 只刷新冲突的单件作品，且最多重试一次；不触发全列表刷新或 IO 重试环。
-  const item=await libraryJson("/library/item?id="+encodeURIComponent(job.image.dataset.libraryImage),{signal:controller.signal});
+  const item=await libraryJson("/library/item?view=cards&id="+encodeURIComponent(job.image.dataset.libraryImage),{signal:controller.signal});
   if(!libraryImageCurrent(job)) return response;
   const path=libraryImagePath(item);
   if(item.id!==job.image.dataset.libraryImage || !path || path===job.path) return response;
@@ -271,7 +280,7 @@ function libraryWebsiteUrl(value){
     return url.href;
   }catch(error){ return ""; }
 }
-async function openLibraryDetail(id){
+async function openLibraryDetail(id,openSource=false){
   const version=++LIB.detailVersion; LIB.selected=null;
   libraryReleaseImages($("#libraryDetail"));
   $("#libraryDetailBody").innerHTML='<h2 id="libraryDetailTitle">作品详情</h2>';
@@ -280,6 +289,10 @@ async function openLibraryDetail(id){
   try{
     const item=await libraryJson("/library/item?id="+encodeURIComponent(id));
     if(version!==LIB.detailVersion || !$("#libraryDetail").open) return;
+    if(openSource){
+      const source=item.sources?.find(entry=>librarySourceConv(entry));
+      if(source){ $("#libraryDetail").close(); return openConv(librarySourceConv(source)); }
+    }
     LIB.selected=item; renderLibraryDetail();
   }catch(error){ if(version===LIB.detailVersion) $("#libraryDetailMessage").textContent="读取失败："+error.message; }
 }
@@ -300,13 +313,38 @@ function libraryReferenceOptions(){
   for(const item of S.convs) if(!conversations.has(item.conv)) conversations.set(item.conv,item.title||item.conv);
   return [...conversations].map(([id,title])=>`<option value="${libraryText(id)}">${libraryText(title)}</option>`).join("");
 }
+function libraryTargetMoreButton(){
+  const filter=S.convFilter||"all", head=S.sidebarPages?.conversations?.head;
+  if(head?.filter===filter && !head.next_cursor) return "";
+  const cursor=head?.filter===filter ? head.next_cursor : "";
+  return libraryButton("target-more","加载更多目标会话","",`data-filter="${libraryText(filter)}" data-cursor="${libraryText(cursor)}"`);
+}
+async function libraryLoadTargets(button){
+  const select=$("#libraryTarget"), version=LIB.detailVersion;
+  const q=new URLSearchParams({limit:"20",filter:button.dataset.filter,summary:"0"});
+  if(button.dataset.cursor) q.set("cursor",button.dataset.cursor);
+  const current=()=>version===LIB.detailVersion && button.isConnected && $("#libraryDetail").open;
+  try{
+    const data=await libraryJson("/conversations?"+q);
+    if(!current()) return;
+    const known=new Set(Array.from(select.options,o=>o.value));
+    for(const row of data.conversations){
+      if(known.has(row.conv)) continue;
+      const option=new Option(row.title||row.conv,row.conv); option.libraryRow=row;
+      select.add(option); known.add(row.conv);
+    }
+    if(data.next_cursor) button.dataset.cursor=data.next_cursor;
+    else button.hidden=true; // 旧服务端不分页，这次返回即完整列表
+    $("#libraryDetailMessage").textContent="";
+  }catch(error){ if(current()) throw error; }
+}
 function renderLibraryDetail(){
   const item=LIB.selected; if(!item) return;
   libraryReleaseImages($("#libraryDetail"));
   $("#libraryDetailMessage").textContent="";
   $("#libraryDetailBody").innerHTML=`<div class="lib-detail-cover">${libraryCover(item,true)}</div><div class="lib-detail-body"><h2 id="libraryDetailTitle">${libraryText(item.title||"未命名作品")}</h2><form id="libraryEdit"><label>标题<input id="libraryTitle" required value="${libraryText(item.title||"")}"></label><label>归属 Agent<select id="libraryDetailAgent"><option value="">待归属</option>${LIB.agents.map(agent=>`<option value="${libraryText(agent.id)}">${libraryText(agent.name)}</option>`).join("")}</select></label>${libraryButton("save","保存", "save")}</form>
     <p class="lib-subtle">创建：${libraryDate(item.created_at)} · 更新：${libraryDate(item.updated_at)}</p><div class="lib-actions">${libraryButton("pin",item.pinned ? "取消置顶" : "置顶","pin")}${libraryButton("hide",item.hidden ? "恢复作品" : "隐藏作品","eye")}${libraryButton(item.kind==="image" ? "download" : "website",item.kind==="image" ? "下载原图" : "打开网站",item.kind==="image" ? "download" : "external")}</div>
-    <section class="lib-section"><h3>引用到真实对话</h3><label>目标会话<select id="libraryTarget">${libraryReferenceOptions()}</select></label>${libraryButton("reference","加入待发送附件","clip")}<p class="lib-subtle">只加入附件，不会自动发送。图片由服务端解析为真实附件，网站引用携带作品 ID。</p></section>
+    <section class="lib-section"><h3>引用到真实对话</h3><label>目标会话<select id="libraryTarget">${libraryReferenceOptions()}</select></label>${libraryTargetMoreButton()}${libraryButton("reference","加入待发送附件","clip")}<p class="lib-subtle">只加入附件，不会自动发送。图片由服务端解析为真实附件，网站引用携带作品 ID。</p></section>
     <section class="lib-section"><h3>来源会话</h3>${(item.sources||[]).map(librarySourceMarkup).join("")||'<p class="lib-subtle">暂无可追溯来源</p>'}</section></div>`;
   const select=$("#libraryDetailAgent");
   if(item.agent_id && !LIB.agents.some(agent=>agent.id===item.agent_id)) select.add(new Option("未知 Agent",item.agent_id));
@@ -360,9 +398,10 @@ async function libraryDownload(item){
   document.body.append(link); link.click(); link.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-async function referenceLibraryItem(item, conv){
+async function referenceLibraryItem(item, conv, row){
   if(!conv) throw new Error("请先选择目标会话");
   if(S.sending[conv]) throw new Error("目标会话正在发送，请稍后再引用");
+  if(row && !findConv(conv)) S.searchConvs.push(row); // 仅保留选中的页外目标，供 openConv 读取元数据
   $("#libraryDetail").close();
   await openConv(conv);
   if(S.conv!==conv || S.surface!=="chat") throw new Error("目标会话已切换，请重新选择");
@@ -385,7 +424,7 @@ async function libraryAction(action,button,item){
   if(action==="viewer-close") return closeLibraryViewer();
   if(action==="more") return loadLibrary(true);
   if(action==="source"){ $("#libraryDetail").close(); return openConv(button.dataset.conv); }
-  if(action==="detail") return openLibraryDetail(button.dataset.id);
+  if(action==="lookup-source" || action==="detail") return openLibraryDetail(button.dataset.id,action==="lookup-source");
   if(action==="preview") return libraryPreview(item,button);
   if(!item) return;
   if(action==="pin") return libraryPatch(item,{pinned:!item.pinned});
@@ -395,7 +434,11 @@ async function libraryAction(action,button,item){
     return libraryPatch(item,{title:$("#libraryTitle").value.trim(),agent_id:$("#libraryDetailAgent").value||""});
   }
   if(action==="download") return libraryDownload(item);
-  if(action==="reference") return referenceLibraryItem(item,$("#libraryTarget").value);
+  if(action==="target-more") return libraryLoadTargets(button);
+  if(action==="reference"){
+    const option=$("#libraryTarget").selectedOptions[0];
+    return referenceLibraryItem(item,option?.value,option?.libraryRow);
+  }
   if(action==="website"){
     const url=libraryWebsiteUrl(item.open_url || item.url); if(!url) throw new Error("网站链接无效");
     window.open(url,"_blank","noopener,noreferrer");

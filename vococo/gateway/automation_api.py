@@ -33,18 +33,21 @@ def _endpoint(handler):
 @_endpoint
 async def overview(request):
     jobs = scheduler.load_jobs()
-    data = automation.overview(jobs)
+    compact = request.query.get('view') == 'compact'
+    data = automation.compact_overview(jobs) if compact else automation.overview(jobs)
+    by_id = {j['id']: j for j in jobs}
     active = {}
     for owner in data['agents']:
         for task in tasks.active_for_agent(owner['id'], [j['id'] for j in jobs if j.get('agent_id') == owner['id']]):
             if task.get('job_id'):
                 active[task['job_id']] = task['status']
     for job in data['jobs']:
-        job['activity'] = ('running' if scheduler.script_session_busy(
-            next((j.get('conv') or 'task:' + j['id'] for j in jobs if j['id'] == job['id']), '')
-        ) else active.get(job['id'], ''))
-        job['schedule_desc'] = scheduler.describe_schedule(
-            next((j.get('schedule') or {} for j in jobs if j['id'] == job['id']), {}))
+        raw = by_id[job['id']]
+        job['activity'] = ('running' if scheduler.script_session_busy(raw.get('conv') or 'task:' + job['id'])
+                           else active.get(job['id'], ''))
+        schedule = raw.get('schedule') or {}
+        job['schedule_desc'] = ('目录监听' if compact and schedule.get('kind') == 'watch'
+                                else scheduler.describe_schedule(schedule))
     return data
 
 
@@ -52,12 +55,12 @@ async def overview(request):
 async def runs(request):
     q = request.query
     return automation.runs(q.get('agent', ''), q.get('job', ''), int(q.get('before', '0')),
-                           int(q.get('limit', '30')))
+                           int(q.get('limit', '30')), compact=q.get('view') == 'compact')
 
 
 @_endpoint
 async def detail(request):
-    return automation.run_detail(int(request.query.get('id', '0')))
+    return automation.run_detail(int(request.query.get('id', '0')), target_only=request.query.get('view') == 'target')
 
 
 @_endpoint

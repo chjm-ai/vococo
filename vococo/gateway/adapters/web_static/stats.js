@@ -75,22 +75,29 @@ function stShade(v,max){
   return `background:color-mix(in srgb, var(--accent) ${Math.round(16+84*Math.sqrt(v/max))}%, var(--panel2))`;
 }
 
-async function renderStatsPane(){
-  if(!ST.data && !ST.loading){ loadStats(); }
-  drawStats();
-}
-async function loadStats(){
-  ST.loading = true; drawStats();
-  try{
-    const r = await api("/stats?range="+encodeURIComponent(ST.range));
-    if(!r.ok) throw new Error("HTTP "+r.status);
-    ST.data = await r.json();
-    if(ST.data.error) throw new Error(ST.data.error);
-  }catch(e){
-    ST.data = null; ST.err = String(e&&e.message||e);
+// 三种范围分别缓存；来回切换共用在途统计，慢返回的旧范围不能覆盖当前图表。
+const stSnapshots=new Map(), stPending=new Map();
+function renderStatsPane(){ return loadStats(); }
+function loadStats(){
+  const range=ST.range, cached=stSnapshots.get(range);
+  if(cached && Date.now()-cached.at<60000){
+    ST.data=cached.data; ST.loading=false; drawStats(); return;
   }
-  ST.loading = false;
-  if(SET.tab==="stats") drawStats();
+  ST.data=cached?.data||null; ST.loading=true; drawStats();
+  if(stPending.has(range)) return stPending.get(range);
+  const request=settingsRequest("/stats?range="+encodeURIComponent(range)).then(data=>{
+    stSnapshots.set(range,{at:Date.now(),data});
+    if(ST.range===range) ST.data=data;
+  }).catch(e=>{
+    if(ST.range===range){ ST.data=null; ST.err=e.message; }
+  }).finally(()=>{
+    stPending.delete(range);
+    if(ST.range!==range) return;
+    ST.loading=false;
+    if(setTabActive("stats")) drawStats();
+  });
+  stPending.set(range,request);
+  return request;
 }
 
 function stHeader(){

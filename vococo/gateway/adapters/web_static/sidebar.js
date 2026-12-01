@@ -282,6 +282,7 @@ const taskTree = (()=>{
     render(null); refresh();
   }
   function event(e){
+    noteSidebarActivity(e);  // 同一推送也用于校正并行读取的列表快照。
     if(["task_update","task_done","agent_run","start","done","cancelled","hello"].includes(e.type)) schedule();
   }
   return {open,schedule,event};
@@ -290,17 +291,171 @@ const taskTree = (()=>{
 // 关系只认服务端显式字段，旧任务不根据来源或会话前缀猜测父子关系。
 function isChildTask(item){ return item?.relation==="child"; }
 
+// 首屏两份通用页复用给所有 Tab；只有某个分组实际展开且首屏不够才追它自己的游标。
+// 同一登录、同一查询共享在途读取；在途时发生写入，读完再校准一次。
+const sidebarReads=new Map();
+function coalesceSidebarRead(key,read,dirty=false){
+  const previous=sidebarReads.get(key);
+  if(previous && previous.token===S.token){
+    if(dirty) previous.dirty=true;
+    return previous.promise;
+  }
+  const entry={token:S.token,dirty:false}; sidebarReads.set(key,entry);
+  entry.promise=Promise.resolve().then(async()=>{
+    try{
+      let result;
+      do{
+        entry.dirty=false;
+        try{ result=await read(); }catch(error){ if(!entry.dirty) throw error; }
+      }while(entry.dirty && entry.token===S.token);
+      return result;
+    }finally{ if(sidebarReads.get(key)===entry) sidebarReads.delete(key); }
+  });
+  return entry.promise;
+}
+// 统一会话 id 不能区分普通聊天与任务。显式归属优先，缺少普通行只校准会话页。
+function refreshEventSidebar(e){
+  const row=findConv(e.conv);
+  if(e.job_id || row?.job_id || S.cronJobs?.some(j=>j.conv===e.conv)) return loadCronSidebar(true);
+  if(e.task_id || row?.task_id || String(e.conv).startsWith("task:")) return loadVoiceSidebar(true);
+  return loadConvs(true);
+}
+function sidebarPageUrl(kind, scope="all", cursor=null, agent=""){
+  const q=new URLSearchParams({limit:"20",filter:S.convFilter||"all"});
+  if(scope!=="all") q.set("scope",scope);
+  if(cursor){ q.set("cursor",cursor); q.set("summary","0"); }
+  if(agent) q.set("agent_id",agent);
+  if(scope==="recent" && S.recentShowMain) q.set("show_main","1");
+  return (kind==="tasks"?"/voice/sidebar":"/conversations")+"?"+q;
+}
+// 请求记住发起时的序号；同一帧内的已读、完成也有严格先后，不靠时钟精度。
+function nextSidebarRevision(){ return S.sidebarRevision=(S.sidebarRevision||0)+1; }
+function sidebarListRow(conv){
+  return S.convs.find(c=>c.conv===conv) || S.voiceSidebar?.tasks?.find(c=>c.conv===conv) || S.cronJobs?.find(c=>c.conv===conv);
+}
+function setSidebarReview(conv,value){
+  const row=findConv(conv), changes=S.sidebarReviews||=new Map();
+  const before=!!row?.pending_review;
+  changes.set(conv,{at:nextSidebarRevision(),value});
+  S.pendingReview[conv]=value;
+  if(row){
+    // 搜索结果没有快照计数字段；保留第一次点击前的基线供即时扣减。
+    row.sidebarPending ??= before;
+    row.badge_unread ??= before && !row.archived;
+    row.pending_review=value;
+  }
+}
+function markOpenedSidebarRead(conv){
+  // 先用打开前的行扣掉未读，页外搜索命中再按实际来源校准，不把它塞进可见分页。
+  const row=findConv(conv), outside=!!row && !sidebarListRow(conv);
+  setSidebarReview(conv,false);
+  api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv})})
+    .then(()=>{ if(outside) return refreshEventSidebar(row); }).catch(()=>{});
+}
+function applySidebarReviews(rows,startedAt){
+  for(const row of rows){
+    const change=S.sidebarReviews?.get(row.conv);
+    if(!change) continue;
+    row.sidebarPending ??= !!row.pending_review;
+    row.pending_review=change.at>startedAt ? change.value : row.sidebarPending;
+    S.pendingReview[row.conv]=row.pending_review;
+  }
+}
+function noteSidebarActivity(e){
+  if(!e.conv || e.mid_turn || !["start","cancelled","done","message"].includes(e.type)) return;
+  const ends=S.sidebarEnds||=new Map(); ends.delete(e.conv);
+  if(e.type!=="start") ends.set(e.conv,nextSidebarRevision());
+  // 等相关来源取过更新快照后才能淘汰；不能因一次密集收尾复活迟到快照里的旧轮次。
+  const cutoff=S.sidebarPages?.conversations?.startedAt ?? 0;
+  while(ends.size>256){ const [conv,at]=ends.entries().next().value; if(at>cutoff) break; ends.delete(conv); }
+}
+function setSidebarHead(kind,d,startedAt=0){
+  const pages=S.sidebarPages||(S.sidebarPages={});
+  const old=pages[kind];
+  if(!d.totals){ pages[kind]=null; return d[kind]; }
+  for(const s of Object.values(d.agent_summary||{})){
+    if(s.working_extra){
+      for(const [conv,task_id,task_updated_at,task_status,archived,pending_review] of s.working_extra){
+        s.working.push({conv,task_id,task_updated_at,task_status,archived,pending_review});
+      }
+      delete s.working_extra;
+    }
+    for(const row of s.working) row.snapshotAt=startedAt;
+  }
+  const parts=new Map(), head={...d,[kind]:d[kind].slice()};
+  if(old && old.head.filter===d.filter && old.head.tail_versions && d.tail_versions){
+    for(const [key,part] of old.parts){
+      if(old.head.tail_versions[part.group]===d.tail_versions[part.group]) parts.set(key,part);
+    }
+  }
+  pages[kind]={head,parts,startedAt};
+  for(const c of S.searchConvs||[]){
+    const source=c.task_id || c.conv.startsWith("task:") ? "tasks" : "conversations";
+    const change=S.sidebarReviews?.get(c.conv);
+    if(kind===source && change && change.at>(old?.startedAt ?? -1) && change.at<=startedAt) c.badge_unread=!c.archived && change.value;
+  }
+  const rows=mergeSidebarRows([...parts.values()].flatMap(p=>p.rows),d[kind]);
+  applySidebarReviews(d.main ? [d.main,...rows] : rows,startedAt);
+  return rows;
+}
+function keepCurrentSidebarRow(rows,next){
+  if(!S.conv || S.conv==="main" || next.some(c=>c.conv===S.conv)) return;
+  const current=rows?.find(c=>c.conv===S.conv);
+  if(!current || current.draft) return;
+  S.searchConvs=S.searchConvs.filter(c=>c.conv!==S.conv);
+  S.searchConvs.push(current);
+}
+function mergeSidebarRows(list,rows){
+  const merged=new Map(list.map(r=>[r.conv,r]));
+  for(const row of rows) merged.set(row.conv,row);
+  return [...merged.values()].sort((a,b)=>(b.last_ts||0)-(a.last_ts||0) || (a.key<b.key ? 1 : a.key>b.key ? -1 : 0));
+}
+// 返回该分组两份来源的总条数。失败不后台死循环，下一次点「更多」原游标重试。
+function fillSidebarScope(scope,want,agent="",retry=false){
+  let total=0;
+  for(const kind of ["conversations","tasks"]){
+    const state=S.sidebarPages?.[kind]; if(!state || state.head.filter!==S.convFilter) continue;
+    const d=state.head, key=JSON.stringify([scope,agent,scope==="recent" && S.recentShowMain]);
+    const count=scope==="agent" ? (d.agent_summary[agent]?.children||0) : d.totals[scope==="recent" && S.recentShowMain?"recent_main":scope];
+    total+=count;
+    let part=state.parts.get(key);
+    if(!part){
+      const group=scope==="agent" ? "agent:"+agent : scope==="recent" && S.recentShowMain ? "recent_main" : scope;
+      part={group,rows:[],cursor:d.next_cursor}; state.parts.set(key,part);
+    }
+    const matches=r=>scope==="pinned" ? r.pinned : !r.pinned && (scope==="agent" ? r.agent_id===agent && !r.is_agent_main : S.recentShowMain || !r.is_agent_main);
+    if(!part.cursor || part.busy || d[kind].filter(matches).length+part.rows.length>=Math.min(count,want) || (part.failed && !retry)) continue;
+    part.busy=true; part.failed=false;
+    const url=sidebarPageUrl(kind,scope,part.cursor,agent), startedAt=S.sidebarRevision||0;
+    api(url).then(r=>{ if(!r.ok) throw Error(r.status); return r.json(); }).then(next=>{
+      if(S.sidebarPages[kind]?.parts.get(key)!==part || d.filter!==S.convFilter) return;
+      const rows=next[kind];
+      applySidebarReviews(rows,startedAt);
+      part.rows.push(...rows); part.cursor=next.next_cursor;
+      if(kind==="tasks"){ reconcileTaskSignals(next); S.voiceSidebar.tasks=mergeSidebarRows(S.voiceSidebar.tasks,rows); }
+      else { S.convs=mergeSidebarRows(S.convs,rows); patchAgentTitles(S.convs); }
+    }).catch(()=>{ part.failed=true; }).finally(()=>{
+      part.busy=false;
+      if(S.sidebarPages[kind]?.parts.get(key)===part) scheduleConvsRender();
+    });
+  }
+  return total;
+}
+
 // 用一份 /conversations 响应数据重建 S.convs(供 loadConvs() 与登录时的首次拉取共用,
 // 登录那次不用再多打一次 /conversations)。
-var _convsFetchedAt = 0, _convsSoonTimer = null, _convsRequestId = 0;
-function applyConvs(d, refreshUsage=false){
+var _convsFetchedAt = 0, _convsSoonTimer = null;
+function applyConvs(d, refreshUsage=false, startedAt=0){
+  if(d.totals && d.filter!==S.convFilter) return;
   _convsFetchedAt = Date.now();
+  let rows=d.conversations;
+  if(d.totals || S.sidebarPages){ rows=setSidebarHead("conversations",d,startedAt); keepCurrentSidebarRow(S.convs,rows); }
   const main = d.main; main.conv="main"; main.title="历史聊天"; main.pinned=true;
   // 草稿和当前聊天不在任务列表响应中，保留详情元数据，避免刷新丢失 Agent 归属。
   const locals = S.convs.filter(c=>(isDraftConv(c.conv) || (isChatConversation(c) && c.conv===S.conv))
-    && c.conv!==main.conv && !d.conversations.some(x=>x.conv===c.conv));
+    && c.conv!==main.conv && !rows.some(x=>x.conv===c.conv));
   // 全部会话(含主会话)按最近活跃排序,最新的排最前面
-  S.convs = [main, ...d.conversations, ...locals].sort((a,b)=>(b.last_ts||0)-(a.last_ts||0));
+  S.convs = [main, ...rows, ...locals].sort((a,b)=>(b.last_ts||0)-(a.last_ts||0));
   if(typeof patchAgentTitles==="function") patchAgentTitles(S.convs);   // Agent 主会话显示 Agent 名字
   // 当前会话可能只存在于欢迎屏全量列表；刷新侧栏前保留它，避免标题和操作丢失。
   const homeActive=(S.homeConvs||[]).find(c=>c.conv===S.conv);
@@ -314,47 +469,53 @@ function applyConvs(d, refreshUsage=false){
   refillCurrentMeta(refreshUsage);
   if($("#empty").style.display==="flex") renderEmptyRecent();
 }
-async function loadConvs(){
-  // S.convFilter 是 active/archived 时让后端只回那一半,省掉归档堆积后的
-  // 传输量(隧道带宽有限,见 prefetchHistories 上面那段注释);"all"/未知值
-  // 不加参数,保持全量。
-  const qs = (S.convFilter==="active"||S.convFilter==="archived") ? ("?filter="+S.convFilter) : "";
-  const requestId = ++_convsRequestId;
-  const conv=S.conv, meta=S.meta;
-  const r = await api("/conversations"+qs); const d = await r.json();
-  if(requestId !== _convsRequestId) return;
+async function loadConvs(dirty=false){
+  const filter=S.convFilter, url=sidebarPageUrl("conversations");
+  if(S.voicePageFilter!==undefined && S.voicePageFilter!==filter) loadVoiceSidebar();
+  return coalesceSidebarRead(url,()=>readConvsPage(url,filter),dirty===true);
+}
+async function readConvsPage(url,filter){
+  const conv=S.conv, meta=S.meta, startedAt=S.sidebarRevision||0;
+  const r = await api(url); const d = await r.json();
+  if(filter!==S.convFilter) return;
   // 请求发出后收到的实时快照更优先，不用侧栏旧回执覆盖。
-  applyConvs(d, conv===S.conv && meta===S.meta);
+  applyConvs(d, conv===S.conv && meta===S.meta,startedAt);
   idbSet("convs", d);
   prefetchHistories();
 }
-// 推送连上时,服务端会给每个进行中的会话补发一帧 start(带 elapsed,见 web.py _handle_events)。
-// 这些会话的状态刚拉到的 /conversations 里已经有了,N 个会话在跑还会连发 N 次——
-// 合并成至多一次,且 3 秒内刚拉过就跳过。实时的 start 仍走 loadConvs() 立即刷新。
+// 本地命令后的兜底校准；流式开工不依赖这个定时器。
 function loadConvsSoon(){
   clearTimeout(_convsSoonTimer);
   _convsSoonTimer = setTimeout(()=>{ if(Date.now() - _convsFetchedAt > 3000) loadConvs(); }, 300);
 }
-// ── 后台预热最近会话的历史 ────────────────────────────────────────────────
-// 刷新/新开页面后,IndexedDB 里可能没有(或已过期)最近会话的历史,第一次点开要等一趟
-// 跨境网络(重会话 gzip 后 70~145KB,实测 4s+)。这里在首屏安顿好之后,悄悄把最近几个
-// 会话的 /history 拉进缓存——配合服务端 ETag/304,已缓存且没变的只花一个空包,成本很低。
-// 每次页面加载只跑一轮;串行拉,别跟当前会话/SSE 抢那 ~50KB/s 的隧道带宽。
-var _prefetchedHist = false;
-async function prefetchHistories(){
-  if(_prefetchedHist) return;
-  _prefetchedHist = true;
-  await new Promise(r=>setTimeout(r, 2500));   // 让当前会话历史 + SSE 先就位
-  const tops = S.convs.filter(c=>c.turns>0 && !String(c.conv).startsWith("local-")).slice(0,5);
-  for(const c of tops){
-    if(S.conv===c.conv) continue;              // 正开着的会话 openConv 自己拉过了
-    try{
-      const r=await api("/history?conv="+encodeURIComponent(c.conv));
-      const d=await r.json();
-      histCacheSet(c.conv, d.turns);
-      idbSetHist(c.conv, d.turns);
-    }catch(e){ break; }                        // 网络不给力就收手,下次刷新再预热
-  }
+// 不在首屏盲拉多份历史。只对桌面用户停留的行预取；离开、切会话或断网立即放弃。
+let historyHoverTimer=null, historyHoverAbort=null, historyHoverBound=false;
+function cancelHistoryPrefetch(){
+  clearTimeout(historyHoverTimer); historyHoverAbort?.abort(); historyHoverAbort=null;
+}
+function prefetchHistories(){
+  if(historyHoverBound) return;
+  const box=$("#convBody"); if(!box) return;
+  historyHoverBound=true;
+  box.addEventListener("pointerover", e=>{
+    const row=e.target.closest(".conv[data-conv]");
+    if(e.pointerType!=="mouse" || !row || row.contains(e.relatedTarget)) return;
+    cancelHistoryPrefetch();
+    const conv=row.dataset.conv;
+    historyHoverTimer=setTimeout(async()=>{
+      const net=navigator.connection;
+      if(document.hidden || !navigator.onLine || net?.saveData || /2g|3g/.test(net?.effectiveType||"") || net?.rtt>300
+          || !row.matches(":hover") || S.histLoading || S.stream || sidebarReads.size || conv===S.conv || S.histCache[conv] || S.live[conv] || isDraftConv(conv)) return;
+      const ctrl=historyHoverAbort=new AbortController();
+      try{
+        const r=await api("/history?conv="+encodeURIComponent(conv),{signal:ctrl.signal});
+        if(!r.ok) return;
+        const d=await r.json();
+        if(!ctrl.signal.aborted && !S.live[conv]){ histCacheSet(conv,d.turns); idbSetHist(conv,d.turns); }
+      }catch(e){}finally{ if(historyHoverAbort===ctrl) historyHoverAbort=null; }
+    },450);
+  });
+  box.addEventListener("pointerout",e=>{const row=e.target.closest(".conv[data-conv]"); if(row && !row.contains(e.relatedTarget)) cancelHistoryPrefetch();});
 }
 // 新会话按显式元数据归属；旧项目 key 保留解析兼容。
 function isDraftConv(conv){
@@ -507,7 +668,9 @@ function bindRowSwipeActions(row, body, conv, archived){
   bindSwipe(row, body, act);
 }
 function sidebarConvLive(conv){
-  return (!!S.live[conv] && !S.live[conv].avatarFinished) || !!(S.avatarSends?.size && S.avatarSends.has(String(conv).replace(/^local-/,"")));
+  // user 是入队回显，不是开工；重连从正文/工具快照开始也是真实执行。
+  const frames=S.live[conv];
+  return !!S.recoveredLive?.has(conv) || (!!frames && !frames.avatarFinished && frames.some(e=>e.type!=="user"));
 }
 function buildVoiceTaskRow(t, inCall, withAvatar){
   const arch=!!t.archived;
@@ -517,7 +680,7 @@ function buildVoiceTaskRow(t, inCall, withAvatar){
   row.dataset.conv=t.conv;
   const body=el("div","cvbody");
   const busy=sidebarConvLive(t.conv) || t.task_status==="queued" || t.task_status==="running";
-  if(withAvatar) body.append(convAgentAvatar(row, t.conv, busy));
+  if(withAvatar) body.append(convAgentAvatar(row, t.conv, sidebarConvLive(t.conv) || t.task_status==="running"));
   // 任务还在跑(queued/running)→ 复用普通会话行的闪烁圆点(带头像时由头像动效代替);终态未读 → 灰点,跟
   // 普通会话/定时任务行同一套 pending_review 语义(2026-07-29:推翻 ab77594 当时
   // "终态不挂点"的简化决定,统一三类侧栏行的完成态标记)。
@@ -613,13 +776,14 @@ function sideTabEmpty(text){ const e=el("div","tabempty"); e.textContent=text; r
 // 「置顶」Tab:扁平列表(不再是可折叠分组,Tab 本身就是入口),默认 20 条,点「更多」每次 +20
 function renderPinnedTab(box, inCall){
   const pc=pinnedConvs(inCall);
-  if(!pc.length){ box.append(sideTabEmpty("暂无稍后处理的会话")); return; }
+  const total=S.sidebarPages ? fillSidebarScope("pinned",S.tabShown.pinned)+(S.cronJobs||[]).filter(j=>j.pinned).length : pc.length;
+  if(!pc.length && !total){ box.append(sideTabEmpty("暂无稍后处理的会话")); return; }
   const shownN=Math.min(S.tabShown.pinned, pc.length);
   for(const it of pc.slice(0, shownN)){ const r=it.build(); if(r) box.append(r); }
-  if(pc.length > shownN){
+  if(Math.max(pc.length,total) > shownN){
     const more=el("div","conv ingroup convmore");
     const mct=el("div","ct"); mct.textContent="更多"; more.append(mct);
-    more.onclick=()=>{ S.tabShown.pinned += TAB_PAGE_SIZE; renderConvs(); };
+    more.onclick=()=>{ S.tabShown.pinned += TAB_PAGE_SIZE; if(S.sidebarPages) fillSidebarScope("pinned",S.tabShown.pinned,"",true); renderConvs(); };
     box.append(more);
   }
 }
@@ -645,13 +809,14 @@ function renderRecentTab(box, inCall){
   const taskItems = ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned).map(t=>({ts:t.last_ts||0, build:()=>buildVoiceTaskRow(t, inCall, true)}));
   const convItems = S.convs.filter(c=>!isChatConversation(c) && !isChildTask(c) && (c.conv==="main" || !c.pinned) && passesArchFilter(!!c.archived) && (S.recentShowMain || !isRecentMainConv(c))).map(c=>({ts:c.last_ts||0, build:()=>buildConvRow(c, inCall, true)}));
   const rows = [...taskItems, ...convItems].sort((a,b)=>(b.ts||0)-(a.ts||0));
-  if(!rows.length){ box.append(sideTabEmpty("暂无最近会话")); return; }
+  const total=S.sidebarPages ? fillSidebarScope("recent",S.tabShown.recent) : rows.length;
+  if(!rows.length && !total){ box.append(sideTabEmpty("暂无最近会话")); return; }
   const shownN=Math.min(S.tabShown.recent, rows.length);
   for(const it of rows.slice(0, shownN)){ const r=it.build(); if(r) box.append(r); }
-  if(rows.length > shownN){
+  if(Math.max(rows.length,total) > shownN){
     const more=el("div","conv ingroup convmore");
     const mct=el("div","ct"); mct.textContent="更多"; more.append(mct);
-    more.onclick=()=>{ S.tabShown.recent += TAB_PAGE_SIZE; renderConvs(); };
+    more.onclick=()=>{ S.tabShown.recent += TAB_PAGE_SIZE; if(S.sidebarPages) fillSidebarScope("recent",S.tabShown.recent,"",true); renderConvs(); };
     box.append(more);
   }
 }
@@ -793,51 +958,79 @@ function scheduleDoneHide(){
     _doneHideTimer=setTimeout(()=>{ window.refreshTaskBar?.(); }, Math.max(1000, soonest*1000));
   }
 }
-var _voiceSidebarRequestId = 0;
-async function loadVoiceSidebar(){
-  const requestId=++_voiceSidebarRequestId;
+async function loadVoiceSidebar(dirty=false){
+  const filter=S.convFilter, url=sidebarPageUrl("tasks");
+  S.voicePageFilter=filter;
+  return coalesceSidebarRead(url,()=>readVoicePage(url,filter),dirty===true);
+}
+async function readVoicePage(url,filter){
+  const startedAt=S.sidebarRevision||0;
   try{
-    const r=await api("/voice/sidebar"), d=await r.json();
-    if(requestId!==_voiceSidebarRequestId) return;
+    const r=await api(url), d=await r.json();
+    if(filter!==S.convFilter) return;
     // 在途旧快照还可更新标题和未读，但不能把已经完成的任务改回运行中。
-    const previous=new Map((S.voiceSidebar.tasks||[]).map(t=>[t.task_id,t]));
-    for(const row of d.tasks||[]){
-      const prev=previous.get(row.task_id);
-      if(prev && prev.task_updated_at>row.task_updated_at){
-        row.task_status=prev.task_status; row.task_updated_at=prev.task_updated_at;
-      }
-    }
+    if(d.totals || S.sidebarPages){ d.tasks=setSidebarHead("tasks",d,startedAt); keepCurrentSidebarRow(S.voiceSidebar.tasks,d.tasks); }
+    reconcileTaskSignals(d);
     S.voiceSidebar=d;
   }
-  catch(e){ if(requestId!==_voiceSidebarRequestId) return; }  // 不能把旧数据清空伪装成“服务端没有任务”
+  catch(e){ if(filter!==S.convFilter) return; }  // 不能把旧数据清空伪装成“服务端没有任务”
   S.voiceSidebarLoaded=true;   // 拉完(成功/失败)都算到位,「语音通话」骨架行退场
   renderConvs();
   if($("#empty").style.display==="flex") renderEmptyRecent();  // 欢迎屏正开着 → 语音任务到位后补一次最近对话
   refillCurrentMeta();   // 打开中的会话可能是语音主会话/任务:数据到位后补一次模型回填
 }
-// SSE task_update → 同步侧边栏任务行的状态点:状态没变(纯进度文案)不重绘,
-// 新派发的任务侧栏还没有这行则整个重拉一次
+function reconcileTaskSignals(d){
+  for(const row of [...d.tasks||[], ...Object.values(d.agent_summary||{}).flatMap(s=>s.working)]){
+    const live=S.sidebarTaskSignals?.get(row.task_id);
+    if(live && live.task_updated_at>row.task_updated_at){
+      row.task_status=live.task_status; row.task_updated_at=live.task_updated_at;
+    }
+  }
+}
+// 页外任务同样有推送，只缓存近期状态转换，纯进度不重绘/反复拉第一页。
 function syncSidebarTaskStatus(t, refreshMissing=true){
-  const row=(S.voiceSidebar.tasks||[]).find(x=>x.task_id===t.id);
-  if(!row){ if(refreshMissing) loadVoiceSidebar(); return; }
-  if(t.updated_at && row.task_updated_at>t.updated_at) return;
-  if(t.updated_at) row.task_updated_at=t.updated_at;
-  if(row.task_status===t.status) return;
-  row.task_status=t.status; scheduleConvsRender();
+  const signals=S.sidebarTaskSignals||=new Map(), previous=signals.get(t.id);
+  if(previous && t.updated_at && previous.task_updated_at>t.updated_at) return;
+  const signal={task_status:t.status,task_updated_at:t.updated_at||previous?.task_updated_at||0,at:nextSidebarRevision()};
+  signals.delete(t.id); signals.set(t.id,signal);
+  const cutoff=S.sidebarPages?.tasks?.startedAt ?? 0;
+  while(signals.size>256){ const [id,v]=signals.entries().next().value; if(v.at>cutoff) break; signals.delete(id); }
+  const summaries=Object.values(S.voiceSidebar.agent_summary||{});
+  const rows=[...(S.voiceSidebar.tasks||[]),...summaries.flatMap(s=>s.working)]
+    .filter(row=>row.task_id===t.id);
+  if(!rows.length){ if(refreshMissing && previous?.task_status!==t.status) loadVoiceSidebar(true); return; }
+  let changed=false;
+  for(const row of rows){
+    if(t.updated_at && row.task_updated_at>t.updated_at) continue;
+    if(t.updated_at) row.task_updated_at=t.updated_at;
+    if(row.task_status!==t.status){ row.task_status=t.status; changed=true; }
+  }
+  if(changed) scheduleConvsRender();
 }
 // ── 定时任务:侧边栏固定分组(每个任务一条专属会话)────────────────────────────
-var _cronSidebarRequestId = 0;
-async function loadCronSidebar(){
-  const requestId=++_cronSidebarRequestId;
-  try{ const r=await api("/cron/sidebar"); const d=await r.json(); if(requestId!==_cronSidebarRequestId) return; S.cronJobs=d.jobs||[]; }
-  catch(e){ if(requestId!==_cronSidebarRequestId) return; }  // 请求失败时保留上次成功列表，并由“服务不可达”状态说明
+let cronDirtyRead=null;
+async function loadCronSidebar(dirty=false){
+  const token=S.token, read=coalesceSidebarRead("cron", readCronSidebar, dirty===true);
+  // 写后刷新可能加入普通读取；同一批在途读取校准完，只让工作台失效一次。
+  if(dirty===true && cronDirtyRead!==read){
+    cronDirtyRead=read;
+    await read;
+    if(token===S.token && typeof refreshAutomationWorkbench==="function") refreshAutomationWorkbench();
+  }
+  return read;
+}
+async function readCronSidebar(){
+  const token=S.token;
+  try{
+    const r=await api("/cron/sidebar?summary=1"), d=await r.json();
+    if(token===S.token && r.ok && Array.isArray(d.jobs)) S.cronJobs=d.jobs;
+  }catch(e){}  // 请求失败时保留上次成功列表，并由“服务不可达”状态说明
   renderConvs();
   syncCronHeader();   // 正开着某条任务会话时,启停开关的状态要跟上最新数据
   syncMoreHeader();   // 搜索先打开任务、列表后到时,收起普通会话的旧菜单
   refillCurrentMeta();   // 同 loadVoiceSidebar:数据到位后补一次模型回填
   if(typeof syncModelLock==="function") syncModelLock();   // job 列表刚到位/编辑后刷新 → 重新锁定模型显示
   if(typeof refreshAgentPanelIf==="function") refreshAgentPanelIf(["tasks"]);
-  if(typeof refreshAutomationWorkbench==="function") refreshAutomationWorkbench();
 }
 // 「定时」Tab 里的「本机系统任务」区块:本机 launchd/crontab 里真正带调度周期的任务
 // (只读,见 web.py /system/tasks、cron/system_tasks.py 模块头的识别标准),跟上面
@@ -1051,8 +1244,8 @@ async function removeProject(hash){
   if(activeGone){ openConv("main"); } else { renderConvs(); }
 }
 
-async function pinConv(conv, pinned){
-  const c=findConv(conv), wasPinned=!!c?.pinned;
+async function pinConv(conv, pinned, archiveRow=null){
+  const c=archiveRow || findConv(conv), wasPinned=!!c?.pinned;
   if(c) c.pinned=pinned;  // 乐观更新,立即重渲
   renderConvs();
   try{
@@ -1060,7 +1253,8 @@ async function pinConv(conv, pinned){
     if(!r.ok) throw new Error("HTTP "+r.status);
   }
   catch(e){ if(c) c.pinned=wasPinned; renderConvs(); alert("稍后处理设置失败"); }
-  await Promise.all([loadConvs(), loadVoiceSidebar(), loadCronSidebar()]);
+  if(archiveRow) await refreshEventSidebar(archiveRow);
+  else await Promise.all([loadConvs(true), loadVoiceSidebar(true), loadCronSidebar(true)]);
   renderConvs();
 }
 
@@ -1118,12 +1312,44 @@ async function populateCronModelSelect(selected){
   const deepseek=_cronModelCache.find(function(c){ return (c[0]||"").toLowerCase().indexOf("deepseek")>=0; });
   sel.value=selected || (deepseek && deepseek[0]) || (_cronModelCache[0] && _cronModelCache[0][0]) || "";
 }
-function openCronModal(job){
+async function fetchCronJobDetail(id){
+  const token=S.token, opts={cache:"no-store"};
+  const checkLogin=()=>{ if(token!==S.token) throw new Error("登录已变更，请重新打开任务"); };
+  const r=await api("/cron/jobs/detail?id="+encodeURIComponent(id),opts);
+  let j;
+  // 旧 aiohttp 未注册 GET 路由时返回纯文本；新后端的任务不存在是业务 JSON 404，不能降级。
+  if((r.status===404 || r.status===405) && r.headers.get("content-type")?.startsWith("text/plain") &&
+     (await r.text()).trim()===(r.status===404?"404: Not Found":"405: Method Not Allowed")){
+    checkLogin();
+    const list=await api("/cron/sidebar",opts), d=await list.json();
+    if(!list.ok || d?.error || !Array.isArray(d?.jobs)) throw new Error(d?.error||"定时任务列表读取失败");
+    j=d.jobs.find(row=>row?.job_id===id);
+  }else{
+    const d=await r.json();
+    if(!r.ok || d?.error) throw new Error(d?.error||"定时任务详情读取失败");
+    j=d?.job;
+  }
+  checkLogin();
+  if(!id || !j || j.job_id!==id || typeof j.prompt!=="string" || !j.schedule?.kind ||
+     !["title","mode","command","summarize_prompt","target","cwd","model","agent_id"].every(k=>Object.hasOwn(j,k)))
+    throw new Error("定时任务详情不完整，请刷新后重试");
+  return j;
+}
+let cronModalSeq=0;
+async function openCronModal(job){
+  closeCronModal();
+  const seq=cronModalSeq;
+  if(job){
+    try{ job=await fetchCronJobDetail(job.job_id); }
+    catch(e){ if(seq===cronModalSeq) alert(e.message); return; }
+    if(seq!==cronModalSeq) return;   // 后点的任务或新建表单优先
+  }
   S.cronAgentId=null;   // 从 Agent 面板新建时由 agents.js 随后填上,任务挂到该 Agent 名下
+  S.cronEditToken=S.token; S.cronEditTarget=job?.target??null;
   $("#cronModal").hidden=false;
   showCronForm(job);
 }
-function closeCronModal(){ $("#cronModal").hidden=true; S.cronEditId=null; }
+function closeCronModal(){ ++cronModalSeq; $("#cronModal").hidden=true; S.cronEditId=null; }
 function syncCronMode(){
   const script=$("#cfMode").value==="script";
   $("#cfScriptFields").hidden=!script;
@@ -1174,7 +1400,12 @@ function showCronForm(job){
   requestAnimationFrame(()=>{for(const ta of document.querySelectorAll("#cronForm textarea")) autoResizeTA(ta);});
   if(!job) $("#cfName").focus();
 }
+function cronFormLoginCurrent(){
+  if(S.cronEditToken===S.token) return true;
+  closeCronModal(); alert("登录已变更，请重新打开任务"); return false;
+}
 async function saveCronJob(){
+  if(!cronFormLoginCurrent()) return;
   const name=$("#cfName").value.trim(), prompt=$("#cfPrompt").value.trim();
   const cron=$("#cfCron").value.trim(), cwd=$("#cfCwd").value.trim();
   const mode=$("#cfMode").value, command=$("#cfCommand").value.trim();
@@ -1198,7 +1429,7 @@ async function saveCronJob(){
   const editId=S.cronEditId;
   const model=$("#cfModel").value;
   const body={name, prompt, schedule, cwd, model, mode, command, summarize_prompt};
-  if(editId) body.id=editId;
+  if(editId){ body.id=editId; body.target=S.cronEditTarget; }
   else if(S.cronAgentId) body.agent_id=S.cronAgentId;
   let d;
   try{
@@ -1212,17 +1443,17 @@ async function saveCronJob(){
     S.cronEditId=d.job.id;
     $("#cronModalTitle").textContent="编辑定时任务"; $("#cfSave").textContent="✓ 保存";
     $("#cfHookUrl").value=cronHookUrl({job_id:d.job.id, schedule:d.job.schedule});
-    await loadCronSidebar();
+    await loadCronSidebar(true);
     return;
   }
-  closeCronModal(); await loadCronSidebar();
+  closeCronModal(); await loadCronSidebar(true);
 }
 async function toggleCronJob(id, enabled){
   try{
     const r=await api("/cron/jobs/enable",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,enabled})});
     const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||"操作失败");
   }catch(e){ alert(e.message||"操作失败"); return; }
-  await loadCronSidebar();
+  await loadCronSidebar(true);
 }
 async function deleteCronJob(id, title, conv){
   if(!confirm(`删除定时任务「${title||""}」?这条任务的历史记录也会一起删掉,不可恢复。`)) return;
@@ -1240,12 +1471,13 @@ async function deleteCronJob(id, title, conv){
     renderConvs(); syncCronHeader(); syncMoreHeader();
     alert(e.message||"删除失败"); return;
   }
-  await loadCronSidebar();  // 成功后以服务端数据最终校准
+  await loadCronSidebar(true);  // 成功后以服务端数据最终校准
 }
 $("#cfPreset").onchange = ()=>{ const v=$("#cfPreset").value; if(v!=="custom") $("#cfCron").value=v; };
 $("#cfMode").onchange = syncCronMode;
 $("#cfTrigger").onchange = syncCronTrigger;
 $("#cfHookRotate").onclick = async ()=>{
+  if(!cronFormLoginCurrent()) return;
   const id=S.cronEditId; if(!id || !$("#cfHookUrl").value){ alert("保存后才会生成链接"); return; }
   if(!confirm("重新生成密钥后,旧链接(包括快捷指令里存的)立刻失效,需要换成新链接。继续?")) return;
   let d;
@@ -1253,9 +1485,10 @@ $("#cfHookRotate").onclick = async ()=>{
   catch(e){ alert("重新生成失败"); return; }
   if(d.error){ alert(d.error); return; }
   $("#cfHookUrl").value=cronHookUrl({job_id:id, schedule:d.job.schedule});
-  await loadCronSidebar();
+  await loadCronSidebar(true);
 };
 $("#cfHookCopy").onclick = async ()=>{
+  if(!cronFormLoginCurrent()) return;
   const v=$("#cfHookUrl").value; if(!v){ alert("保存后才会生成链接"); return; }
   try{ await navigator.clipboard.writeText(v); $("#cfHookCopy").textContent="已复制"; setTimeout(()=>$("#cfHookCopy").textContent="复制",1500); }
   catch(e){ $("#cfHookUrl").select(); }
@@ -1491,6 +1724,10 @@ async function delConv(conv){
     S.homeConvsVersion++;
     if(S.homeConvs) S.homeConvs=S.homeConvs.filter(c=>c.conv!==conv);
     S.searchConvs=S.searchConvs.filter(c=>c.conv!==conv);
+    if(S.sidebarPages){
+      const refresh=removed.task_id || conv.startsWith("task:") ? loadVoiceSidebar : loadConvs;
+      refresh(true).catch(()=>{});  // 服务端已删；重算分组数量并补回被挤到下一页的行。
+    }
     if($("#empty").style.display==="flex") renderEmptyRecent();
   }catch(err){
     // 删除失败:回滚列表并提示(行可能已恢复,先确认不在再插,避免重复行)
