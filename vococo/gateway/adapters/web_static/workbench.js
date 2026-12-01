@@ -8,7 +8,7 @@ const WB_DATA = {projects: [], tasks: []};
 // 「未分组」伪项目做兜底分组，不需要改后端 schema。
 const WB_UNASSIGNED_ID = "";
 const WB_UNASSIGNED_PROJECT = {id: WB_UNASSIGNED_ID, name: "未分组"};
-const WB = {project:"all", view:"week", anchor:null, editorTaskId:null, editorDocked:false, selected:new Set(), selectAnchor:null, newTask:null, expanded:new Set(), collapsed:new Set(), editSnapshots:new Map(), multiSelectMode:false, pendingSaves:new Map()};
+const WB = {project:"all", view:"week", anchor:null, editorTaskId:null, editorDocked:false, selected:new Set(), selectAnchor:null, newTask:null, expanded:new Set(), collapsed:new Set(), editSnapshots:new Map(), multiSelectMode:false};
 const WB_HISTORY_MAX = 30;
 const WB_HISTORY_KEY = "vococo:workbench-history";
 const WB_HISTORY = {undo:[], redo:[], busy:false};
@@ -164,38 +164,71 @@ function workbenchAncestors(task){
 function workbenchGroupId(project){ return "project:"+WB.view+":"+project.id; }
 
 // ── 数据加载 ────────────────────────────────────────────────────────────
-// 工作台没有 SSE 推送(不像侧边栏靠 stream.js 主动 push),数据只在 openWorkbench() 打开
-// 那一刻拉一次;之后切项目 chip/切日周月视图都只是本地过滤 WB_DATA,不会跟服务端对一次。
-// 加个"点 Tab 时按上次拉取时间兜底刷新"——30s 内来回切不重复请求,超过才真正拉一次。
-let wbDataFetchedAt = 0;
 let wbPlacementVersion = 0;
 const WB_REFRESH_STALE_MS = 30000;
-async function loadWorkbenchData(){
-  try{
-    const r = await api("/workbench");
-    const d = await r.json();
-    WB_DATA.projects = d.projects || [];
-    const tasks = d.tasks || [];
-    // 有编辑请求还没落盘确认（focusout 后 fire-and-forget 发出）时，服务端这次拉取
-    // 大概率还是旧值；用本地乐观值盖回去，避免"改完切个 tab 又变回原样"。
-    for(const task of tasks){
-      const pending = WB.pendingSaves.get(task.id);
-      if(pending) Object.assign(task, pending);
+// 主列表和废纸篓各自缓存。写入先让旧请求失效；写入期间有人打开才等落库后合拉一次。
+function workbenchSnapshot(request, apply){
+  let fetchedAt = null, reading = null, generation = 0, state = "idle";
+  const writes = new Set();
+  function load(){
+    if(fetchedAt !== null && Date.now() - fetchedAt < WB_REFRESH_STALE_MS) return Promise.resolve(false);
+    if(reading) return reading;
+    const version = generation;
+    reading = (async () => {
+      try{
+        if(writes.size) await Promise.allSettled([...writes]);
+        if(version !== generation) return load();
+        const r = await request();
+        if(!r.ok) throw new Error("读取失败");
+        const data = await r.json();
+        if(version !== generation) return load();
+        if(!apply(data)) throw new Error("快照格式无效");
+        fetchedAt = Date.now(); state = "ready";
+        return true;
+      }catch(e){
+        if(version !== generation) return load();
+        if(state === "ready") return false; // 刷新失败保留上次内容，不延长有效期
+        state = "error";
+        return true;
+      }
+    })().finally(() => { if(version === generation) reading = null; });
+    return reading;
+  }
+  function invalidateWhile(write){
+    generation++; fetchedAt = null; reading = null;
+    writes.add(write);
+    write.then(() => writes.delete(write), () => writes.delete(write));
+  }
+  return {load, invalidateWhile, get state(){ return state; }};
+}
+const wbMainSnapshot = workbenchSnapshot(() => api("/workbench"), data => {
+  if(!Array.isArray(data.tasks) || !Array.isArray(data.projects)) return false;
+  // 输入防抖期间还没有 POST 可以等待，保留正在输入的字段，供原定时器落库。
+  if(wbFieldFlushTimers.size){
+    for(const task of data.tasks){
+      for(const field of ["title", "detail"]){
+        if(!wbFieldFlushTimers.has(task.id+":"+field)) continue;
+        const local = workbenchTask(task.id);
+        if(local) task[field] = local[field];
+      }
     }
-    WB_DATA.tasks = tasks;
-    wbDataFetchedAt = Date.now();   // 失败时不更新,下次点击立刻重试而不是白等 30s
-  }catch(e){}
+  }
+  WB_DATA.projects = data.projects; WB_DATA.tasks = data.tasks;
+  return true;
+});
+function loadWorkbenchData(){ return wbMainSnapshot.load(); }
+function workbenchTodosVisible(){
+  return !$("#workbenchView").hidden && !(typeof automationWorkbenchActive === "function" && automationWorkbenchActive());
 }
 function refreshWorkbenchDataIfStale(){
-  if(Date.now() - wbDataFetchedAt < WB_REFRESH_STALE_MS) return;
-  loadWorkbenchData().then(renderWorkbench);
+  return loadWorkbenchData().then(changed => { if(changed && workbenchTodosVisible()) renderWorkbench(); });
 }
 
 // 拖拽先乐观更新，落库成功后再用服务端数据校准整棵任务树；旧请求晚返回时不能覆盖新一次拖拽。
 function workbenchRefreshPlacement(version){
   if(version !== wbPlacementVersion) return;
   loadWorkbenchData().then(() => {
-    if(version === wbPlacementVersion) renderWorkbench();
+    if(version === wbPlacementVersion && workbenchTodosVisible()) renderWorkbench();
   });
 }
 
@@ -228,11 +261,17 @@ function workbenchRememberTaskPatch(taskId, before, after){
   workbenchRemember({type:"task-patch", before:[{id:taskId, patch:before}], after:[{id:taskId, patch:after}]});
 }
 
-async function workbenchHistoryRequest(path, payload){
-  const r = await api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
-  const d = await r.json();
-  if(!r.ok || d.error) throw new Error(d.error||"同步失败");
-  return d;
+function workbenchWrite(path, payload, keepalive = false){
+  const write = (async () => {
+    const r = await api(path, {method:"POST", keepalive, headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+    const d = await r.json();
+    if(!r.ok || d.error || d.ok === false) throw new Error(d.error||"同步失败");
+    return d;
+  })();
+  const trashOnly = path === "/workbench/trash/empty" || path === "/workbench/tasks/purge";
+  if(!trashOnly) wbMainSnapshot.invalidateWhile(write);
+  if(trashOnly || path === "/workbench/tasks/delete" || path === "/workbench/tasks/restore") wbTrashSnapshot.invalidateWhile(write);
+  return write;
 }
 
 async function workbenchHistoryApplyTaskPatches(patches){
@@ -240,7 +279,7 @@ async function workbenchHistoryApplyTaskPatches(patches){
   patches.forEach(({id, patch}) => { const task = workbenchTask(id); if(task) Object.assign(task, patch); });
   renderWorkbench();
   try{
-    for(const {id, patch} of patches) await workbenchHistoryRequest("/workbench/tasks/update", Object.assign({id}, patch));
+    for(const {id, patch} of patches) await workbenchWrite("/workbench/tasks/update", Object.assign({id}, patch));
   }catch(e){
     before.forEach(({id, patch}) => { const task = workbenchTask(id); if(task) Object.assign(task, patch); });
     renderWorkbench();
@@ -266,12 +305,12 @@ async function workbenchHistorySetTaskPresence(target, other){
   try{
     if(shouldExist){
       for(const {task} of items){
-        const restored = await workbenchHistoryRequest("/workbench/tasks/restore", {id:task.id});
+        const restored = await workbenchWrite("/workbench/tasks/restore", {id:task.id});
         const local = workbenchTask(task.id);
         if(local) Object.assign(local, restored.task);
       }
     }else{
-      for(const {task} of items) await workbenchHistoryRequest("/workbench/tasks/delete", {id:task.id});
+      for(const {task} of items) await workbenchWrite("/workbench/tasks/delete", {id:task.id});
     }
   }catch(e){
     WB_DATA.tasks = original;
@@ -307,25 +346,14 @@ workbenchHistoryLoad();
 
 // 乐观更新已经改完本地字段并重渲染后调用：失败时按 rollback 把字段改回去再重渲染一次。
 async function persistWorkbenchTask(taskId, patch, rollback){
-  // 记入 pending：请求落盘确认前，loadWorkbenchData() 重新拉取到的旧值不能覆盖这次编辑。
-  const pending = Object.assign({}, WB.pendingSaves.get(taskId), patch);
-  WB.pendingSaves.set(taskId, pending);
   try{
-    // keepalive：焦点一丢就发请求，用户紧接着切 tab/刷新页面时也不能被浏览器直接掐断。
-    const r = await api("/workbench/tasks/update", {method:"POST", keepalive:true, headers:{"Content-Type":"application/json"}, body:JSON.stringify(Object.assign({id:taskId}, patch))});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"更新失败");
+    // 焦点一丢就保存，切页时也让请求继续落盘。
+    await workbenchWrite("/workbench/tasks/update", Object.assign({id:taskId}, patch), true);
     return true;
   }catch(e){
     if(rollback){ const task = workbenchTask(taskId); if(task){ Object.assign(task, rollback); if(!workbenchSwapTask(taskId)) renderWorkbench(); } }
     alert("工作台同步失败："+(e.message||""));
     return false;
-  }finally{
-    const current = WB.pendingSaves.get(taskId);
-    if(current){
-      for(const key of Object.keys(patch)) delete current[key];
-      if(!Object.keys(current).length) WB.pendingSaves.delete(taskId);
-    }
   }
 }
 
@@ -667,23 +695,15 @@ function renderWorkbenchSecondRow(){
   return "";
 }
 
-const WB_TRASH = {tasks: [], loaded: false, fetchedAt: 0, expandedId: null};
-
-async function loadWorkbenchTrash(){
-  WB_TRASH.expandedId = null;
-  try{
-    const r = await api("/workbench/trash");
-    const d = await r.json();
-    WB_TRASH.tasks = d.tasks || [];
-    WB_TRASH.fetchedAt = Date.now();   // 失败时不更新,下次进回收站立刻重试
-  }catch(e){}
-  WB_TRASH.loaded = true;
-}
-// 原来每次点「回收站」都无条件重拉,来回切 Tab 会重复请求同一份数据;跟 refreshWorkbenchDataIfStale
-// 一样按 30s 节流,首次进入(fetchedAt=0)必定超过阈值,不影响"第一次进去要拉数据"。
+const WB_TRASH = {tasks: [], expandedId: null};
+const wbTrashSnapshot = workbenchSnapshot(() => api("/workbench/trash"), data => {
+  if(!Array.isArray(data.tasks)) return false;
+  WB_TRASH.tasks = data.tasks;
+  if(!data.tasks.some(task => task.id === WB_TRASH.expandedId)) WB_TRASH.expandedId = null;
+  return true;
+});
 function refreshWorkbenchTrashIfStale(){
-  if(Date.now() - WB_TRASH.fetchedAt < WB_REFRESH_STALE_MS) return;
-  loadWorkbenchTrash().then(() => { if(WB.view === "trash") renderWorkbench(); });
+  return wbTrashSnapshot.load().then(changed => { if(changed && WB.view === "trash" && workbenchTodosVisible()) renderWorkbench(); });
 }
 
 // 点行本身展开/收起详情（标题/备注/图片/来源，只读——回收站里的任务不提供编辑，
@@ -705,7 +725,7 @@ function workbenchTrashRow(task){
 }
 
 function renderWorkbenchTrash(){
-  if(!WB_TRASH.loaded) return '<p class="wb-empty">加载中…</p>';
+  if(wbTrashSnapshot.state === "idle") return '<p class="wb-empty">加载中…</p>';
   const toolbar = WB_TRASH.tasks.length ? '<div class="wb-trash-toolbar"><button type="button" class="wb-ctx-danger" data-empty-trash>清空废纸篓</button></div>' : "";
   if(!WB_TRASH.tasks.length) return workbenchEmptyState("done", "废纸篓是空的", "没有被丢弃的任务");
   return toolbar+'<div class="wb-task-list wb-trash-list">'+WB_TRASH.tasks.map(workbenchTrashRow).join("")+'</div>';
@@ -718,8 +738,7 @@ async function workbenchEmptyTrash(){
   WB_TRASH.tasks = [];
   renderWorkbench();
   try{
-    const r = await api("/workbench/trash/empty", {method:"POST"});
-    if(!r.ok) throw new Error("清空失败");
+    await workbenchWrite("/workbench/trash/empty");
   }catch(e){ WB_TRASH.tasks = prev; renderWorkbench(); alert("清空废纸篓失败："+(e.message||"")); }
 }
 
@@ -803,8 +822,7 @@ async function workbenchDismissRollover(kind){
   affected.forEach(task => { task.rolled = null; });
   renderWorkbench();
   try{
-    const r = await api("/workbench/tasks/rollover/dismiss", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({kind})});
-    if(!r.ok) throw new Error("dismiss failed");
+    await workbenchWrite("/workbench/tasks/rollover/dismiss", {kind});
   }catch(e){
     affected.forEach(task => { task.rolled = kind; });
     renderWorkbench();
@@ -812,6 +830,8 @@ async function workbenchDismissRollover(kind){
 }
 
 function renderWorkbenchBody(){
+  const snapshot = WB.view === "trash" ? wbTrashSnapshot : wbMainSnapshot;
+  if(snapshot.state === "error") return '<p class="wb-empty">加载失败，请再点一次当前标签重试。</p>';
   const bodyContent = WB.view === "trash" ? renderWorkbenchTrash()
     : WB.view === "completed" ? renderWorkbenchCompleted()
     : renderWorkbenchProjects(); // unscheduled / day / week / month / project：都按项目分组展示
@@ -1089,10 +1109,8 @@ function workbenchPersistTaskPlacement(task, parentId, projectId, orderBefore){
   tree.forEach(item => { item.project = projectId; });
   const after = tree.map(item => ({id:item.id, patch:{parentId:item.parentId, project:item.project}}));
   renderWorkbench();
-  api("/workbench/tasks/move", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:task.id, parentId, project:projectId, order:WB_DATA.tasks.map(item => item.id)})})
-    .then(r => r.json().then(data => ({ok:r.ok && !data.error, data})))
-    .then(({ok}) => {
-      if(!ok){ workbenchRestoreTaskPlacement(before, orderBefore, version); return; }
+  workbenchWrite("/workbench/tasks/move", {id:task.id, parentId, project:projectId, order:WB_DATA.tasks.map(item => item.id)})
+    .then(() => {
       if(JSON.stringify(before) !== JSON.stringify(after)) workbenchRemember({type:"task-patch", before, after});
       workbenchRefreshPlacement(version);
     })
@@ -1304,9 +1322,7 @@ async function uploadWorkbenchImage(taskId, file){
   const comma = dataUrl.indexOf(",");
   const data = comma >= 0 ? dataUrl.slice(comma+1) : dataUrl;
   try{
-    const r = await api("/workbench/tasks/image/add", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:taskId, data, mediaType:file.type})});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"上传失败");
+    const d = await workbenchWrite("/workbench/tasks/image/add", {id:taskId, data, mediaType:file.type});
     const task = workbenchTask(taskId);
     if(!task) return;
     task.images = [...(task.images||[]), d.name];
@@ -1320,7 +1336,7 @@ function addWorkbenchImages(taskId, files){
 }
 
 async function removeWorkbenchImage(taskId, name){
-  try{ await api("/workbench/tasks/image/remove", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:taskId, name})}); }
+  try{ await workbenchWrite("/workbench/tasks/image/remove", {id:taskId, name}); }
   catch(e){}
 }
 
@@ -1454,9 +1470,7 @@ async function saveWorkbenchNewTask(){
     if(!workbenchAnimateMorph(newCardNode, workbenchTaskRow(temp, isChild))) renderWorkbench();
   }
   try{
-    const r = await api("/workbench/tasks/create", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"创建失败");
+    const d = await workbenchWrite("/workbench/tasks/create", payload);
     const idx = WB_DATA.tasks.indexOf(temp);
     if(idx !== -1) WB_DATA.tasks[idx] = d.task;
     const node = workbenchNodeForTask(temp.id);
@@ -1468,7 +1482,7 @@ async function saveWorkbenchNewTask(){
     workbenchRemember({type:"task-presence", before:[], after:[{task:workbenchHistoryClone(d.task), index:idx}]});
     // 创建接口只会把新任务追加到末尾，插到中间的位置得靠 move 接口单独持久化一次顺序。
     if(insertIdx !== -1){
-      api("/workbench/tasks/move", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:d.task.id, parentId:d.task.parentId||null, project:d.task.project, order:WB_DATA.tasks.map(item => item.id)})}).catch(() => {});
+      workbenchWrite("/workbench/tasks/move", {id:d.task.id, parentId:d.task.parentId||null, project:d.task.project, order:WB_DATA.tasks.map(item => item.id)}).catch(() => {});
     }
   }catch(e){
     WB_DATA.tasks = WB_DATA.tasks.filter(t => t !== temp);
@@ -1666,7 +1680,7 @@ function dispatchWorkbenchTask(taskId){
 
 // 草稿会话转正瞬间(composer.js)调用:把新出现的真实 conv 关联回任务卡片。
 function linkWorkbenchTaskSession(taskId, conv){
-  api("/workbench/tasks/link", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:taskId, conv:conv})}).catch(()=>{});
+  workbenchWrite("/workbench/tasks/link", {id:taskId, conv:conv}).catch(()=>{});
 }
 
 // 选中任意一个任务（顶层或子任务）按回车：总是在它下面新建一个子任务，不管选中项本身是不是子任务。
@@ -1713,7 +1727,7 @@ async function deleteWorkbenchTask(taskId){
   WB.selected.delete(taskId);
   renderWorkbench();
   try{
-    await workbenchHistoryRequest("/workbench/tasks/delete", {id:taskId});
+    await workbenchWrite("/workbench/tasks/delete", {id:taskId});
     workbenchRemember({type:"task-presence", before:[entry], after:[]});
   }catch(e){
     WB_DATA.tasks.splice(entry.index, 0, task);
@@ -1728,9 +1742,7 @@ async function workbenchRestoreTask(taskId){
   const [task] = WB_TRASH.tasks.splice(idx, 1);
   renderWorkbench();
   try{
-    const r = await api("/workbench/tasks/restore", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:taskId})});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"恢复失败");
+    const d = await workbenchWrite("/workbench/tasks/restore", {id:taskId});
     const dataIndex = WB_DATA.tasks.length;
     WB_DATA.tasks.push(d.task);
     workbenchRemember({type:"task-presence", before:[], after:[{task:workbenchHistoryClone(d.task), index:dataIndex}]});
@@ -1744,8 +1756,7 @@ async function workbenchPurgeTask(taskId){
   const [task] = WB_TRASH.tasks.splice(idx, 1);
   renderWorkbench();
   try{
-    const r = await api("/workbench/tasks/purge", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:taskId})});
-    if(!r.ok) throw new Error("彻底删除失败");
+    await workbenchWrite("/workbench/tasks/purge", {id:taskId});
   }catch(e){ WB_TRASH.tasks.splice(idx, 0, task); renderWorkbench(); alert("彻底删除失败："+(e.message||"")); }
 }
 
@@ -1834,7 +1845,7 @@ async function workbenchBatchDelete(ids){
   wbResetSelection();
   renderWorkbench();
   try{
-    for(const {task} of entries) await workbenchHistoryRequest("/workbench/tasks/delete", {id:task.id});
+    for(const {task} of entries) await workbenchWrite("/workbench/tasks/delete", {id:task.id});
     workbenchRemember({type:"task-presence", before:entries, after:[]});
   }catch(e){
     entries.slice().sort((a, b) => a.index - b.index).forEach(({task, index}) => WB_DATA.tasks.splice(index, 0, task));
@@ -1847,9 +1858,7 @@ async function addWorkbenchProject(){
   const name = (prompt("新建项目名称：")||"").trim();
   if(!name) return;
   try{
-    const r = await api("/workbench/projects/create", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({name})});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"创建失败");
+    const d = await workbenchWrite("/workbench/projects/create", {name});
     WB_DATA.projects.push(d.project);
     WB.project = d.project.id;
     renderWorkbench();
@@ -1862,9 +1871,7 @@ async function renameWorkbenchProject(projectId, name){
   if(project) project.name = name;
   renderWorkbench();
   try{
-    const r = await api("/workbench/projects/rename", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:projectId, name})});
-    const d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error||"重命名失败");
+    await workbenchWrite("/workbench/projects/rename", {id:projectId, name});
   }catch(e){
     if(project){ project.name = prevName; renderWorkbench(); }
     alert("重命名失败："+(e.message||""));
@@ -1876,8 +1883,7 @@ async function archiveWorkbenchProject(projectId){
   if(WB.project === projectId) WB.project = "all";
   renderWorkbench();
   try{
-    const r = await api("/workbench/projects/archive", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id:projectId})});
-    if(!r.ok) throw new Error("归档失败");
+    await workbenchWrite("/workbench/projects/archive", {id:projectId});
   }catch(e){ alert("归档失败，请刷新页面重试"); }
 }
 
@@ -2306,7 +2312,9 @@ document.addEventListener("mousedown", event => {
   workbenchDpClose();
 });
 
+let wbOpenVersion = 0;
 async function openWorkbench(){
+  const version = ++wbOpenVersion;
   if(typeof closeLibrary==="function") closeLibrary();
   closeCallView(); S.surface = "workbench";
   navRecord({kind:"workbench"});
@@ -2318,8 +2326,8 @@ async function openWorkbench(){
     await loadAutomationWorkbench(); return;
   }
   if(!WB.anchor) WB.anchor = workbenchToday();
-  await loadWorkbenchData();
-  renderWorkbench();
+  await Promise.all([loadWorkbenchData(), WB.view === "trash" && wbTrashSnapshot.load()]);
+  if(version === wbOpenVersion && workbenchTodosVisible()) renderWorkbench();
 }
 
 function closeWorkbench(){ const view = $("#workbenchView"); if(view) view.hidden = true; }

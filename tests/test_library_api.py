@@ -1,5 +1,7 @@
 """鉴权、真实作品引用和只读历史候选清单。"""
 import base64
+from contextlib import contextmanager
+import sqlite3
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -123,6 +125,42 @@ async def test_api_list_detail_patch_file_and_errors(env):
 
 
 @pytest.mark.anyio
+async def test_cards_and_thumbnails_do_not_read_source_or_preview_details(env, monkeypatch):
+    key = 'web:card-source'
+    session_store.set_title(key, '真实会话')
+    row = library.register_image(env, '蓝色', session_key=key, metadata={'note': '只应在详情出现'})
+    original_connect = library._connect
+
+    @contextmanager
+    def cards_only():
+        with original_connect() as db:
+            def authorize(action, table, *args):
+                if action == sqlite3.SQLITE_READ and table in {'library_sources', 'website_previews'}:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(authorize)
+            yield db
+
+    async with TestClient(TestServer(app_for())) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(library, '_connect', cards_only)
+            patch.setattr(session_store, 'find_session', lambda key: pytest.fail('卡片不应查会话'))
+            listed = await client.get('/library/items?view=cards', headers=AUTH)
+            card, = (await listed.json())['items']
+            assert card == {k: row[k] for k in ('id', 'kind', 'title', 'url', 'thumbnail_url')}
+            single = await client.get('/library/item', params={'id': row['id'], 'view': 'cards'}, headers=AUTH)
+            assert await single.json() == card
+            assert (await client.get(card['thumbnail_url'], headers=AUTH)).status == 200
+        old = await client.get('/library/items', headers=AUTH)
+        detail = await client.get('/library/item', params={'id': row['id']}, headers=AUTH)
+        full = await detail.json()
+        assert (await old.json())['items'] == [full]
+        source, = full['sources']
+        assert source['can_open'] and source['conv'] == 'card-source'
+        assert source['metadata']['note'] == '只应在详情出现'
+
+
+@pytest.mark.anyio
 async def test_all_library_routes_require_header_auth(env):
     row = library.register_image(env)
     async with TestClient(TestServer(app_for(WebAdapter()))) as client:
@@ -238,13 +276,25 @@ async def test_deleted_source_is_not_openable_but_work_survives(env):
 async def test_only_explicit_local_pub_urls_get_same_origin_open_url(env, url, target, expected):
     row = library.register_website(url, "网站", "url-test", metadata={"target": target})
     async with TestClient(TestServer(app_for())) as client:
-        for endpoint in [f"/library/item?id={row['id']}", "/library/items"]:
+        for endpoint in [f"/library/item?id={row['id']}", "/library/items", "/library/items?view=cards"]:
             response = await client.get(endpoint, headers=AUTH)
             body = await response.json()
             item = body["items"][0] if "items" in body else body
             assert item.get("open_url") == expected
             assert item["url"] == url
     assert library.get_item(row["id"])["url"] == url
+
+
+def test_legacy_library_backfills_local_flag_from_any_source_once(env):
+    url = 'http://localhost:8401/pub/old/'
+    site = library.register_website(url, '早期作品', 'local-old', metadata={'target': 'local'})
+    library.register_website(url, '早期作品', 'local-old')
+    other = library.register_website(url, '仅有本机地址', 'other-old')
+    with library._connect() as db:
+        db.execute('ALTER TABLE library_items DROP COLUMN local_target')
+    cards = {row['id']: library_api._public_item(row) for row in library.list_items(cards=True)}
+    assert cards[site['id']]['open_url'] == '/pub/old/'
+    assert 'open_url' not in cards[other['id']]
 
 
 @pytest.mark.anyio

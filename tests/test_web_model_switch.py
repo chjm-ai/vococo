@@ -174,7 +174,7 @@ def test_context_recovers_from_sidebar_without_hiding_ordinary_turn_usage():
     sidebar = (STATIC / "sidebar.js").read_text(encoding="utf-8")
     source = page[page.index("const CTX_WINDOW"):page.index("function updateUsageMeta(")]
     source += page[page.index("function metaRow("):page.index("function copyConvId(")]
-    source += sidebar[sidebar.index("async function loadConvs(){"):sidebar.index("// 推送连上时")]
+    source += sidebar[sidebar.index("async function readConvsPage("):sidebar.index("function loadConvsSoon(")]
     _run_node(source, r'''
 const assert=require("node:assert/strict");
 const agy="agy-native:gemini-4-neon", sdk="claude-sonnet-5-5";
@@ -186,7 +186,8 @@ const nodes=new Map();
 const $=id=>nodes.get(id) || nodes.set(id,{style:{},classList:{toggle(){}}}).get(id);
 const applyConvs=(d, refresh)=>{ S.convs=d; refillCurrentMeta(refresh); };
 const prefetchHistories=()=>{}, idbSet=()=>{};
-let _convsRequestId=0, respond;
+let respond;
+const loadConvs=()=>readConvsPage('/conversations?limit=20',S.convFilter);
 const api=()=>new Promise(resolve=>{ respond=d=>resolve({json:async()=>d}); });
 const snap=(used)=>({conv:"x",chosen_model:agy,model:agy,ctx_tokens:used,ctx_window:1000,engine_segment:"a"});
 (async()=>{
@@ -207,6 +208,7 @@ const snap=(used)=>({conv:"x",chosen_model:agy,model:agy,ctx_tokens:used,ctx_win
 def test_manual_voice_transcript_has_its_pinned_model_and_preserves_draft():
     js = (STATIC / "composer.js").read_text(encoding="utf-8")
     source = js[js.index("function agyModelMarker("):js.index("async function send(")]
+    source += js[js.index("function postComposerTurn("):js.index("// /send 已入队")]
     source += js[js.index("function retainUnsentText("):js.index("// 转写没识别到内容")]
     _run_node(source, r'''
 const assert=require("node:assert/strict");

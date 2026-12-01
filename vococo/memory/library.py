@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS library_items (
  id TEXT PRIMARY KEY, kind TEXT NOT NULL, identity TEXT NOT NULL UNIQUE,
  title TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
  storage_key TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
- hidden INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL
+ hidden INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+ inactive INTEGER NOT NULL DEFAULT 0, local_target INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS library_sources (
  id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES library_items(id),
@@ -64,12 +65,19 @@ def _connect():
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.executescript(_SCHEMA)
-        if 'inactive' not in {row[1] for row in connection.execute('PRAGMA table_info(library_items)')}:
-            try:
-                connection.execute("ALTER TABLE library_items ADD COLUMN inactive INTEGER NOT NULL DEFAULT 0")
-            except sqlite3.OperationalError:
-                if 'inactive' not in {row[1] for row in connection.execute('PRAGMA table_info(library_items)')}:
-                    raise
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(library_items)')}
+        if not {'inactive', 'local_target'} <= columns:
+            with connection:
+                connection.execute('BEGIN IMMEDIATE')
+                columns = {row[1] for row in connection.execute('PRAGMA table_info(library_items)')}
+                if 'inactive' not in columns:
+                    connection.execute('ALTER TABLE library_items ADD COLUMN inactive INTEGER NOT NULL DEFAULT 0')
+                if 'local_target' not in columns:
+                    connection.execute('ALTER TABLE library_items ADD COLUMN local_target INTEGER NOT NULL DEFAULT 0')
+                    # 旧库只回填一次；日常打开卡片不必为同源发布链接读取任何来源。
+                    connection.execute("UPDATE library_items SET local_target=1 WHERE kind='website' AND EXISTS "
+                                       "(SELECT 1 FROM library_sources WHERE item_id=library_items.id "
+                                       "AND json_extract(metadata,'$.target')='local')")
         with connection:
             yield connection
     finally:
@@ -176,6 +184,8 @@ def _save_registration(connection, kind, identity, title, agent_id, url, storage
         item_id = _upsert(connection, kind, identity, title, agent_id, url, storage_key)
         _source(connection, item_id, action, session_key, turn_id, encoded, event_key)
         if kind == 'website':
+            if json.loads(encoded).get('target') == 'local':
+                connection.execute('UPDATE library_items SET local_target=1 WHERE id=?', (item_id,))
             publication = connection.execute(
                 "SELECT * FROM website_publications WHERE source_key=? AND event_key=? AND url=?",
                 (identity.removeprefix('website:'), event_key, url),
@@ -427,18 +437,26 @@ def _read_cover(cover_path) -> tuple[bytes, str]:
     return data, f"cover-{hashlib.sha256(data).hexdigest()}.{extension}"
 
 
+def _card_fields(row) -> dict:
+    key = row['storage_key']
+    return {**{field: row[field] for field in ('id', 'kind', 'title', 'url')},
+            'thumbnail_url': f"/library/thumbnail?id={row['id']}&v={_thumbnail_version(key)}" if key else ''}
+
+
+def _card(row) -> dict:
+    return {**_card_fields(row), 'local_target': bool(row['local_target'])}
+
+
 def _item(connection, item_id) -> dict | None:
     row = connection.execute("SELECT * FROM library_items WHERE id=?", (item_id,)).fetchone()
     if not _available(row):
         return None
-    item = {key: row[key] for key in ("id", "kind", "title", "agent_id", "url",
-                                    "created_at", "updated_at")}
+    item = _card_fields(row)
+    item.update({key: row[key] for key in ('agent_id', 'created_at', 'updated_at')})
     item.update(pinned=bool(row["pinned"]), hidden=bool(row["hidden"]),
                 file_url=f"/library/file?id={item_id}" if row["kind"] == "image" else "",
                 cover_url=f"/library/cover?id={item_id}" if row["kind"] == "website"
-                and row["storage_key"] else "",
-                thumbnail_url=(f"/library/thumbnail?id={item_id}&v={_thumbnail_version(row['storage_key'])}"
-                               if row["storage_key"] else ""))
+                and row["storage_key"] else "")
     sources = connection.execute(
         "SELECT * FROM library_sources WHERE item_id=? ORDER BY created_at,id", (item_id,)
     ).fetchall()
@@ -453,8 +471,11 @@ def _item(connection, item_id) -> dict | None:
     return item
 
 
-def get_item(id) -> dict | None:
+def get_item(id, *, card=False) -> dict | None:
     with _connect() as connection:
+        if card:
+            row = connection.execute('SELECT * FROM library_items WHERE id=?', (id,)).fetchone()
+            return _card(row) if _available(row) else None
         return _item(connection, id)
 
 
@@ -468,7 +489,7 @@ def visible_counts() -> dict[str, int]:
     return counts
 
 
-def list_items(kind='', agent_id='', state='visible', search='', limit=60, offset=0) -> list[dict]:
+def list_items(kind='', agent_id='', state='visible', search='', limit=60, offset=0, *, cards=False) -> list[dict]:
     if kind not in {"", "image", "website"} or state not in {"visible", "pinned", "hidden", "all"}:
         raise ValueError("作品类型或状态无效")
     if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
@@ -488,9 +509,19 @@ def list_items(kind='', agent_id='', state='visible', search='', limit=60, offse
         values.extend([search, search])
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with _connect() as connection:
-        rows = connection.execute("SELECT * FROM library_items" + where +
-                                  " ORDER BY pinned DESC,updated_at DESC,id", values).fetchall()
-        available = [row for row in rows if _available(row)][offset:offset + limit]
+        available = []
+        for row in connection.execute("SELECT * FROM library_items" + where +
+                                      " ORDER BY pinned DESC,updated_at DESC,id", values):
+            if not _available(row):
+                continue
+            if offset:
+                offset -= 1
+                continue
+            available.append(row)
+            if len(available) == limit:
+                break
+        if cards:
+            return [_card(row) for row in available]
         return [item for row in available if (item := _item(connection, row['id'])) is not None]
 
 

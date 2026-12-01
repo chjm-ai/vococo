@@ -97,8 +97,7 @@ function agentConvs(a){
 // Agent 行的两种状态提示(样式见 styles.css 的 .projgrp.agrow):
 //   工作中 = 头像蹦跳 + 右上角叠「···」气泡:主会话、名下任一会话或(总助理名下的)语音任务在跑,收起/展开都照实反映
 //   未读   = 头像右上角红色数字:有几个会话留着没看过的完成结果(打开那个会话就减一;归档的不算)
-// 统计范围和展开后的列表一致(置顶的语音任务列表里不出,这里也不算)。已知局限:底部筛选切到「归档」时
-// 后端只回归档会话,未归档子会话不在 S.convs 里,这期间数字只剩主会话和语音任务。
+// 分页响应给各 Agent 单独的全局汇总；页内行只用于叠加比快照更新的实时变化。
 // 2026-09-30 主人定案:未读不用动效——动的东西扫一眼分不清哪行有未读,静态数字才一目了然。
 // 后台任务(语音/会话里派发的)归属:后端记了 agent_id 就挂到那个 Agent 下,无主的归总助理;
 // agent_id 指向已不存在的 Agent 也算无主,别让任务凭空消失
@@ -106,16 +105,54 @@ function agentTasks(a){
   return ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned
     && ((t.agent_id && agentById(t.agent_id)) ? t.agent_id===a.id : a.id==="general"));
 }
-function agentOwnItems(a){
-  const main=S.convs.find(c=>c.conv===a.main_conv)||{conv:a.main_conv};
-  const tasks=agentTasks(a);
-  return [main, ...S.convs.filter(c=>!isChatConversation(c) && !c.pinned && !isChildTask(c) && agentOwnsConv(a, c.conv)), ...tasks];
+function agentMainItem(a){
+  return S.convs.find(c=>c.conv===a.main_conv) || S.sidebarPages?.conversations?.head.agent_summary[a.id]?.main || {conv:a.main_conv};
 }
-const agentItemBusy=c=>sidebarConvLive(c.conv) || c.task_status==="queued" || c.task_status==="running";   // 同行内显示橙色闪点的条件
-function agentWorking(a){ return agentOwnItems(a).some(agentItemBusy); }
-// 还在跑的不算未读:那一行显示的是闪点,数字跟着行走
+function agentOwnItems(a){
+  const main=agentMainItem(a);
+  const tasks=agentTasks(a);
+  const rows=[main, ...S.convs.filter(c=>!isChatConversation(c) && !c.pinned && !isChildTask(c) && agentOwnsConv(a, c.conv)), ...tasks];
+  // 搜索行只参与状态，不混进展开列表；正式页已存在的行永远优先。
+  if(!S.searchConvs?.length) return rows;
+  const known=new Set(rows.map(c=>c.conv));
+  for(const c of S.searchConvs){
+    if(known.has(c.conv) || c.job_id || c.pinned || isChatConversation(c) || isChildTask(c) || findConv(c.conv)!==c || !agentOwnsConv(a, c.conv)) continue;
+    rows.push({...c,task_status:undefined});  // 页外缓存的旧 running 不是开工证据。
+  }
+  return rows;
+}
+const agentItemBusy=c=>sidebarConvLive(c.conv) || c.task_status==="running";   // 同行内显示橙色闪点的条件
+function agentSummaries(a){
+  return Object.values(S.sidebarPages||{}).map(s=>s?.head.agent_summary[a.id]).filter(Boolean);
+}
+function agentSnapshotBusy(c){
+  if(c.task_id) return agentItemBusy(c);
+  // 即使 SSE 尚未逐个补发 start 也能展示服务端状态；但迟到的快照不能复活已终止的轮次。
+  if(S.live[c.conv]?.avatarFinished) return false;
+  return sidebarConvLive(c.conv) || (S.sidebarEnds?.get(c.conv) ?? -1)<=(c.snapshotAt ?? 0);
+}
+function agentWorking(a){
+  return agentOwnItems(a).some(agentItemBusy) || agentSummaries(a).some(s=>s.working.some(agentSnapshotBusy));
+}
+// 未分页的旧客户端快照照旧；新协议只用已加载行修正快照之后的开工、完成和已读变化。
 function agentUnread(a){
-  return agentOwnItems(a).filter(c=>!c.archived && !agentItemBusy(c) && (c.pending_review || S.pendingReview[c.conv])).length;
+  const rows=agentOwnItems(a);
+  if(!S.sidebarPages) return rows.filter(c=>!c.archived && !agentItemBusy(c) && (c.pending_review || S.pendingReview[c.conv])).length;
+  const snapshots=agentSummaries(a), busy=new Map(snapshots.flatMap(s=>s.working).map(c=>[c.conv,c]));
+  let unread=snapshots.reduce((n,s)=>n+s.unread,0);
+  const items=new Map(busy); for(const c of rows) items.set(c.conv,c);
+  for(const c of items.values()){
+    const snapshot=busy.get(c.conv), kind=c.task_id || c.conv?.startsWith("task:") ? "tasks" : "conversations";
+    const change=S.sidebarReviews?.get(c.conv), since=S.sidebarPages[kind]?.startedAt ?? 0;
+    const local=change && change.at>since;
+    const running=agentItemBusy(c) || (snapshot && agentSnapshotBusy(snapshot));
+    // 旧搜索/更多页不代表本次全局快照。没有后续事件时直接使用服务端计数。
+    if(!local && !running && !snapshot) continue;
+    const baseline=!snapshot && (c.badge_unread ?? (!!c.pending_review && !c.archived));
+    const now=!c.archived && !running && (local ? change.value : snapshot?.pending_review);
+    unread+=Number(!!now)-Number(!!baseline);
+  }
+  return Math.max(0,unread);
 }
 function agentKey(a){ return "agent:"+a.id; }
 // 展开后默认只露 5 行:主会话 1 行 + 子会话 4 行,其余折进「展开更多」(2026-10-01 主人定:原来 1+7 行太长)。
@@ -131,7 +168,8 @@ function renderAgentGroup(box, a, inCall){
   // 后台任务按 agent_id 归属(见 agentTasks),无主的归总助理,和会话按最后活跃时间混排
   const tasks=agentTasks(a).filter(t=>S.convFilter==="archived" ? t.archived : S.convFilter==="active" ? !t.archived : true);
   // 名下只有主会话时不给展开:点 Agent 行就进主会话,展开出来也只有孤零零一行
-  const hasChildren=convs.length+tasks.length>0;
+  const counted=agentSummaries(a).reduce((n,s)=>n+s.children,0);
+  const hasChildren=convs.length+tasks.length>0 || counted>0;
   const k=agentKey(a), open=hasChildren && S.expanded.has(k);
   // 展开时高亮落在下面的「主会话」行上,Agent 行只在收起时代它高亮
   const h=el("div","projgrp agrow"+(!inCall && !open && S.conv===a.main_conv?" active":""));
@@ -150,7 +188,7 @@ function renderAgentGroup(box, a, inCall){
   caret.append(el("span","chev"+(open?" down":"")));
   caret.title=open?"收起会话":"展开会话";
   caret.onclick=ev=>{ ev.stopPropagation(); if(!hasChildren) return;
-    if(open){ S.expanded.delete(k); S.moreShown.delete(k); } else S.expanded.add(k);
+    if(open){ S.expanded.delete(k); S.moreShown.delete(k); S.agentPageSizes?.delete(k); } else S.expanded.add(k);
     saveExpanded(); renderConvs(); };
   h.append(caret);
   const add=el("button","pgadd"); add.textContent="＋"; add.title="新会话";
@@ -163,13 +201,15 @@ function renderAgentGroup(box, a, inCall){
   box.append(buildAgentMainRow(a, inCall));
   const rows=[...tasks.map(t=>({ts:t.last_ts||0, build:()=>buildVoiceTaskRow(t, inCall)})),
               ...convs.map(c=>({ts:c.last_ts||0, build:()=>buildConvRow(c, inCall)}))]
-    .sort((x,y)=>y.ts-x.ts).map(it=>it.build()).filter(Boolean);
-  const shown=S.moreShown.has(k)?rows:rows.slice(0, AGENT_CONV_SHOW_MAX);
-  for(const r of shown) box.append(r);
-  if(rows.length>shown.length){
+    .sort((x,y)=>y.ts-x.ts);
+  const want=S.agentPageSizes?.get(k)||AGENT_CONV_SHOW_MAX;
+  const total=S.sidebarPages ? fillSidebarScope("agent",want,a.id) : rows.length;
+  const shown=rows.slice(0,want);
+  for(const item of shown){ const row=item.build(); if(row) box.append(row); }
+  if(Math.max(total,rows.length)>shown.length){
     const more=el("div","conv ingroup convmore");
     const mct=el("div","ct"); mct.textContent="展开更多"; more.append(mct);
-    more.onclick=()=>{ S.moreShown.add(k); renderConvs(); };
+    more.onclick=()=>{ (S.agentPageSizes||=new Map()).set(k,want+TAB_PAGE_SIZE); if(S.sidebarPages) fillSidebarScope("agent",want+TAB_PAGE_SIZE,a.id,true); renderConvs(); };
     box.append(more);
   }
 }
@@ -186,7 +226,7 @@ function convAgentAvatar(row, conv, busy){
 // 展开后的第一行:主会话,和子会话列在同一层,结构上一眼看出「Agent = 主会话 + 若干子会话」。
 // 点 Agent 行本身照样进主会话,这一行只是把它摆出来;主会话不能归档/删除,所以不给 ⋯ 菜单和滑动手势。
 function buildAgentMainRow(a, inCall){
-  const c=S.convs.find(x=>x.conv===a.main_conv)||{conv:a.main_conv};
+  const c=agentMainItem(a);
   const e=el("div","conv ingroup agmain"+(!inCall && S.conv===a.main_conv?" active":""));
   e.dataset.conv=a.main_conv;
   const body=el("div","cvbody");
@@ -369,10 +409,9 @@ function openAvatarPop(btn, a){
   pop.style.top=(r.bottom+6)+"px"; pop.style.left=Math.max(8,left)+"px";
 }
 // cron 表达式 → 人话:直接借定时任务弹窗里的预设文案(「每周一早 9 点」),没命中就原样显示
-function scheduleText(sch, fallback){
-  const expr=sch && sch.kind==="cron" ? sch.expr : "";
-  const opt=expr && [...$("#cfPreset").options].find(o=>o.value===expr);
-  return opt ? opt.textContent : (fallback||expr||"");
+function scheduleText(desc){
+  const opt=desc && [...$("#cfPreset").options].find(o=>o.value===desc);
+  return opt ? opt.textContent : (desc||"");
 }
 // 目标/计划文档:去掉顶上「# 目标」这种重复标题,空小节不显示
 function docHtml(md){
@@ -440,7 +479,7 @@ function renderApTasks(body, a){
     const row=el("div","aptask"+(S.conv===j.conv?" active":""));
     const main=el("div","aptmain");
     const nm=el("div","aptname"); nm.textContent=j.title||"定时任务"; if(!j.enabled) nm.classList.add("off");
-    const sub=el("div","aptsub"); sub.textContent=scheduleText(j.schedule, j.schedule_desc)+(j.last_ts?" · 上次 "+fmtTime(j.last_ts):"");
+    const sub=el("div","aptsub"); sub.textContent=scheduleText(j.schedule_desc)+(j.last_ts?" · 上次 "+fmtTime(j.last_ts):"");
     main.append(nm,sub);
     const sw=el("button","hswitch"+(j.enabled?" on":"")); sw.type="button"; sw.title=j.enabled?"已启用 · 点击停用":"已停用 · 点击启用";
     sw.onclick=async ev=>{ ev.stopPropagation(); await toggleCronJob(j.job_id, !j.enabled); renderAgentPanel(); };
@@ -495,16 +534,21 @@ function jobBody(j, agentId){
           mode:j.mode, command:j.command||"", summarize_prompt:j.summarize_prompt||"", agent_id:agentId};
 }
 async function copyJobTo(j, t){
-  const b=jobBody(j, t.id);
-  if(b.schedule && (b.schedule.kind==="webhook")) b.schedule={kind:"webhook"};   // 密钥不复制,新任务自己生成
-  if(t.workdir && j.cwd===(agentById(j.agent_id)||{}).workdir) b.cwd=t.workdir;   // 原来跟着 Agent 工作目录走的,换成目标 Agent 的
-  try{ await agentPost("/cron/jobs/create", b); }catch(e){ alert(e.message); return; }
-  await loadCronSidebar(); await loadAgents(); renderAgentPanel();
+  try{
+    j=await fetchCronJobDetail(j.job_id);
+    const b=jobBody(j, t.id);
+    if(b.schedule.kind==="webhook") b.schedule={kind:"webhook"};   // 密钥不复制,新任务自己生成
+    if(t.workdir && j.cwd===(agentById(j.agent_id)||{}).workdir) b.cwd=t.workdir;
+    await agentPost("/cron/jobs/create", b);
+  }catch(e){ alert(e.message); return; }
+  await loadCronSidebar(true); await loadAgents(); renderAgentPanel();
 }
 async function moveJobTo(j, t){
-  const b=jobBody(j, t.id); b.id=j.job_id; b.target=j.target;
-  try{ await agentPost("/cron/jobs/update", b); }catch(e){ alert(e.message); return; }
-  await loadCronSidebar(); await loadAgents(); renderAgentPanel();
+  try{
+    j=await fetchCronJobDetail(j.job_id);
+    await agentPost("/cron/jobs/update", {...jobBody(j, t.id), id:j.job_id, target:j.target});
+  }catch(e){ alert(e.message); return; }
+  await loadCronSidebar(true); await loadAgents(); renderAgentPanel();
 }
 
 // 目标:GOAL.md(你定)+ PLAN.md(它拆)+ 每周复盘任务 —— 闭环见 memory/agents.py 头注释
@@ -596,7 +640,7 @@ function editGoalIn(body, a, text, done){
   const save=el("button","apbtn primary"); save.textContent="保存";
   save.onclick=async()=>{
     try{ await agentPost("/agents/doc",{id:a.id, name:"GOAL.md", text:ta.value}); }catch(e){ alert(e.message); return; }
-    await loadCronSidebar();   // 第一次写目标会自动挂上每周复盘任务
+    await loadCronSidebar(true);   // 第一次写目标会自动挂上每周复盘任务
     done();
   };
   acts.append(cancel, save);
@@ -855,7 +899,7 @@ const agentRunRevisions={};
 async function onAgentRun(e){
   const revision=agentRunRevisions[e.conv]=(agentRunRevisions[e.conv]||0)+1;
   delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
-  S.pendingReview[e.conv]=true;
+  setSidebarReview(e.conv,true);
   if(S.conv===e.conv && S.surface==="chat" && typeof reloadHistory==="function"){
     const displayed=await reloadHistory();
     if(displayed?.lastTurnId!=null && S.conv===e.conv && S.surface==="chat" && agentRunRevisions[e.conv]===revision){
@@ -864,8 +908,7 @@ async function onAgentRun(e){
         body:JSON.stringify({conv:e.conv,through_turn_id:displayed.lastTurnId})})
         .then(r=>r.ok?r.json():null).catch(()=>null);
       if(result?.cleared && agentRunRevisions[e.conv]===revision){
-        S.pendingReview[e.conv]=false;
-        const c=S.convs.find(x=>x.conv===e.conv); if(c) c.pending_review=false;
+        setSidebarReview(e.conv,false);
       }
     }
   }

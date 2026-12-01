@@ -136,6 +136,39 @@ def test_daily_calendar_boundaries_status_priority_and_missing_metrics():
     assert all(d['runs'] == 0 for d in automation._run_days([], now))
 
 
+def test_compact_calendar_matches_legacy_without_scanning_artifacts(sample, monkeypatch):
+    a, b, j, _, _ = sample
+    now = time.time()
+    c = agents._conn()
+    c.executemany('INSERT INTO agent_runs(agent_id,job_id,ts,status,tokens,duration) VALUES (?,?,?,?,?,?)', [
+        (a['id'], j['id'], now - 8 * 86400, 'unknown', 0, 0),
+        (a['id'], j['id'], now - 8 * 86400, 'success', 8, 2),
+        (a['id'], j['id'], now - 8 * 86400, 'failed', 2, 5),
+        (b['id'], '已删除的任务', now - 100 * 86400, 'success', 5, 3),
+    ])
+    c.commit()
+    jobs = scheduler.load_jobs()
+    legacy = automation.overview(jobs, now)
+    monkeypatch.setattr(automation, '_artifact_groups', lambda: pytest.fail('首屏不扫描附件'))
+    monkeypatch.setattr(automation.library, 'visible_counts', lambda: pytest.fail('首屏不扫描作品'))
+    compact = automation.compact_overview(jobs, now)
+    assert compact['runs'] == legacy['runs'] and compact['stats'] == legacy['stats']
+    assert len(compact['dates']) == 30
+    for key in ('agents', 'jobs'):
+        for item, old in zip(compact[key], legacy[key], strict=True):
+            assert item['id'] == old['id'] and item['runs'] == old['runs']
+            assert not {'run_days', 'recent_runs', 'artifacts', 'works', 'main_conv', 'conv', 'mode'} & item.keys()
+            assert compact['dates'] == [day['date'] for day in old['run_days']]
+            assert item['calendar'] == [[i, day['runs'], day['ok'], day['failed'], day['tokens'],
+                                         day['median_duration'], day['last_ts']]
+                                        for i, day in enumerate(old['run_days']) if day['runs']]
+            if key == 'agents':
+                assert item['latest_ts'] == (old['recent_runs'][-1]['ts'] if old['recent_runs'] else None)
+            else:
+                assert 'stats' not in item
+    assert len(json.dumps(compact)) < len(json.dumps(legacy)) / 5
+
+
 def test_cursor_and_exact_source_no_guessed_nodes(sample):
     a, _, j, tid, artifact = sample
     first = automation.runs(a['id'], j['id'])
@@ -248,6 +281,24 @@ async def test_api_auth_and_invalid_parameters(sample, monkeypatch):
         page = await response.json()
         assert len(page['items']) == 5 and page['next']
         assert 'target' in page['items'][0]
+        jobs = scheduler.load_jobs()
+        jobs[0].update(schedule={'kind': 'watch', 'path': '/private/path', 'glob': '*.secret'},
+                       last_status='error: sensitive failure')
+        monkeypatch.setattr(scheduler, 'load_jobs', lambda: jobs)
+        response = await client.get('/workbench/automation?view=compact', headers=headers)
+        overview = await response.json()
+        assert response.status == 200 and overview['jobs'][0]['schedule_desc'] == '目录监听'
+        assert not any(s in json.dumps(overview) for s in ('/private/path', '*.secret', 'sensitive failure'))
+        response = await client.get('/workbench/automation/runs?view=compact', headers=headers,
+                                    params={'job': j['id'], 'limit': '100'})
+        linked = (await response.json())['items'][-1]
+        assert set(linked) == {'id', 'ts', 'status', 'tokens', 'duration', 'linked'}
+        assert linked['linked']
+        expected_target = automation.run_detail(linked['id'])['target']
+        assert expected_target['conv'] == j['conv']
+        monkeypatch.setattr(automation, '_tools', lambda *args: pytest.fail('定位会话不读工具轨迹'))
+        response = await client.get('/workbench/automation/run?view=target', headers=headers, params={'id': linked['id']})
+        assert await response.json() == {'target': expected_target}
         for query, code in [('run?id=no', 400), ('run?id=999999', 404), ('runs?before=no', 400),
                             ('runs?limit=no', 400)]:
             response = await client.get('/workbench/automation/' + query, headers=headers)
@@ -265,7 +316,9 @@ async def test_real_browser_workbench(sample, isolated, monkeypatch):
     probe = await asyncio.create_subprocess_exec('node', '-e', "require.resolve('playwright')", env=env,
                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
     if await probe.wait():
-        pytest.skip('浏览器检查需要已有的 Playwright，不自动安装')
+        # Python 版自带同一套 Node 驱动，无需再全局安装 npm 包。
+        playwright = pytest.importorskip('playwright', reason='浏览器检查需要已有的 Playwright，不自动安装')
+        env['AWB_PLAYWRIGHT'] = str(Path(playwright.__file__).parent / 'driver' / 'package')
     for name in ('IMAGES_DIR', 'AUDIO_DIR', 'FILES_DIR', 'VIDEOS_DIR', 'PUBLISHED_DIR'):
         monkeypatch.setattr(config, name, config.DATA_DIR / name.lower())
     for name in ('SUGGESTIONS_PATH', 'HEARTBEAT_PATH', 'WATCHDOG_LOG_PATH'):

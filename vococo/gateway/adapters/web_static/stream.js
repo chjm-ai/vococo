@@ -546,14 +546,17 @@ function connect(){
   if(S.es) S.es.close();
   const es = S.es = new FetchSSE("/events", S.token);
   es.onopen = (firstOpen)=>{
-    // 首连/重连都拉一次历史:首连补回上次刷新前进行中轮的部分内容(draft_text);
-    // 重连补回断连期间漏掉的消息(尤其服务端自我重启后注入的系统消息)。force:重连这一刻
-    // 恰是最容易出现"流式气泡卡死"的时候(断线期间 done 被环形缓冲挤掉),顺带核对一次。
-    reloadHistory(true);
-    window.refreshPerm?.(S.conv);
-    taskTree.schedule();
-    if(typeof loadNotices==="function") loadNotices(true);  // 重连要核对最新状态，不能复用断线前的请求
-    if(!firstOpen) checkShellVersion();
+    // 首次落地的 openConv 已负责历史和权限；断线重连才全量核对。
+    if(!firstOpen || S.historyBeforeSSE===S.conv){
+      if(S.histLoading===S.conv) (S.historyRefreshPending||={})[S.conv]=true;
+      else reloadHistory(true);
+    }
+    S.historyBeforeSSE=null;
+    if(!firstOpen){
+      window.refreshPerm?.(S.conv); taskTree.schedule();
+      loadConvs(); loadVoiceSidebar(); loadCronSidebar(); checkShellVersion();
+    }
+    if(typeof loadNotices==="function") loadNotices(true);
   };
   es.onmessage = ev=>{ try{
     const d=JSON.parse(ev.data);
@@ -566,12 +569,10 @@ function connect(){
 // 手机救命稻草:iOS 切后台/锁屏会挂起连接,回前台后连接多半已【假死】(既不报错也不来数据)。
 // 页面重新可见 / 重新联网 / 窗口聚焦时,主动 reconnectNow() 强制重连,并直接走 HTTP 拉一次历史
 // (不等 SSE 恢复)。8s 看门狗兜底:超过 20s 没收到任何数据(含心跳)就判定假死并强制重连。
+let lastRevive=0;
 function reviveSSE(){
-  if(document.hidden) return;
-  if(!S.es) connect(); else S.es.reconnectNow();
-  taskTree.schedule();
-  loadConvs();                   // 断线期间侧栏本身(新会话/标题/置顶等)也可能变了,一并核对
-  reloadHistory(true);          // 强制核对:回前台/回网络时最可能出现"卡在思考中"的漏接
+  if(document.hidden || !S.es || Date.now()-lastRevive<1000) return;
+  lastRevive=Date.now(); S.es.reconnectNow(); // onopen 统一核对，避免 focus 与 visibilitychange 重复请求
 }
 document.addEventListener("visibilitychange", ()=>{ if(!document.hidden) reviveSSE(); });
 window.addEventListener("online", reviveSSE);
@@ -789,7 +790,7 @@ function bufPush(conv, e){
 // 仅当"正在回复的会话集合"变化时才重绘列表(圆点靠 CSS 动画常闪,不需逐帧 JS)。
 let _liveSig="";
 function markLive(){
-  const sig=Object.keys(S.live).sort().join(",");
+  const sig=Object.keys(S.live).sort().map(c=>c+":"+Number(sidebarConvLive(c))).join(",");
   if(sig===_liveSig) return;
   _liveSig=sig; scheduleConvsRender();
   window.refreshChatHistoryBadges?.();
@@ -805,13 +806,29 @@ function deferCallTerminal(e){
   return true;
 }
 function handleEvent(e){
+  if(e.type==="hello"){
+    S.recoveredLive=new Set(e.active_convs||[]);
+    // 断线期间或服务重启后，done 可能已不在环形缓冲。不要用断线前的回放判断忙闲。
+    for(const [conv,frames] of Object.entries(S.live)){
+      if(S.recoveredLive.has(conv) || !frames.some(f=>f.type!=="user")) continue;
+      frames.avatarFinished=true;
+      noteSidebarActivity({type:"done",conv});
+      if(Array.isArray(e.active_convs)){ delete S.live[conv]; delete S.streamSnap[conv]; }
+    }
+    scheduleConvsRender();
+  }else if(e.type==="live_status"){
+    if(!S.stopping?.[e.conv]){ (S.recoveredLive||=new Set()).add(e.conv); scheduleConvsRender(); }
+    return;
+  }else if(!e.mid_turn && ["reply_finished","done","cancelled","message","start"].includes(e.type)){
+    if(S.recoveredLive?.delete(e.conv)) scheduleConvsRender();
+  }
   if(e.type==="reply_finished"){
     const live=S.live[e.conv];
     if(live){ live.avatarFinished=true; scheduleConvsRender(); }
     return;
   }
   taskTree.event(e);
-  if(e.conv===S.conv && ["start","sidebar_refresh","done","cancelled"].includes(e.type)){
+  if(e.conv===S.conv && !("elapsed" in e) && ["start","done","cancelled"].includes(e.type)){
     window.refreshPerm?.(e.conv);
   }
   // 必须先拦再写 S.live，否则即使 DOM 不重建，侧栏黄点仍会重新亮起。
@@ -861,10 +878,15 @@ function handleEvent(e){
   // /send 的 HTTP 回执可能在代理/网络层丢失；带同一 client_request_id 的 user 事件
   // 说明服务端已完成 _ingest 并入队，可作为这条 POST 的可靠成功确认。
   if(e.type==="user" && e.client_request_id){
-    clearAvatarSend(e.conv,e.client_request_id); acknowledgeSend(e.client_request_id);
+    acknowledgeSend(e.client_request_id);
   }
-  // 后台标题总结完成 → 刷新侧边栏/标题栏(loadConvs 会顺带同步顶栏标题),无论前后台会话
-  if(e.type==="title"){ window.updateCallChatTitle?.(e); loadConvs(); return; }
+  if(e.type==="title"){
+    window.updateCallChatTitle?.(e);
+    const row=findConv(e.conv);
+    if(row && e.title){ row.title=agentByMainConv(e.conv)?.name || e.title; scheduleConvsRender(); }
+    else refreshEventSidebar(e);
+    return;
+  }
   if(e.type==="video_preview"){ onVideoPreviewReady(e); return; }
   if(typeof window.onChatGatewayEvent==="function" && window.onChatGatewayEvent(e)) return;
   // 非 web 入口(cron/语音任务等)驱动的会话有新动静,见 core/task_events.py 主事件桥:
@@ -898,8 +920,9 @@ function handleEvent(e){
   if(e.type==="usage"){ updateUsageMeta(e); return; }
   if(e.type==="done" && "ctx_tokens" in e) updateUsageMeta(e);
   if(e.type==="sidebar_refresh"){
-    if(isTaskConv(e.conv)){ loadVoiceSidebar(); loadCronSidebar(); }
-    else { loadConvs(); if(String(e.conv).startsWith("session:")){ loadVoiceSidebar(); loadCronSidebar(); } }
+    // 已知行的 start 已更新忙闲；这里只校准刚创建或由归档恢复的行。
+    const row=sidebarListRow(e.conv);
+    if(!row || row.draft || row.archived) refreshEventSidebar(e);
     return;
   }
   if(e.type==="sync"){
@@ -925,35 +948,23 @@ function handleEvent(e){
     return;
   }
   // 模型刚通过定时任务工具完成增删改时，立刻同步列表；不必等整轮回复结束。
-  if(e.type==="tool_end" && e.ok && ["add_cron_job","delete_cron_job","set_cron_job_enabled"].includes(e.name)){
-    loadCronSidebar();
+  if(e.type==="tool_end" && e.ok && ["add_cron_job","delete_cron_job","set_cron_job_enabled","update_cron_job"].includes(e.name)){
+    loadCronSidebar(true);
   }
   // 会话有新回合 → 历史已变,作废其缓存(含磁盘),下次打开会重新拉取
   if(e.type==="done"||e.type==="message"){ delete S.histCache[e.conv]; idbDel("hist:"+e.conv); }
   // 维护每会话"进行中"缓冲:无论前台/后台都记录,切回该会话时可完整重建流式气泡
   if(STREAMY.indexOf(e.type)>=0){ bufPush(e.conv, e); markLive();
-    // start = 这一轮刚起跑的时刻,也正是后端刚把 archived 清掉/状态改成 running 的
-    // 时刻(见 run.py._handle / task_runner._start_one)。之前只在"侧栏还没这一行"
-    // 时才刷新,续接一个侧栏里本来就存在的旧行(已归档/已完成)不会触发,archived
-    // 和状态要等这一轮 done 才刷新——期间侧栏一直显示旧数据,长任务尤其明显。
-    // 都是廉价的 GET,不必省这一次:start 无条件刷新对应侧栏。
-    if(e.type==="start"){
-      if(isTaskConv(e.conv)) loadVoiceSidebar();
-      else if("elapsed" in e) loadConvsSoon();  // 连上时补发的进行中会话,见 loadConvsSoon
-      else loadConvs();
-      if(String(e.conv).startsWith("session:")){ loadVoiceSidebar(); loadCronSidebar(); }
+    if(e.type==="start" && !("elapsed" in e)){
+      const row=sidebarListRow(e.conv);
+      if(!row || row.archived) refreshEventSidebar(e);
     }
   }
   if(e.type==="done"||e.type==="message"){
     // 未读标记要在 delete S.live 触发的这次重绘【之前】就位,否则会先渲一帧"没有点"
     // 再渲一帧"灰点冒出来",看着像跳动;这里把橙点摘掉和灰点挂上做成同一次渲染。
-    // 定时任务跑完推来的消息:顺带刷新任务列表(last_status/enabled 这些字段不在
-    // /conversations 里,得单独拉 /cron/sidebar)。task: 前缀现在是语音/cron/chat
-    // 三种后台任务共用的(2026-07-29 统一),前缀本身分不出是哪一种,索性都刷新一遍
-    // ——都是廉价的 GET,刷新一个用不上的列表没有实际代价。
-    const taskConv = isTaskConv(e.conv) || String(e.conv).startsWith("session:");
     if(e.conv===S.conv){
-      S.pendingReview[e.conv]=false; const c=S.convs.find(x=>x.conv===e.conv); if(c) c.pending_review=false;
+      setSidebarReview(e.conv,false);
       delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
       // 这一轮可能改了代码:顶栏 Git 状态原先只在切会话时拉一次,任务跑完不会自动
       // 更新,顶栏就会一直停留在"工作区干净"——这里补一次悄悄刷新(不重置按钮/不关弹层)
@@ -962,15 +973,13 @@ function handleEvent(e){
       // 主动清一次服务端标记再拉 loadConvs——顺序不能反,否则 loadConvs 抢先拉到
       // 服务端还没清的"未读",又把本地清零覆盖回去。
       api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv:e.conv})})
-        .catch(()=>{}).then(loadConvs);
+        .catch(()=>{}).then(()=>refreshEventSidebar(e));
     } else {
-      S.pendingReview[e.conv]=true; const c=S.convs.find(x=>x.conv===e.conv); if(c) c.pending_review=true;
+      setSidebarReview(e.conv,true);
       delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
       // 后台任务行来自 /voice/sidebar(非 /conversations),done 后刷新 task_status
-      loadConvs();
-      if(taskConv) loadVoiceSidebar();
+      refreshEventSidebar(e);
     }
-    if(taskConv) loadCronSidebar();
   }
 
   if(e.conv!==S.conv){ // 别的会话在后台的事件 → 不打断当前视图(已缓冲,圆点已更新)
@@ -1024,7 +1033,7 @@ function handleEvent(e){
           else setRateStatus("err", "", e.error);
         }
       }else{ setRateStatus("ok","",""); }
-      setMeta(e); loadConvs();
+      setMeta(e);
       flushHistoryRefresh(e.conv, isTaskConv(e.conv));
       flushPending(e.conv); break; }
     case "message": // 命令回复 / 报错 / cron 推送(AI 主动发图走 mid_turn 分支,不会到这里)
@@ -1036,7 +1045,7 @@ function handleEvent(e){
         if(/rate|429|quota|limit|overloaded/i.test(el2)) setRateStatus("warn", "最近遇到限额/过载", e.text);
         else setRateStatus("err", "", e.text);
       }
-      loadConvs(); flushHistoryRefresh(e.conv); flushPending(e.conv); break;
+      flushHistoryRefresh(e.conv); flushPending(e.conv); break;
     case "choice":
       if(e.chat_mode || e.publish_approval) S.pendingChoice[e.conv]=e;
       else delete S.pendingChoice[e.conv];

@@ -66,7 +66,7 @@ async function verifySafeArea(page,width,inset){
     await page.evaluate(()=>{
       S.token='test-secret'; $('#login').style.display='none'; $('#app').hidden=false;
       $('#chatMain').hidden=false; $('#callView').hidden=true;
-      return openLibrary();
+      return vococoLazy.run('library',()=>openLibrary());
     });
     await page.waitForSelector('[data-lib-action="preview"][data-id="img-1"]');
     for(const theme of ['light','dark']){

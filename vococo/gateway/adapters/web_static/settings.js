@@ -3,39 +3,63 @@
 // 与内联脚本同属全局作用域(无构建步骤),加载顺序见 index.html。
 
 // ── 设置(MCP / 技能 / 记忆 / 人设)────────────────────────────────────────
-const SET = { data:null, tab:"stats", skq:"", skScope:"general", mcpFormOpen:false, modelFormOpen:false, providerFormOpen:false };
+const SET = { data:{}, tab:"stats", skq:"", skScope:"general", mcpFormOpen:false, modelFormOpen:false, providerFormOpen:false };
+const setSections = new Map();
+const setSectionForTab = {skill:"skills", models:"models", mcp:"mcp", memory:"memory"};
+let setPaneVersion = 0;
 
-async function openSettings(){
-  $("#setModal").hidden=false;
-  closeSidebar();                   // 手机上顺手收起侧栏
-  $("#setPane").innerHTML = '<div class="setload">加载中…</div>';
-  try{
-    const r = await api("/settings");
-    if(!r.ok) throw new Error("HTTP "+r.status);
-    SET.data = await r.json();
-  }catch(e){
-    $("#setPane").innerHTML = html`<div class="setempty">加载失败:${String(e&&e.message||e)}
-      <br><button class="btn ghost sm" style="margin-top:12px" onclick="openSettings()">重试</button></div>`;
-    return;
-  }
-  renderSetTab();
+function loadSetSection(section){
+  // 同一次打开内复用在途请求和结果；只合并该分区，不把其他字段当空配置。
+  if(setSections.has(section)) return setSections.get(section);
+  const key=section==="memory" ? "files" : section;
+  const request=settingsRequest("/settings?section="+section).then(data=>{
+    if(data[key]==null) throw new Error("分区数据缺失");
+    if(setSections.get(section)===request) SET.data[key]=data[key];
+  }).catch(e=>{
+    if(setSections.get(section)===request) setSections.delete(section);
+    throw e;
+  });
+  setSections.set(section,request);
+  return request;
 }
-function closeSettings(){ $("#setModal").hidden=true; }
+function setTabActive(tab){ return !$("#setModal").hidden && SET.tab===tab; }
+function refreshSetSection(tab){
+  setSections.delete(setSectionForTab[tab]);
+  if(setTabActive(tab)) return renderSetTab();
+}
+function openSettings(){
+  if($("#setModal").hidden) setSections.clear();
+  $("#setModal").hidden=false;
+  closeSidebar();
+  return renderSetTab();
+}
+function closeSettings(){ ++setPaneVersion; $("#setModal").hidden=true; }
 $("#setClose").onclick = closeSettings;
 $("#setModal").onclick = e=>{ if(e.target===$("#setModal")) closeSettings(); };
 $("#setTabs").onclick = e=>{
-  const b=e.target.closest(".settab"); if(!b) return;
+  const b=e.target.closest(".settab"); if(!b || SET.tab===b.dataset.tab) return;
   SET.tab=b.dataset.tab;
   document.querySelectorAll(".settab").forEach(t=>t.classList.toggle("active", t.dataset.tab===SET.tab));
   renderSetTab();
 };
-function renderSetTab(){
-  if(SET.tab==="stats") renderStatsPane();   // 见 stats.js
+async function renderSetTab(){
+  const version=++setPaneVersion, section=setSectionForTab[SET.tab];
+  if(section){
+    $("#setPane").innerHTML='<div class="setload">加载中…</div>';
+    try{ await loadSetSection(section); }
+    catch(e){
+      if(version===setPaneVersion) $("#setPane").innerHTML=html`<div class="setempty">加载失败:${e.message}
+        <button class="btn ghost sm" onclick="renderSetTab()">重试</button></div>`;
+      return;
+    }
+    if(version!==setPaneVersion) return;
+  }
+  if(SET.tab==="stats") return renderStatsPane();   // 见 stats.js
   else if(SET.tab==="mcp") renderMcpPane();
   else if(SET.tab==="models") renderModelsPane();
   else if(SET.tab==="skill") renderSkillPane();
   else if(SET.tab==="memory") renderFileList("memory");
-  else if(SET.tab==="agents") renderFileList("agents");
+  else if(SET.tab==="agents") return openFileEditor("AGENTS.md", "agents");
   else if(SET.tab==="notify") renderNotifyPane();
   else if(SET.tab==="security") renderSecurityPane();
   else if(SET.tab==="appearance") renderAppearancePane();
@@ -329,7 +353,7 @@ function bindMcpPane(){
       if(!confirm("删除外部 MCP「"+name+"」?")) return;
       await api("/settings/mcp/external",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"remove",name})});
       SET.data.mcp.external = SET.data.mcp.external.filter(e=>e.name!==name);
-      renderMcpPane();
+      if(setTabActive("mcp")) renderMcpPane();
     };
   });
   const addBtn=$("#mcpAddBtn"); if(addBtn) addBtn.onclick=()=>{ SET.mcpFormOpen=true; renderMcpPane(); };
@@ -362,8 +386,7 @@ async function saveMcpForm(){
   const d=await r.json();
   if(d.error){ err.textContent=d.error; return; }
   SET.mcpFormOpen=false;
-  const rr=await api("/settings"); SET.data=await rr.json();  // 拉回最新列表
-  renderMcpPane();
+  await refreshSetSection("mcp");
 }
 
 // ── 模型分区(模型面板同源显示/隐藏,保存配置不切换当前会话模型)───────────────
@@ -377,7 +400,7 @@ function modelConfig(id){
     context_window:Object.hasOwn(custom,"context_window")?custom.context_window:choice.context_window,
     effort_levels:Object.hasOwn(custom,"effort_levels")?custom.effort_levels:choice.effort_levels};
 }
-async function modelSettingsRequest(url, body){
+async function settingsRequest(url, body){
   const response=await api(url, body ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)} : undefined);
   const result=await response.json().catch(()=>{ throw new Error("服务器返回无效数据(HTTP "+response.status+")"); });
   if(!response.ok || result.error) throw new Error(result.error||"请求失败(HTTP "+response.status+")");
@@ -391,8 +414,7 @@ async function refreshChatModelList(){
     throw new Error("配置已保存，但聊天页模型列表刷新失败，请重试");
 }
 async function refreshModelSettings(){
-  await refreshChatModelList();
-  SET.data=await modelSettingsRequest("/settings");
+  await Promise.all([refreshChatModelList(),refreshSetSection("models")]);
 }
 function verbositySettingsHtml(md){
   return modelOutputSettingsHtml(md,"verbosities","verbosity","输出详细程度",
@@ -528,7 +550,7 @@ function bindModelsPane(){
       const err=$("#modelsErr"); err.textContent=""; inp.disabled=true;
       let saved=false;
       try{
-        await modelSettingsRequest("/settings/model",{action:"toggle", id, disabled});
+        await settingsRequest("/settings/model",{action:"toggle", id, disabled});
         saved=true;
         const choices=SET.data.models.choices||SET.data.models.builtin||[];
         const m=choices.find(x=>x.id===id); if(m) m.disabled=disabled;
@@ -547,10 +569,9 @@ function bindModelsPane(){
       if(!confirm("删除模型档位配置「"+id+"」?内置或供应商已有模型只会恢复默认显示。")) return;
       const err=$("#modelsErr"); err.textContent=""; b.disabled=true;
       try{
-        await modelSettingsRequest("/settings/model",{action:"remove", id});
-        await refreshModelSettings();
+        await settingsRequest("/settings/model",{action:"remove", id});
         if(SET.modelEditing===id){ SET.modelFormOpen=false; SET.modelEditing=null; }
-        renderModelsPane();
+        await refreshModelSettings();
       }catch(e){ err.textContent=e.message||"删除失败"; }
       finally{ b.disabled=false; }
     };
@@ -564,10 +585,9 @@ function bindModelsPane(){
       if(!confirm("删除服务商「"+name+"」?")) return;
       const err=$("#modelsErr"); err.textContent=""; b.disabled=true;
       try{
-        await modelSettingsRequest("/settings/provider",{action:"remove", name});
-        await refreshModelSettings();
+        await settingsRequest("/settings/provider",{action:"remove", name});
         if(SET.providerEditing===name){ SET.providerFormOpen=false; SET.providerEditing=null; }
-        renderModelsPane();
+        await refreshModelSettings();
       }catch(e){ err.textContent=e.message||"删除失败"; }
       finally{ b.disabled=false; }
     };
@@ -600,10 +620,9 @@ async function saveModelForm(){
   if(!modelConfig(id).builtin) body.provider=$("#mdProvider").value;
   const btn=$("#mdSave"); btn.disabled=true;
   try{
-    await modelSettingsRequest("/settings/model",body);
-    await refreshModelSettings();
+    await settingsRequest("/settings/model",body);
     SET.modelFormOpen=false; SET.modelEditing=null;
-    renderModelsPane();
+    await refreshModelSettings();
   }catch(e){ err.textContent=e.message||"保存失败"; }
   finally{ btn.disabled=false; }
 }
@@ -617,10 +636,9 @@ async function saveProviderForm(){
   const body={action:"add", name, base_url, model, api_key:$("#pvKey").value.trim(), label:$("#pvLabel").value.trim(), vision:($("#pvVision")&&$("#pvVision").checked)?"1":"", mgmt_key:$("#pvMgmt")?$("#pvMgmt").value.trim():""};
   const btn=$("#pvSave"); btn.disabled=true;
   try{
-    await modelSettingsRequest("/settings/provider",body);
-    await refreshModelSettings();
+    await settingsRequest("/settings/provider",body);
     SET.providerFormOpen=false; SET.providerEditing=null;
-    renderModelsPane();
+    await refreshModelSettings();
   }catch(e){ err.textContent=e.message||"保存失败"; }
   finally{ btn.disabled=false; }
 }
@@ -667,7 +685,7 @@ function bindSkillPane(){
   $("#skReset").onclick=async()=>{
     const path=SET.skScope==="coding"?"/settings/skills/coding/reset":"/settings/skills/reset";
     await api(path,{method:"POST"});
-    const r=await api("/settings"); SET.data=await r.json(); renderSkillPane();
+    await refreshSetSection("skill");
   };
   $("#setPane").querySelectorAll("[data-sken]").forEach(inp=>{
     inp.onchange=async()=>{
@@ -677,7 +695,7 @@ function bindSkillPane(){
       SET.data.skills.mode=d.mode||SET.data.skills.mode;
       SET.data.skills.coding_mode=d.coding_mode||SET.data.skills.coding_mode;
       const it=SET.data.skills.items.find(x=>x.name===name); if(it)it[scope==="coding"?"coding_enabled":"enabled"]=on;
-      renderSkillPane();
+      if(setTabActive("skill")) renderSkillPane();
     };
   });
   $("#setPane").querySelectorAll("[data-skhide]").forEach(b=>{
@@ -685,7 +703,7 @@ function bindSkillPane(){
       const name=b.dataset.skhide;
       const it=SET.data.skills.items.find(x=>x.name===name); const nv=!(it&&it.hidden);
       await api("/settings/skill",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name,hidden:nv})});
-      if(it)it.hidden=nv; renderSkillPane();
+      if(it)it.hidden=nv; if(setTabActive("skill")) renderSkillPane();
     };
   });
 }
@@ -693,10 +711,6 @@ function bindSkillPane(){
 // ── 记忆 / 人设 文件 ───────────────────────────────────────────────────────
 function renderFileList(group){
   const files=(SET.data.files||[]).filter(f=>f.group===group);
-  if(group==="agents"){
-    // 人设只有一个文件,直接进编辑器
-    const f=files[0]; if(f){ openFileEditor(f.rel, "agents"); return; }
-  }
   let h;
   if(group==="memory"){
     h='<h3>'+ic("book")+'长期记忆</h3>'+
@@ -726,10 +740,15 @@ function renderFileList(group){
 }
 async function openFileEditor(rel, group, isNew){
   $("#setPane").innerHTML='<div class="setload">加载中…</div>';
+  const version=++setPaneVersion;
   let content="";
   if(!isNew){
-    try{ const r=await api("/file/read?rel="+encodeURIComponent(rel)); content=(await r.json()).content||""; }
-    catch(e){ $("#setPane").innerHTML='<div class="setempty">读取失败</div>'; return; }
+    try{ content=(await settingsRequest("/file/read?rel="+encodeURIComponent(rel))).content; }
+    catch(e){
+      if(version===setPaneVersion) $("#setPane").innerHTML='<div class="setempty">读取失败</div>';
+      return;
+    }
+    if(version!==setPaneVersion) return;
   }
   const backable = group==="memory";
   $("#setPane").innerHTML=
@@ -743,15 +762,15 @@ async function openFileEditor(rel, group, isNew){
         '<button class="btn primary sm" id="feSave">'+ic("save")+' 保存</button></div>'+
     '</div>';
   $("#feText").value=content;
-  const back=$("#feBack"); if(back) back.onclick=()=>renderFileList(group);
+  const back=$("#feBack"); if(back) back.onclick=()=>renderSetTab();
   $("#feSave").onclick=async()=>{
     const stat=$("#feStat"); stat.className="festat"; stat.textContent="保存中…";
     const r=await api("/file/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rel, content:$("#feText").value})});
     const d=await r.json();
     if(d.error){ stat.textContent="失败:"+d.error; return; }
     stat.className="festat ok"; stat.textContent="已保存 ✓";
-    // 刷新文件列表(新建的文件要标记为已存在)
-    try{ const rr=await api("/settings"); SET.data=await rr.json(); }catch(e){}
+    // 返回列表时才重读，新文件不会丢，也不打断当前编辑器。
+    if(group==="memory") setSections.delete("memory");
   };
 }
 

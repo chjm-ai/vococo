@@ -628,21 +628,43 @@ function updateEmpty(){
     renderEmptyRecent();
   }
 }
-let homeConvsRequest = null;
-function loadHomeConvs(){
-  if(homeConvsRequest) return;
-  const version=S.homeConvsVersion;
-  homeConvsRequest=(async()=>{
-    try{
-      const r=await api("/conversations");
-      if(!r.ok) return;
-      const d=await r.json();
-      if(version===S.homeConvsVersion && S.convFilter!=="all") S.homeConvs=d.conversations;
-      homeConvsRequest=null;
-      if($("#empty").style.display==="flex") renderEmptyRecent();
-    }catch(e){}  // 离线时保留当前可用列表，下次进入欢迎屏再重试
-    finally{ homeConvsRequest=null; }
-  })();
+const homeRecentPages=new Map();
+let homeRecentVersion, homeRecentToken;
+function loadHomeConvs(owner=agentForConv(S.conv)){
+  const version=S.homeConvsVersion, token=S.token, filter=S.convFilter, agent=owner?.id||"";
+  if(version!==homeRecentVersion || token!==homeRecentToken){
+    homeRecentPages.clear(); homeRecentVersion=version; homeRecentToken=token;
+  }
+  const key=JSON.stringify([agent,filter]);
+  let page=homeRecentPages.get(key);
+  if(!page){
+    page={rows:null}; homeRecentPages.set(key,page);
+    const head=S.sidebarPages?.conversations?.head;
+    // 只有旧版全量响应或明确到末页的 all 首屏才无需补读。
+    if(filter==="all" && S.homeConvs===S.convs && (!head || (head.filter==="all" && !head.has_more))){
+      page.rows=S.convs;
+    }else{
+      // 欢迎屏仍跨归档状态；先按 Agent/最近筛选再截页，多取一行供排除当前会话。
+      const q=new URLSearchParams({limit:"16",scope:"recent",show_main:"1",summary:"0"});
+      if(agent) q.set("agent_id",agent);
+      page.request=(async()=>{
+        try{
+          const r=await api("/conversations?"+q); if(!r.ok) throw Error(r.status);
+          const d=await r.json();
+          if(version!==S.homeConvsVersion || token!==S.token || homeRecentPages.get(key)!==page) return;
+          page.rows=d.conversations;
+          if($("#empty").style.display==="flex" && filter===S.convFilter && agent===(agentForConv(S.conv)?.id||"")) renderEmptyRecent();
+        }catch(e){ if(homeRecentPages.get(key)===page) homeRecentPages.delete(key); } // 下次渲染重试
+      })();
+    }
+  }
+  if(S.homeConvs!==page.rows){
+    // 从全局最近列表打开页外会话时，换到 Agent 列表不能丢掉当前会话的归属。
+    const active=S.homeConvs?.find(c=>c.conv===S.conv);
+    S.homeConvs=page.rows;
+    if(active && !findConv(S.conv)) S.searchConvs.push(active);
+  }
+  return page.request;
 }
 function renderEmptyRecent(){
   const recent = $("#homeRecent");
@@ -650,7 +672,7 @@ function renderEmptyRecent(){
   // 收集所有会话(含语音任务),排除当前正打开的这个(避免"最近对话"里出现指向自己的空新任务)。
   // Agent 名下的会话只列这个 Agent 自己的(主会话 + 子会话),不混别的 Agent
   const ag = typeof agentForConv==="function" ? agentForConv(S.conv) : null;
-  if(S.homeConvs===null && S.convFilter!=="all") loadHomeConvs();
+  loadHomeConvs(ag);
   const convs=new Map((S.homeConvs||[]).map(c=>[c.conv,c]));
   for(const c of S.convs) convs.set(c.conv,c);
   const items = [];
@@ -1698,14 +1720,11 @@ async function toggleArchive(conv){
       const j2=await r2.json().catch(()=>({}));
       if(!r2.ok || !j2.ok) return;
       c.archived=true; renderConvs();
-      if(next && c.pinned) pinConv(conv, false);
-      return;
-    }
+    }else if(!r.ok || !j.ok){ c.archived=!next; renderConvs(); return; }
   }catch(err){ c.archived=!next; renderConvs(); return; }
-  // 从历史搜索打开的归档会话不在当前「工作中」筛选数据里；取消归档成功后需重拉，
-  // 才能把它并入 S.convs 并立即显示在侧边栏。
-  if(!next) await loadConvs();
-  if(next && c.pinned) pinConv(conv, false);   // 归档的会话不该再占着置顶分组,顺手取消置顶
+  // 两种方向都会改变分组计数和游标；按写入的真实归属标脏，在途读完再校准。
+  if(next && c.pinned) await pinConv(conv,false,c);
+  else await refreshEventSidebar(c);
 }
 // worktree 未提交内容摘要文案:未提交改动/未跟踪文件/未合并提交,全空给兜底文案。
 function dirtyBits(d){
@@ -2122,6 +2141,7 @@ function snapshotCurrentStream(){
 
 async function openConv(conv, silentGroup, inCall=false){
   const openSeq=++_convOpenSeq;
+  cancelHistoryPrefetch();
   // 在读取磁盘缓存之前取消旧请求,包括切到本地草稿和重复打开同一会话。
   if(S.histAbort) S.histAbort.abort();
   S.histAbort=null; S.histLoading=conv && !isDraftConv(conv) ? conv : null;
@@ -2146,19 +2166,7 @@ async function openConv(conv, silentGroup, inCall=false){
   if(typeof restoreComposerState==="function") restoreComposerState(conv);
   // 文档预览面板同样按会话独立:目标会话之前打开过就重新渲染,没有就保持上面已隐藏的状态
   if(S.docPreview[conv] && typeof openDocPreview==="function") openDocPreview(S.docPreview[conv]);
-  // 用户已打开该会话,清零未读标记;本地缓存也同步清,避免重绘闪烁。语音任务/定时
-  // 任务的行对象不在 S.convs 里(那是 /conversations 拉的),还得去各自的侧栏缓存
-  // 里找——否则只清了 S.pendingReview 这半份缓存,行对象自己的 pending_review 字段
-  // 仍是 true,渲染时 "t.pending_review || S.pendingReview[t.conv]" 这个 || 判断
-  // 依然为真,灰点点了不消失,得等下次 loadVoiceSidebar()/loadCronJobs() 重拉才会清。
-  if(!isDraftConv(conv)){
-    S.pendingReview[conv]=false;
-    const citem=S.convs.find(x=>x.conv===conv)
-      || (S.voiceSidebar.tasks||[]).find(x=>x.conv===conv)
-      || (S.cronJobs||[]).find(x=>x.conv===conv);
-    if(citem) citem.pending_review=false;
-    api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv:conv})}).catch(()=>{});
-  }
+  if(!isDraftConv(conv)) markOpenedSidebarRead(conv);
   // 搜索结果可能因当前筛选不在 S.convs 里;findConv 还会回查搜索缓存,保证标题和菜单
   // 跟内容历史一起切换。语音主会话不在 tasks 数组,单独接上。
   const c=(S.voiceSidebar.main && S.voiceSidebar.main.conv===conv ? S.voiceSidebar.main : null)
@@ -2214,6 +2222,7 @@ async function openConv(conv, silentGroup, inCall=false){
     const ctl=new AbortController(); S.histAbort=ctl;
     const owns=()=>S.conv===conv && openSeq===_convOpenSeq;
     S.histLoading=conv;
+    if(S.es?.readyState!==1) S.historyBeforeSSE=conv;
     try{
       const r=await api("/history?conv="+encodeURIComponent(conv),{signal:ctl.signal}); const d=await r.json();
       if(!owns()) return;  // 连点同会话锚点也只接受最新一次
@@ -2299,8 +2308,7 @@ async function reloadHistory(force){
       markLive();
       finalizeStream();
       staleRow.remove();
-      loadConvs();
-      if(isTaskConv(conv) || String(conv).startsWith("session:")){ loadVoiceSidebar(); loadCronSidebar(); }
+      refreshEventSidebar({conv});
     }
     const state=S.histPaging[conv]||(S.histPaging[conv]={loading:false,hasMore:true});
     const turns=mergeLatestHistory(S.histCache[conv], d.turns);
@@ -2367,9 +2375,10 @@ function smHl(text, q){
 // 正文命中的结果:打开后顺手拉起会话内查找,预填同一个词并定位到最近一处命中(find.js)
 async function openSearchResult(r, q){
   if(!r || !r.conv) return;
-  if(!findConv(r.conv)){
+  if(!sidebarListRow(r.conv)){
+    S.searchConvs=S.searchConvs.filter(c=>c.conv!==r.conv);
     S.searchConvs.push({
-      conv:r.conv, title:r.title||"新任务", archived:!!r.archived,
+      ...r, conv:r.conv, title:r.title||"新任务", archived:!!r.archived,
       last_ts:r.last_ts||null, turns:r.last_ts ? 1 : 0,
       relation:r.relation, parent_session_key:r.parent_session_key,
     });

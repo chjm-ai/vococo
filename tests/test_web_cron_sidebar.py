@@ -34,6 +34,7 @@ def cron_web_app(isolated, monkeypatch):
     app.add_routes(
         [
             web.get("/cron/sidebar", adapter._handle_cron_sidebar),
+            web.get("/cron/jobs/detail", adapter._handle_cron_job_detail),
             web.post("/conv/read", adapter._handle_conv_read),
             web.post("/conv/pin", adapter._handle_conv_pin),
             web.post("/cron/jobs/create", adapter._handle_cron_create),
@@ -213,6 +214,47 @@ async def test_sidebar_reports_pending_review_after_run(cron_web_app):
         resp = await client.get("/cron/sidebar")
         row = (await resp.json())["jobs"][0]
         assert row["pending_review"] is True
+
+
+@pytest.mark.anyio
+async def test_summary_omits_edit_config_but_detail_and_legacy_keep_it(cron_web_app):
+    payload = {"name": "巡检", "prompt": "任务说明" * 2000, "mode": "script",
+               "command": "python3 check.py", "summarize_prompt": "异常时总结",
+               "model": "test-model", "schedule": {"kind": "webhook"},
+               "target": {"platform": "web", "chat_id": "test"}}
+    async with TestClient(TestServer(cron_web_app)) as client:
+        job = (await (await client.post("/cron/jobs/create", json=payload)).json())["job"]
+        session_store.set_pending_review(job["conv"], True)
+        legacy_resp = await client.get("/cron/sidebar")
+        summary_resp = await client.get("/cron/sidebar?summary=1")
+        legacy, summary = [(await resp.json())["jobs"][0] for resp in (legacy_resp, summary_resp)]
+        edit_keys = {"prompt", "summarize_prompt", "command", "cwd", "target", "mode", "schedule"}
+        assert edit_keys.isdisjoint(summary)
+        assert summary == {k: v for k, v in legacy.items() if k not in edit_keys}
+        assert summary["pending_review"] and summary["model"] == "test-model"
+        assert summary["schedule_desc"] == "Webhook 触发"
+        assert job["schedule"]["secret"] not in await summary_resp.text()
+        assert len(await summary_resp.read()) < len(await legacy_resp.read()) // 5
+
+        resp = await client.get("/cron/jobs/detail", params={"id": job["id"]})
+        detail = (await resp.json())["job"]
+        assert detail["job_id"] == job["id"] and detail["conv"] == job["conv"]
+        assert {k: detail[k] for k in edit_keys} == {k: legacy[k] for k in edit_keys}
+        assert detail["schedule"]["secret"] == job["schedule"]["secret"]
+
+
+@pytest.mark.anyio
+async def test_job_detail_readonly_exact_id_and_auth(cron_web_app, monkeypatch):
+    raw = '[{"id":"old","name":"旧任务","prompt":"原文","schedule":{"kind":"once"}}]'
+    config.CRON_JOBS_PATH.write_text(raw, encoding="utf8")
+    async with TestClient(TestServer(cron_web_app)) as client:
+        assert (await client.get("/cron/jobs/detail")).status == 400
+        assert (await client.get("/cron/jobs/detail", params={"id": "旧任务"})).status == 404
+        detail = (await (await client.get("/cron/jobs/detail?id=old")).json())["job"]
+        assert detail["conv"] == "task:old" and detail["prompt"] == "原文"
+        assert config.CRON_JOBS_PATH.read_text(encoding="utf8") == raw
+        monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "test-token")
+        assert (await client.get("/cron/jobs/detail?id=old")).status == 401
 
 
 @pytest.mark.anyio

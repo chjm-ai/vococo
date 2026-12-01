@@ -27,7 +27,7 @@ async function runRealLoading(){
     });
     await page.goto(origin);await page.fill('#pw',token);await page.click('#loginBtn');
     await page.waitForFunction(()=>!$('#app').hidden);
-    await page.evaluate(()=>openLibrary());
+    await page.evaluate(()=>vococoLazy.run('library',()=>openLibrary()));
     await page.waitForFunction(()=>!LIB.loading&&LIB.items.length===60);
     await page.waitForFunction(()=>$('#libraryWorks img')?.src.startsWith('blob:'));
     const settle=async()=>{
