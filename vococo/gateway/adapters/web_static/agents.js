@@ -123,7 +123,7 @@ function agentKey(a){ return "agent:"+a.id; }
 const AGENT_CONV_SHOW_MAX = 4;
 function renderAgentsTab(box, inCall){
   if(!S.agents.length){ box.append(sideTabEmpty("加载中…")); return; }
-  for(const a of S.agents) renderAgentGroup(box, a, inCall);
+  withConvLookupIndex(()=>{ for(const a of S.agents) renderAgentGroup(box, a, inCall); });
   const add=el("div","projgrp projadd"); add.textContent="＋ 新建 Agent…"; add.onclick=openAgentModal; box.append(add);
 }
 function renderAgentGroup(box, a, inCall){
