@@ -148,7 +148,8 @@ async def test_web_dispatch_closes_turn_and_reports_to_source(dispatch_env, monk
             assert resp.ok, await resp.text()
             await asyncio.wait_for(runner._handle(adapter, await anext(adapter.receive())), 3)
             await asyncio.wait_for(worker_started.wait(), 3)
-            assert calls == [tool] and len(titles) == 1 and titles[0][0] == conv
+            assert calls == [tool]
+            assert [chat for chat, _ in titles] == ([conv] if mode == "continue" else [])
             rows = await (await client.get("/tasks", params={"session_key": conv})).json()
             row, = rows
             task_id = row["id"]
@@ -226,19 +227,21 @@ async def test_scoped_dispatch_denial_and_task_ownership(dispatch_env, monkeypat
         async with mounted(source) as (server, state):
             forged = await rpc(client, server, "vococo_create_task", {**DISPATCH, "source_session_key": "session:fake"})
             assert forged["isError"]
-            answers.append("拒绝")
-            assert (await rpc(client, server, "vococo_create_task", DISPATCH))["isError"]
             assert not state.accepted.is_set() and not tasks.list_queued()
         async with mounted(source) as (server, state):
-            answers.append("允许一次")
             assert not (await rpc(client, server, "vococo_create_task", DISPATCH))["isError"]
             task_id = state.task["id"]
             assert (await rpc(client, server, "vococo_get_task", {"id": task_id}))["isError"]
         async with mounted(source) as (server, _):
             assert not (await rpc(client, server, "vococo_get_task", {"id": task_id}))["isError"]
+            answers.append("拒绝")
+            assert (await rpc(client, server, "vococo_cancel_task", {"id": task_id}))["isError"]
+            assert tasks.get(task_id)["status"] == "queued"
+            retry = await rpc(client, server, "vococo_create_task", {**DISPATCH, "idempotency_key": "new-after-denial"})
+            assert retry["isError"] and "不能改派" in retry["content"][0]["text"]
+            assert len(tasks.list_queued()) == 1
         async with mounted("session:second-agy") as (server, state):
             assert (await rpc(client, server, "vococo_get_task", {"id": task_id}))["isError"]
-            answers.append("允许一次")
             assert not (await rpc(client, server, "vococo_create_task", DISPATCH))["isError"]
             assert state.task["id"] != task_id
         auth = {"Authorization": "Bearer test-bridge-" + "x" * 32}

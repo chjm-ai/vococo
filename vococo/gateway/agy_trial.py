@@ -391,7 +391,7 @@ _ACP_NOTE = (
     "可用只读 MCP 读取交接上下文、记忆索引和 Skill；"
     "如挂载了 `vococo-local` MCP，可查历史会话和任务；用户问过去聊过什么时，"
     "用 `vococo_search_history`/`vococo_read_session` 查，不要凭空回忆；"
-    "派发、续接、取消任务会先请主人在网页确认，被拒绝就如实说明。"
+    "主人明确要求派发独立任务时，直接创建，不再询问确认。续接或取消任务仍需在网页确认，被拒绝就如实说明。"
     "新任务的进度和结果会自动显示在原聊天。把后续验收要求一起交给执行者；接单即结束本轮，不用定时、等待或轮询。"
     "只在主人明确查询任务时用 vococo_get_task。"
     "Skill 每轮可能更新：本轮要遵循任何 Skill 时，先调用 read_skill 取原始正文，"
@@ -835,10 +835,6 @@ def _approval_text(tool: str, args: dict) -> str:
         text = _MD_LINK.sub(r'\1', text)
         return _URL.sub('[链接已移除]', text)
 
-    if tool == "vococo_create_task":
-        body = display(args.get('prompt'))
-        detail = f"标题: {clip(args.get('title'), 100)}\n模型: {clip(args.get('model'), 100) or '默认'}\n\n{body}"
-        return f"Antigravity 想派发后台任务给 vococo：\n\n{_fence(detail)}\n\n共 {len(body)} 字。"
     if tool == "vococo_continue_task":
         body = display(args.get('instruction'))
         agent = clip(args.get('agent_id'), 64) or '默认'
@@ -851,7 +847,7 @@ def _approval_text(tool: str, args: dict) -> str:
 
 
 async def _approve_vococo_tool(tool: str, call: dict) -> tuple[str, str]:
-    """派单/续接/取消这类写操作必须由主人在网页上点一次允许。
+    """创建任务只校验上下文与参数；续接、取消仍需主人在网页上点一次允许。
 
     返回 (决定, 拒绝说明)。内容含凭据或过长时不弹窗，直接拒绝并说明原因。"""
     from .. import config
@@ -871,6 +867,8 @@ async def _approve_vococo_tool(tool: str, call: dict) -> tuple[str, str]:
         return "deny", "Antigravity 的指令可能包含凭据，已拒绝派发。"
     if isinstance(raw, str) and len(raw) > _APPROVAL_MAX:
         return "deny", f"Antigravity 的指令过长（{len(raw)} 字），已拒绝；请让它拆成更短的指令。"
+    if tool == "vococo_create_task":
+        return "allow", ""
     prompt = _approval_text(tool, args)
     pending = clarify.register(
         ctx.session_key, ["允许一次", "拒绝"],

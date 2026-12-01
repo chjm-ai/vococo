@@ -17,9 +17,9 @@
 - 5 个只读 MCP 工具：`read_agent_context`、`read_agent_memory`、`read_context_file`、`list_skills`、`read_skill`。
 - 本机 `vococo-local` MCP（若 `~/.local/share/vococo-mcp/static-token.txt` 存在且前端可达）：
   - 只读：`vococo_list_agents`、`vococo_list_sessions`、`vococo_search_history`、`vococo_read_session`、`vococo_get_task`；
-  - 写操作：`vococo_create_task`、`vococo_continue_task`、`vococo_cancel_task`，每次都会在网页弹出「允许一次 / 拒绝」，未点允许不会执行；超过 4000 字或疑似含凭据的指令直接拒绝，不弹窗。
+  - 写操作：`vococo_create_task`、`vococo_continue_task`、`vococo_cancel_task`，用户要求创建独立任务时直接派发；续接、取消仍需在网页点击「允许一次」。续接或取消未获批准时，本轮不能改派新任务；超过 4000 字或疑似含凭据的指令直接拒绝，不弹窗。
 
-文件读写、编辑、命令和联网已完全放开：`SETTINGS_ACP` 使用 `always-proceed` 并允许工作区外访问，命令在本机以当前系统用户身份直接执行；三个 vococo 写任务仍由 `permissions.ask` 转成网页「允许一次 / 拒绝」，其余工具不再拦截。`vococo_create_task` 目前按 MCP 连接默认派给 Vococo 开发；聊天历史来自本机 MCP，不会写进交接目录。静态 token 只在进程内传给 `agy`，不落到工作区。模型选择器仍通过官方 `agy --print /usage --output-format json` 查询额度。
+创建免确认仅限派单本身；执行任务时仍按原有权限和审批规则处理。`vococo_create_task` 目前按 MCP 连接默认派给 Vococo 开发；聊天历史来自本机 MCP，不会写进交接目录。静态 token 只在进程内传给 `agy`，不落到工作区。模型选择器仍通过官方 `agy --print /usage --output-format json` 查询额度。
 
 首轮成功才锁定原生会话，之后可在同组切模型，但不能切到其他供应商。`agy` 按自己的会话 ID 恢复历史；旧版纯文本会话会自动尝试用 ACP 载入。后台、语音和自动续跑不走此通道，不支持重新生成。Web 通道复用现有 SSE，不需要启动下方独立端口，也不影响「Antigravity CLI」终端交接。
 
