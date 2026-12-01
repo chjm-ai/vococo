@@ -520,13 +520,14 @@ def test_guard_hook_denies_write_outside_worktree(tmp_path):
             {"tool_name": "Edit", "tool_input": {"file_path": str(wt / "a.py")}},
             None, {},
         ))
-        assert out2 == {}
+        # 目录名像工作树，但没有会话登记及真实 Git 工作树。
+        assert "仓库写入门槛" in out2["hookSpecificOutput"]["permissionDecisionReason"]
     finally:
         danger.reset_cwd(tok)
 
 
-def test_guard_hook_fallback_session_can_write_repo(tmp_path):
-    # 回退会话:worktree 建失败 → cwd==主仓库根,写项目文件不该被 worktree 防线误伤
+def test_guard_hook_fallback_session_cannot_write_source(tmp_path):
+    # 未成功准备工作树，不允许以原目录作为源码写入的后备位置。
     from vococo.tools import danger
 
     repo = tmp_path / "repo"
@@ -537,7 +538,7 @@ def test_guard_hook_fallback_session_can_write_repo(tmp_path):
             {"tool_name": "Edit", "tool_input": {"file_path": str(repo / "core.py")}},
             None, {},
         ))
-        assert out == {}
+        assert "仓库写入门槛" in out["hookSpecificOutput"]["permissionDecisionReason"]
     finally:
         danger.reset_cwd(tok)
 

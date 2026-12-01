@@ -80,7 +80,7 @@ async def prepare_repository(args: dict) -> dict:
     from ..memory import chats
     from ..core import worktree
 
-    key = danger.current_session_key()
+    key = danger.repository_session_key()
     if chats.mode(key) == "chat":
         return {**_ok("聊天模式不修改代码、不创建分支。请创建新任务执行。"), "isError": True}
     source = (args.get("path") or "").strip()

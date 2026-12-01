@@ -79,7 +79,7 @@ def test_external_write_allowed_after_approval(business, monkeypatch, guard, gat
     approve = AsyncMock(return_value=True)
     monkeypatch.setattr(danger, "_ask_approval", approve)
     for path in (
-        policy.workspace.parent / "source.py",
+        policy.workspace.parent / "notes.md",
         policy.workspace.with_name("workspace-other") / "file.md",
         config.OBSIDIAN_VAULT_DIR / "other.md",
         policy.writable_roots[2].parent / "another-agent" / "file.md",
@@ -103,7 +103,7 @@ def test_external_write_uses_approval_and_resolves_symlinks(business, monkeypatc
         assert_denied(call("Write", path), "未批准")
     assert approve.await_count == 3
     approve.return_value = True
-    assert call("Write", "../outside/source.py") == {}
+    assert_denied(call("Write", "../outside/source.py"), "仓库写入门槛")
     alias = outside / "output-link"
     alias.symlink_to(policy.output_dir, target_is_directory=True)
     assert call("Write", alias / "file.md") == {}

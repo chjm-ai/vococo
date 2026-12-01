@@ -80,7 +80,8 @@ async def test_stream_uses_workspace_but_loads_output_rules(isolated, monkeypatc
     assert "所有 Agent 均可编写和修改代码" in options.system_prompt["append"]
     if with_repository:
         copy = policy.repositories[0].checkout
-        assert (copy / ".git").is_file()
+        # 保存报告不是编码任务：提示可以列出候选库，但不得提前创建工作树。
+        assert not copy.exists()
         assert str(copy) in options.system_prompt["append"]
     serialized = json.loads(SubprocessCLITransport(prompt="test", options=options)._build_settings_value())
     assert serialized["sandbox"] == options.sandbox
