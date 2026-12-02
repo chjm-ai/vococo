@@ -65,6 +65,19 @@ def _literal(base: Path, value: str) -> Path:
     return (base / os.path.expanduser(value)).resolve()
 
 
+def is_setup_denial(message: str) -> bool:
+    return message.endswith(_GUIDANCE)
+
+
+def is_prepared_write(key: str, raw: str, cwd: str | None) -> bool:
+    return bool(raw and _prepared(key, _literal(Path(cwd or '/'), raw)))
+
+
+def repository_for_location(raw: str, cwd: str) -> str | None:
+    root = _git_root(_literal(Path(cwd), raw)) if raw else None
+    return str(root) if root else None
+
+
 def _project_dir(p: Path) -> bool:
     if not p.is_dir():
         return False
@@ -113,7 +126,7 @@ def _shell_targets(words: list[str], base: Path):
             yield from (str(dest / Path(src).name) for src in args[:-1])
 
 
-def _command_reason(words: list[str], base: Path, key: str) -> str | None:
+def _command_reason(words: list[str], base: Path, key: str, *, native: bool = False) -> str | None:
     name = os.path.basename(words[0])
     args = _operands(words)
     if name == 'git' and 'clone' in args:
@@ -136,12 +149,13 @@ def _command_reason(words: list[str], base: Path, key: str) -> str | None:
         target = _literal(base, raw)
         app_html = target.suffix.lower() in ('.html', '.htm') and (
             _application_html(target, {}) or any('<script' in w.lower() for w in words))
-        if (_source(Path(raw)) or _source(target) or app_html) and not _prepared(key, target):
+        if (_source(Path(raw)) or _source(target) or app_html
+                or (native and _git_root(target) is not None)) and not _prepared(key, target):
             return f'仓库写入门槛：{target}。' + _GUIDANCE
     return None
 
 
-def _shell_reason(command: str, cwd: str | None, key: str) -> str | None:
+def _shell_reason(command: str, cwd: str | None, key: str, *, native: bool = False) -> str | None:
     from .danger import _strip_inert_text, _unwrap_command
 
     if not (_SHELL_WRITERS.search(command) or _INLINE_WRITES.search(command)):
@@ -156,7 +170,7 @@ def _shell_reason(command: str, cwd: str | None, key: str) -> str | None:
             words = _unwrap_command(stage) or stage
             if os.path.basename(words[0]) == 'cd' and len(words) >= 2:
                 base = _literal(base, words[-1])
-            elif blocked := _command_reason(words, base, key):
+            elif blocked := _command_reason(words, base, key, native=native):
                 return blocked
     except ValueError:
         # 无法解释的引号不能作为已核实写入目标；普通只读 heredoc 仍可运行。
@@ -207,14 +221,16 @@ def _native_html_delivery(raw: str, target: Path, cwd: str | None, workspace: st
 def reason(tool: str, args: dict, cwd: str | None, key: str,
            *, native_workspace: str | None = None) -> str | None:
     if tool == 'Bash':
-        return _shell_reason(args.get('command') or '', cwd, key)
+        return _shell_reason(args.get('command') or '', cwd, key, native=bool(native_workspace))
     raw = args.get('file_path') or args.get('notebook_path')
     if not raw:
         return None
     target = _literal(Path(cwd or '/'), raw)
-    if not (_source(Path(raw)) or _source(target) or _application_html(target, args)):
+    native_file = bool(native_workspace and tool in ('Write', 'Edit'))
+    if native_file and _native_html_delivery(raw, target, cwd, native_workspace):
         return None
-    if native_workspace and tool in ('Write', 'Edit') and _native_html_delivery(raw, target, cwd, native_workspace):
+    if not (_source(Path(raw)) or _source(target) or _application_html(target, args)
+            or (native_file and _git_root(target) is not None)):
         return None
     if (not cwd and not Path(raw).is_absolute()) or not _prepared(key, target):
         return f'仓库写入门槛：{target} 不在本会话已准备的仓库内。' + _GUIDANCE

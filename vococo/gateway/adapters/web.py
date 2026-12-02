@@ -1546,9 +1546,11 @@ class WebAdapter:
             )
         )
 
-    async def inject(self, conv: str, text: str, *, source_access: dict | None = None) -> None:
-        """服务端续聊入口；任务回传必须把来源权限传到实际执行轮。"""
-        await self._ingest(conv, text, source_access=source_access)
+    async def inject(self, conv: str, text: str, *, source_access: dict | None = None,
+                     agy_trial_model: str = "") -> None:
+        """服务端续聊入口；只有真实网页仓库卡补答才带原生模型标记。"""
+        await self._ingest(conv, text, source_access=source_access,
+                           agy_trial_model=agy_trial_model if not source_access else "")
 
     def inject_by_key(self, session_key: str, text: str, *, source_access: dict | None = None) -> None:
         """按完整 session_key 投递到该会话的收件箱(不补标题、不猜 conv)。

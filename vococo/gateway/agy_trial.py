@@ -973,12 +973,13 @@ async def _approve_native_tool(name, call, cwd, key):
     args = _agy_tool_input("run_command" if name == "command" else name, raw)
     if not args.get("command" if sdk_name == "Bash" else "file_path"):
         return "deny", "vococo 未收到可校验的命令或文件路径。"
-    workdir = raw.get("Cwd") or raw.get("WorkingDirectory") or raw.get("working_directory")
+    # ACP 文件工具的相对路径以实际会话 cwd 为准，只有终端工具有独立的工作目录。
+    workdir = (raw.get("Cwd") or raw.get("WorkingDirectory") or raw.get("working_directory")) if sdk_name == "Bash" else None
     tokens = danger.set_cwd(workdir if isinstance(workdir, str) and os.path.isabs(workdir) else cwd,
                             project_root=config.project_root_for(key))
     try:
         rc = await danger.pretool_guard_hook({"tool_name": sdk_name, "tool_input": args}, "", None,
-                                             native_workspace=cwd if sdk_name != "Bash" else None)
+                                             native_workspace=cwd)
         decision = rc.get("hookSpecificOutput", {})
         if decision.get("permissionDecision") == "deny":
             return "deny", decision.get("permissionDecisionReason") or "vococo 未放行这次操作。"
@@ -1002,8 +1003,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     )
     from ..core.prompt import load_reply_preferences
     from ..memory import agents, session_store
-    from ..tools import danger
-    from . import agy_acp, agy_handoff, agy_tools
+    from ..tools import danger, repository_gate
+    from . import agy_acp, agy_handoff, agy_repository, agy_tools
 
     chunks = []
     has_tool_results = has_tool_started = False
@@ -1020,6 +1021,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
         _active_trials.add(task)
         _native_pending.add(key)
         stack = AsyncExitStack()
+        repository_setup = agy_repository.Setup()
         try:
             spec = await native_spec()
             hit = resolve_native_choice(spec, model)
@@ -1081,7 +1083,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 reported = agy_handoff.record_external_mcp(Path(cwd), meta, discovery)
                 log.info("AGY 外部 MCP 发现结果: turn_id=%s status=%s", turn_id, reported)
             extra_servers = [brain_server, *external] if brain_server else external.copy()
-            builtin_server = await stack.enter_async_context(agy_tools.mount(key, turn_id, cwd))
+            builtin_server = await stack.enter_async_context(
+                agy_tools.mount(key, turn_id, cwd, repository_setup=repository_setup))
             if builtin_server:
                 extra_servers.append(builtin_server)
             allowed_tools = agy_acp._tool_names(agy_tools.BRAIN_NAME, set(brain_tools) - brain_blocked) if brain_server else set()
@@ -1106,12 +1109,16 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     if decision != "allow":
                         denied_tools.add(name)
                         native_denied_note = "Antigravity 的命令或写入未获批准，已跳过。"
+                        is_write = name in ("write_file", "edit_file")
+                        raw = call.get("rawInput") or call.get("args")
+                        path = _agy_tool_path(raw) if is_write and isinstance(raw, dict) else ""
+                        if repository_gate.is_setup_denial(reason):
+                            source = await asyncio.to_thread(repository_gate.repository_for_location, path, cwd)
+                            repository_setup.targets.add(source)
                         tid = call.get("toolCallId")
                         if isinstance(tid, str) and tid:
                             native_denials[tid] = danger.redact_secrets(reason)
-                            if name in ("write_file", "edit_file"):
-                                raw = call.get("rawInput") or call.get("args")
-                                path = _agy_tool_path(raw) if isinstance(raw, dict) else ""
+                            if is_write:
                                 failed_writes.add(write_target(path, tid))
                     return decision
                 # 未在本轮挂载/允许的同名工具不能退回到共享 MCP。
@@ -1136,8 +1143,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             tools_note = ("\n本轮可通过 `vococo-web` 工具访问作品库、工作台、飞书和定时任务；"
                           "`show_html` 只展示预览。用户明确要求公开发布时才调用 `publish_website`，"
                           "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
-                          "以工具实际清单及审批回执为准。修改 Git 仓库前使用 prepare_repository 取得会话副本，"
-                          "只在它返回的副本路径修改。" if builtin_server else "")
+                          "以工具实际清单及审批回执为准。" if builtin_server else "")
+            if builtin_server and not agy_tools._denied("prepare_repository", denied):
+                tools_note += await asyncio.to_thread(agy_repository.prompt_for_session, key)
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"
                                "已挂载的工具按实际清单调用；已配置但启动或发现失败的不应解释为没有配置。")
@@ -1253,7 +1261,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 # 真实 agy 在用户拒绝写工具后可能直接 end_turn 且不产出正文；
                 # 这不是模型故障，给一条明确回执，并视为本轮没有成功执行。
                 has_text = bool("".join(chunks).strip())
-                denied_only = not has_text and bool(denied_tools or receipt.denied_note)
+                denied_only = not has_text and bool(denied_tools or receipt.denied_note or repository_setup.blocked)
                 for tid, (display, _) in write_targets.items():
                     if reason := native_denials.get(tid):
                         yield ToolFinished(display, False, reason[:120], tid, reason[:_TOOL_DETAIL_MAX])
@@ -1262,7 +1270,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     note = f"{prefix}本轮有 {len(failed_writes)} 个文件写入未成功，详情见工具卡片。"
                     chunks.append(note)
                     yield TextDelta(note)
-                elif denied_only:
+                elif denied_only and not repository_setup.blocked:
                     chunks.append(receipt.denied_note or native_denied_note or "已拒绝 Antigravity 的写操作，本轮未执行。")
                 if not has_text and not denied_only:
                     raise UpstreamError("agy_no_result")
@@ -1303,6 +1311,10 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             finally:
                 _native_pending.discard(key)
                 _active_trials.discard(task)
+        if repository_setup.blocked and (note := await repository_setup.present(key, turn_id, entry_id)):
+            note = ("\n\n" if chunks else "") + note
+            chunks.append(note)
+            yield TextDelta(note)
     yield Done(AgentReply("".join(chunks), [], None, bool(refusal), error=refusal, model=model,
                           agy_usage=agy_usage))
 

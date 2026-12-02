@@ -2087,6 +2087,13 @@ async def pretool_guard_hook(input_data, tool_use_id, context, *, native_workspa
         if sensitive:
             print(f"⚠️ [安全标注] 本轮读取了疑似凭据文件/命令:{sensitive}")
         verdict, reason, restrict = classify(tool_name, tool_input, cwd=current_cwd())
+        if native_workspace and tool_name in {"Write", "Edit"} and reason.startswith("写工作目录外的文件"):
+            from .repository_gate import is_prepared_write
+
+            # Gemini 的实际 cwd 是交接目录；已核验的本会话副本不是又一次越界授权。
+            if await asyncio.to_thread(is_prepared_write, repository_session_key(),
+                                       tool_input.get("file_path"), current_cwd()):
+                return {}
     except Exception:
         # 安全判定异常时无法确认操作安全,按 ADR 0003 fail-closed。
         return _deny("🛑 安全判定异常,已保守拒绝此操作。请手动检查后重试。")

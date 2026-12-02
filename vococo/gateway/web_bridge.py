@@ -71,12 +71,15 @@ def deliver(session_key: str, text: str, *, source_access: dict | None = None) -
         _inject_key_fn(session_key, text)
 
 
-async def continue_session(conv: str, text: str, *, source_access: dict | None = None) -> None:
+async def continue_session(conv: str, text: str, *, source_access: dict | None = None,
+                           agy_trial_model: str = "") -> None:
     """往 web:<conv> 会话注入一条消息,走跟浏览器发送完全相同的处理流水线
     (标题占位/项目 touch/用户气泡广播/入队 dispatch,见 WebAdapter.inject)。
     未注册(纯语音模式)时静默跳过——调用方应先用 available() 判断。"""
     if _dispatch_fn is not None:
         if source_access:
             await _dispatch_fn(conv, text, source_access=source_access)
+        elif agy_trial_model:
+            await _dispatch_fn(conv, text, agy_trial_model=agy_trial_model)
         else:
             await _dispatch_fn(conv, text)

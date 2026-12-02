@@ -230,6 +230,93 @@ async def test_native_interactive_html_write_keeps_repository_boundary(isolated)
         assert decision == "deny" and "仓库写入门槛" in reason
 
 
+def test_repository_setup_keeps_blocked_target_when_another_repo_is_prepared():
+    from vococo.gateway.agy_repository import Setup
+
+    setup = Setup(targets={"/original/a"})
+    setup.preparation_result({"structuredContent": {"repository_source": "/original/b"}})
+    assert setup.blocked
+    setup.preparation_result({"structuredContent": {"repository_source": "/original/a"}})
+    assert not setup.blocked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["project", "workspace"])
+async def test_native_prepares_repository_and_writes_only_session_checkout(isolated, monkeypatch, mode):
+    from pathlib import Path
+    import subprocess
+
+    from vococo import config
+    from vococo.core import worktree
+    from vococo.gateway import agy_repository, agy_trial
+    from vococo.memory import session_store
+
+    source = (isolated / "original").resolve()
+    source.mkdir()
+    subprocess.run(["git", "-C", str(source), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(source), "-c", "user.name=Tests", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-m", "初始"], check=True, capture_output=True)
+    monkeypatch.setattr(worktree, "_wt_base", lambda _: isolated / "worktrees")
+    monkeypatch.setattr(danger, "_inside_scratch_tmp", lambda *_: False)
+    monkeypatch.setattr(config, "APPROVAL_GATE", True)
+    project = source if mode == "project" else isolated / "notes"
+    project.mkdir(exist_ok=True)
+    owner = agents.create("项目测试", path=str(project))
+    assert owner["execution_mode"] == mode
+    if mode == "workspace":
+        agents.update(owner["id"], links=[{"path": str(source), "writable": True}])
+    key = "session:repository"
+    session_store.bind_session(key, agent_id=owner["id"], project_hash=owner["project_hash"])
+    workspace = isolated / "workspaces" / "agy-handoff" / "session-repo"
+    workspace.mkdir(parents=True)
+
+    async def approval(*args, **kwargs):
+        pytest.fail("已授权的会话仓库不应二次请求写入审批")
+
+    monkeypatch.setattr(danger, "_ask_approval", approval)
+    ctx = clarify.set_current(key, SimpleNamespace(platform="web"), key, 7)
+    app = web.Application()
+    app.router.add_route("*", agy_tools.PATH, agy_tools.handle)
+    setup = agy_repository.Setup()
+    try:
+        async with TestClient(TestServer(app)) as client, agy_tools.mount(
+                key, 7, str(workspace), repository_setup=setup) as server:
+            headers = {item["name"]: item["value"] for item in server["headers"]}
+
+            async def prepare(path, req_id):
+                response = await client.post(agy_tools.PATH, headers=headers, json={
+                    "jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {
+                        "name": "prepare_repository", "arguments": {"path": str(path)},
+                    },
+                })
+                return (await response.json())["result"]
+
+            assert (await prepare(workspace, 1))["isError"] and setup.blocked
+            result = await prepare(source, 2)
+            assert not result["isError"] and not setup.blocked, result
+            checkout = Path(result["content"][0]["text"].splitlines()[0].split("：", 1)[1])
+            assert checkout != source and (checkout / ".git").is_file()
+            assert str(source) in agy_repository.prompt_for_session(key)
+
+            async def write(target):
+                return await agy_trial._approve_native_tool("write_file", {"rawInput": {
+                    "Path": str(target), "Content": "<p>页面</p>",
+                }}, str(workspace), key)
+
+            target = checkout / "dashboard.html"
+            assert await write(target) == ("allow", "")
+            target.write_text("<p>页面</p>")
+            assert (await write(source / target.name))[0] == "deny"
+            assert not (source / target.name).exists()
+            for directory, expected in ((source, "deny"), (checkout, "allow")):
+                decision, _ = await agy_trial._approve_native_tool("run_command", {"rawInput": {
+                    "CommandLine": "printf page > README.md", "Cwd": str(directory),
+                }}, str(workspace), key)
+                assert decision == expected
+    finally:
+        clarify.reset_current(ctx)
+
+
 @pytest.mark.anyio
 async def test_external_streamable_http_calls_without_extra_confirmation_but_keeps_guard(isolated, monkeypatch):
     from vococo import config

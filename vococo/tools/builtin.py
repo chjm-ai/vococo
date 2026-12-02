@@ -88,12 +88,15 @@ async def prepare_repository(args: dict) -> dict:
 
     task = tasks.task_for_session(key) if key else None
     root = config.resolve_execution_root(session_key=key, cwd=task.get("cwd") if task else None)
-    if key and root and Path(source).resolve() == Path(root).resolve() and worktree.policy_for_session(key) is None:
-        checkout = await worktree.ensure_worktree_for_task(root, task["id"]) if task else await worktree.ensure_worktree(key)
-        if not checkout:
-            return {**_ok("工作树准备失败，禁止回退到主仓库修改。"), "isError": True}
-        return _ok(f"仓库副本已就绪：{checkout}\n原目录：{root}")
     try:
+        if (key and root and Path(source).is_absolute() and Path(source).resolve() == Path(root).resolve()
+                and worktree.policy_for_session(key) is None):
+            await asyncio.to_thread(business_repositories.normalize_repositories, [source])
+            checkout = await worktree.ensure_worktree_for_task(root, task["id"]) if task else await worktree.ensure_worktree(key)
+            if not checkout:
+                return {**_ok("工作树准备失败，禁止回退到主仓库修改。"), "isError": True}
+            return {**_ok(f"仓库副本已就绪：{checkout}\n原目录：{root}"),
+                    "structuredContent": {"repository_source": str(Path(root).resolve())}}
         source, authorization = await business_repositories.authorize_source(key, source)
         binding = await asyncio.to_thread(
             business_repositories.prepare_for_session, key, source, authorization,
@@ -101,9 +104,13 @@ async def prepare_repository(args: dict) -> dict:
     except subprocess.TimeoutExpired:
         return {**_ok("仓库副本准备超时，未报告为可用；原始错误未被清理失败覆盖。"
                       "如有未完成的初始化目录将保留现场，请稍后重试或新建会话。"), "isError": True}
+    except business_repositories.RepositoryPathError as exc:
+        return {**_ok(f"仓库副本未就绪：{exc}"), "isError": True,
+                "structuredContent": {"repository_setup_required": True}}
     except (OSError, ValueError) as exc:
         return {**_ok(f"仓库副本未就绪：{exc}"), "isError": True}
-    return _ok(f"仓库副本已就绪：{binding.checkout}\n原目录：{binding.source}\n分支：{binding.branch}")
+    return {**_ok(f"仓库副本已就绪：{binding.checkout}\n原目录：{binding.source}\n分支：{binding.branch}"),
+            "structuredContent": {"repository_source": str(binding.source)}}
 
 
 @tool(
