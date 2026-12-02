@@ -596,6 +596,60 @@ async def test_unmounted_write_tool_without_model_text_fails_closed_and_does_not
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["failed", "recovered", "missing-end", "no-text-io-error"])
+async def test_native_end_turn_reports_unresolved_write_with_host_reason(isolated, monkeypatch, outcome):
+    from vococo.core.agent import TextDelta, ToolFinished
+
+    workspace = isolated / "workspaces" / "agy-handoff" / "session-write"
+    workspace.mkdir(parents=True)
+    key = "session:write"
+    session_store.bind_session(key, agent_id="general")
+    session_store.set_chosen_model(key, HIGH, handoff="fresh")
+
+    async def spec():
+        return native_spec_for((HIGH,))
+
+    def prepare(*_, **__):
+        return {"workspace": str(workspace), "agent_id": "general", "global_agent_id": "general"}
+
+    async def stream_turn(*_, approve=None, **kwargs):
+        yield "session", NATIVE_ID
+        if outcome != "no-text-io-error":
+            yield "delta", "先写页面。"
+        args = {"Path": "app.html", "Content": "<script>1</script>"}
+        if outcome == "no-text-io-error":
+            args["Path"] = str(workspace.resolve() / "deliverables" / "app.html")
+        yield "tool", {"phase": "start", "id": "t", "name": "write_file", "input": args}
+        decision = await approve("write_file", {"toolCallId": "t", "rawInput": args})
+        assert decision == ("allow" if outcome == "no-text-io-error" else "deny")
+        if outcome != "missing-end":
+            output = "disk error" if outcome == "no-text-io-error" else "user denied permission"
+            yield "tool", {"phase": "end", "id": "t", "status": "failed", "output": output}
+        if outcome == "recovered":
+            retry = {**args, "Path": str(workspace / "app.html")}
+            yield "tool", {"phase": "start", "id": "retry", "name": "write_file", "input": retry}
+            yield "tool", {"phase": "end", "id": "retry", "status": "completed"}
+        yield "done", None
+
+    monkeypatch.setattr(agy_trial, "native_spec", spec)
+    monkeypatch.setattr(agy_handoff, "prepare", prepare)
+    monkeypatch.setattr(agy_acp, "stream_turn", stream_turn)
+    turn = session_store.start_turn(key, "写页面")
+    events = [event async for event in agy_trial.stream_native(key, turn, HIGH, "写页面")]
+    failed = next(event for event in events if isinstance(event, ToolFinished) and not event.ok)
+    reply = events[-1].reply
+    if outcome == "no-text-io-error":
+        assert failed.detail == "disk error" and reply.is_error
+        assert session_store.agy_native_session(key) is None
+    else:
+        assert "仓库写入门槛" in failed.detail and "user denied" not in failed.detail
+        assert not reply.is_error
+    needs_note = outcome != "recovered"
+    assert ("文件写入未成功" in reply.text) is needs_note
+    assert any(isinstance(event, TextDelta) and "文件写入未成功" in event.text for event in events) is needs_note
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("progress", ["tool", "text", "failed", "started", "no-id", "denied", "policy-denied"])
 async def test_native_timeout_only_resumes_partial_progress(isolated, monkeypatch, progress):
     workspace = isolated / "workspaces" / "agy-handoff" / "session-partial"

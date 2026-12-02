@@ -2059,7 +2059,7 @@ async def require_approval(
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 
-async def pretool_guard_hook(input_data, tool_use_id, context):
+async def pretool_guard_hook(input_data, tool_use_id, context, *, native_workspace: str | None = None):
     """PreToolUse hook:先过常开正确性防线(_hard_guard),再走三档风险模型(classify)。
 
     这是接进 SDK 的那个 hook(build_hooks)。旧的 pretool_danger_hook 只做灾难拦截,
@@ -2074,7 +2074,8 @@ async def pretool_guard_hook(input_data, tool_use_id, context):
             import asyncio
             from .repository_gate import reason
 
-            why = await asyncio.to_thread(reason, tool_name, tool_input, current_cwd(), repository_session_key())
+            why = await asyncio.to_thread(reason, tool_name, tool_input, current_cwd(), repository_session_key(),
+                                          native_workspace=native_workspace)
             if why:
                 hard = _deny(why)
         if hard:
