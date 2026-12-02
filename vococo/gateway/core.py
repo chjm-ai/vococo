@@ -343,7 +343,8 @@ async def _converse(
     stored_user = store_user if store_user is not None else user_text
     if agy_path:
         stored_user = danger.redact_secrets(stored_user)
-    turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access)
+    turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
+                                       replay_excluded=store_user is not None or compact)
     from ..core import dispatch
 
     execution_id = None
@@ -459,7 +460,8 @@ async def _converse(
 
         reply = _AR(
             text=describe_llm_error(
-                None, _err_msg, model or shared.chosen_model or config.MODEL
+                None, _err_msg, model or shared.chosen_model or config.MODEL,
+                preserving_history=bool(shared.replay),
             ), tool_calls=[], cost_usd=None,
             is_error=True, error=_err_msg,
         )
@@ -471,7 +473,8 @@ async def _converse(
         from ..core.agent import describe_llm_error
 
         note = describe_llm_error(
-            reply.api_error_status, reply.error, model or reply.model
+            reply.api_error_status, reply.error, model or reply.model,
+            preserving_history=bool(shared.replay),
         )
         if agy_path and reply.text.strip():
             # 网页实时和历史有正文分段时不会用终态全文兜底。

@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlsplit
 from aiohttp import web
 
 from ... import config, providers
-from ...core import model_preferences, title
+from ...core import engine_replay, model_preferences, title
 from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
 from .. import agy_trial
@@ -1602,7 +1602,10 @@ class WebAdapter:
             return web.json_response({"error": "会话正在回复或有消息待发送，请等本轮结束再切换。"}, status=409)
         crossing = agy_trial.is_native_model(current) != native
         handoff = body.get("handoff") if crossing else ""
-        if crossing and handoff not in ("recent", "fresh"):
+        agy_model, sdk_model = (model, current) if native else (current, model)
+        if crossing and engine_replay.is_gemini(agy_model) and providers.accepts_codex_history(sdk_model):
+            handoff = "full"
+        elif crossing and handoff not in ("recent", "fresh"):
             if session_store.session_summary(session_key)["turns"]:
                 return web.json_response({"code": "handoff_required", "error": "请先选择是否带上最近对话。"}, status=409)
             handoff = "fresh"

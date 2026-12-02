@@ -714,6 +714,7 @@ _ERRORS = {
     "agy_model_unavailable": "Antigravity 暂时没有返回这个模型，请稍后重试或换一个模型。",
     "agy_effort_unavailable": "这个会话暂时不支持所选思考档位，请换一档。",
     "agy_output_limit": "Antigravity 本轮输出过大（超过 8MB），已停止；请让它截短命令输出或分步执行。",
+    "agy_input_limit": "Antigravity 拒绝了超过单次上限的输入；没有删减历史并重试。",
     "agy_protocol_error": "Antigravity 返回了无法识别的数据，本轮已停止。",
     "agy_response_mismatch": "Antigravity 返回的响应编号不匹配，本轮结果可能不完整。",
     "agy_finish_invalid": "Antigravity 未返回有效的结束信号，本轮结果可能不完整。",
@@ -793,6 +794,10 @@ def _native_root():
     return root
 
 
+class _MissingNativeWorkspace(ValueError):
+    pass
+
+
 def _native_workspace(bound):
     from .. import config
 
@@ -801,8 +806,12 @@ def _native_workspace(bound):
     if handoff.is_symlink() or handoff.is_relative_to(config.ROOT_DIR.resolve()):
         raise ValueError("invalid handoff workspace root")
     cwd = Path(bound["cwd"])
-    if (cwd.is_symlink() or not cwd.is_dir() or not _valid_native_id(bound["id"])
+    if (not cwd.is_absolute() or cwd.is_symlink() or not _valid_native_id(bound["id"])
             or cwd.resolve().parent not in (_native_root(), handoff.resolve())):
+        raise ValueError("native workspace is unavailable")
+    if not cwd.exists():
+        raise _MissingNativeWorkspace("native workspace is missing")
+    if not cwd.is_dir():
         raise ValueError("native workspace is unavailable")
     return str(cwd)
 
@@ -977,7 +986,7 @@ def _dispatch_receipt_text(task: dict) -> str:
 
 
 async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal: str = "", *, images=None, files=()):
-    from ..core import model_preferences
+    from ..core import engine_replay, model_preferences
     from ..core.agent import (
         AgentReply, ContextUsage, Done, TextDelta, ThinkingDelta, ToolFinished, ToolInput, ToolStarted,
     )
@@ -1017,17 +1026,25 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 session_store.set_model_preferences(key, entry_id, {"effort": suffix})
             context = session_store.engine_context(key)
             segment = context.get("segment")
+            replay = (engine_replay.Replay.for_context(key, context, turn_id)
+                      if engine_replay.is_gemini(entry_id) else None)
             saved_bound = session_store.agy_native_session(key)
-            bound = saved_bound if saved_bound and saved_bound.get("segment") == segment else None
+            same_segment = saved_bound if saved_bound and saved_bound.get("segment") == segment else None
+            bound, recovered = same_segment, False
             if bound:
-                cwd = _native_workspace(bound)
+                try:
+                    cwd = _native_workspace(bound)
+                except _MissingNativeWorkspace:
+                    if not replay:
+                        raise
+                    bound, recovered = None, True
+            if bound:
                 meta = await _prepare_handoff(agy_handoff.prepare_into, Path(cwd), key)
-                if bound.get("agent_id") and bound["agent_id"] != meta["agent_id"]:
-                    raise UpstreamError("agy_session_mismatch")
             else:
                 prepared = await asyncio.to_thread(agy_handoff.prepare, key)
                 cwd, meta = prepared["workspace"], prepared
-            recovered = False
+            if same_segment and same_segment.get("agent_id") and same_segment["agent_id"] != meta["agent_id"]:
+                raise UpstreamError("agy_session_mismatch")
             receipt = agy_tools.DispatchReceipt()
             brain_server = await stack.enter_async_context(agy_tools.mount(key, turn_id, cwd, dispatch=receipt))
             brain_tools = (*VOCOCO_MCP_READ, *VOCOCO_MCP_WRITE)
@@ -1085,7 +1102,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 log.warning("Antigravity 回复偏好疑似含凭据，跳过注入")
                 preferences = ""
             style_note = f"\n\n回复偏好（默认，用户明确要求优先）：\n{preferences}" if preferences else ""
-            handoff = session_store.engine_handoff(key, context) if not bound else []
+            handoff = session_store.engine_handoff(key, context) if not (bound or replay) else []
             handoff_note = ""
             if handoff:
                 history = json.dumps(handoff, ensure_ascii=False)
@@ -1111,12 +1128,12 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     native["segment"] = segment
                 return session_store.save_agy_native_session(key, entry_id, turn_id, native, previous=saved_bound)
 
-            async def consume_once(sid):
+            async def consume_once(sid, replay_options):
                 nonlocal session_id, has_tool_results, has_tool_started, has_successful_tool, context_usage
                 context_usage = (0, 0)
                 async with aclosing(agy_acp.stream_turn(
                         cwd, NATIVE_TURN_TIMEOUT, base, turn_prompt, effort=effort, session_id=sid,
-                        **attachment_options,
+                        **attachment_options, **replay_options,
                         extra_servers=extra_servers, allowed_tools=allowed_tools, approve=approve, settings=native_settings,
                         max_timeout=NATIVE_MAX_TIMEOUT, progress_window=NATIVE_PROGRESS_WINDOW,
                         started_at=started_at, turn_id=turn_id, dispatch_accepted=receipt.accepted)) as events:
@@ -1152,10 +1169,17 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             context_usage = payload
 
             async def consume(sid):
+                replay_options = {}
+                if replay and sid is None:
+                    blocks = await asyncio.to_thread(
+                        replay.blocks, gemini=True, vision=True, can_read="read_file" not in denied_native,
+                    )
+                    if blocks:
+                        replay_options["replay_blocks"] = blocks
                 # 上游灰度期间新模型可能落在旧目录的进程里；换进程重试即可命中新目录。
                 for attempt in range(3):
                     try:
-                        async for delta in consume_once(sid):
+                        async for delta in consume_once(sid, replay_options):
                             yield delta
                         return
                     except agy_acp.AcpError as exc:
@@ -1170,9 +1194,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             except agy_acp.AcpError as exc:
                 if receipt.task:
                     pass  # 可信派单回执已经落库；原生流关闭或逾时不能把它改成失败。
-                # 升级前创建的纯文本会话理论上可用 ACP 载入；万一载入失败，
-                # 只对这种旧会话降级为新会话，避免整条会话锁死无法继续。
-                elif bound and not bound.get("acp") and session_id is None and exc.code == "agy_session_mismatch":
+                # 旧文本会话保留兼容；完整回放段若无法载入，可从本机历史重建。
+                elif (bound and (replay or not bound.get("acp")) and session_id is None
+                      and exc.code == "agy_session_mismatch"):
                     recovered = True
                     async for delta in consume(None):
                         yield delta
@@ -1220,7 +1244,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 else:
                     refusal += "没有收到正文或工具结果，可缩小任务范围后再试。"
             else:
-                refusal = _ERRORS.get(code, "Antigravity 会话未完成；请检查可用模型或稍后重试。")
+                refusal = (str(exc) if isinstance(exc, engine_replay.ReplayLimitError) else
+                           _ERRORS.get(code, "Antigravity 会话未完成；请检查可用模型或稍后重试。"))
         finally:
             try:
                 with anyio.CancelScope(shield=True):

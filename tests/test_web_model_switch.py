@@ -169,6 +169,34 @@ const api=async (path, opts)=>{
 ''')
 
 
+def test_gemini_gpt_uses_one_request_per_switch_without_confirmation():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    source = page[page.index("var modelSwitching ="):page.index('$("#modelBtn").onclick')]
+    _run_node(source, r'''
+const assert=require("node:assert/strict");
+const gemini="agy-native:gemini-4-neon", gpt="gpt-6.2-sol";
+const S={conv:"x", models:{chosen_model:gemini, engine_segment:"original"}, sending:{}, pending:{}};
+const permConvId=x=>x, hideUsageTip=()=>{}, agyCopyActive=()=>false;
+const curModel=()=>S.models.chosen_model, setModel=id=>{ S.models.chosen_model=id; };
+const drawPending=()=>{}, updateUsageMeta=()=>{}, updateSendBtn=()=>{}, reloadSavedModels=async()=>{};
+let modelsLoadSeq=0, calls=[];
+const $=id=>{ assert.notEqual(id,"#modelHandoffDialog"); return {querySelectorAll:()=>[]}; };
+const window={alert: text=>{ throw new Error(text); }};
+const api=async(path, opts)=>{
+  const body=JSON.parse(opts.body); calls.push(body);
+  assert.equal(path,"/model");
+  assert.equal(body.previous_model,curModel());
+  assert.equal(body.handoff,undefined);
+  return {ok:true,json:async()=>({chosen_model:body.model, engine_segment:"segment-"+calls.length})};
+};
+(async()=>{
+  await pickModel(gpt); assert.equal(curModel(),gpt);
+  await pickModel(gemini); assert.equal(curModel(),gemini);
+  assert.deepEqual(calls.map(call=>call.model),[gpt,gemini]);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+''')
+
+
 def test_context_recovers_from_sidebar_without_hiding_ordinary_turn_usage():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     sidebar = (STATIC / "sidebar.js").read_text(encoding="utf-8")

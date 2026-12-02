@@ -270,11 +270,11 @@ class GatewayRunner:
                 if outcome.choice is not None:
                     await adapter.present_choice(inc.chat_id, outcome.choice)
                     # 持久化选择文本,刷新页面不丢(仅 SSE 推的一次性事件,不进 DB 就会空白)
-                    session_store.append(key, inc.text, outcome.choice.prompt)
+                    session_store.append(key, inc.text, outcome.choice.prompt, replay_excluded=True)
                 elif outcome.reply:
                     await adapter.send(inc.chat_id, outcome.reply)
                     # 持久化命令回复,刷新页面不丢
-                    session_store.append(key, inc.text, outcome.reply)
+                    session_store.append(key, inc.text, outcome.reply, replay_excluded=True)
                 if not compact_flag:
                     return
         # 后台任务续聊要回到任务自己的 worktree。绑定丢失时重新确保隔离;若 Git 项目
