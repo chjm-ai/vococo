@@ -105,7 +105,7 @@ const server=http.createServer((req,res)=>{
         repo('failed-shared',0,{scope:'shared',state:'error'})]};
     await page.evaluate(()=>refreshGitQuiet('test'));
     assert.match(await page.locator('.grepo').first().innerText(),/共享目录/);
-    assert.match(await page.locator('#gitPop').innerText(),/共享目录可能包含其他会话的改动/);
+    assert.doesNotMatch(await page.locator('#gitPop').innerText(),/仓库有变化|共享目录可能包含其他会话的改动|增删行数不含未跟踪文件/);
     assert.match(await page.locator('#convGit').getAttribute('title'),/含共享目录/);
     await page.locator('.grepo').first().locator('summary').click();
     assert.match(await page.locator('.grepo').first().innerText(),/src\/<unsafe>.py/);
@@ -121,9 +121,18 @@ const server=http.createServer((req,res)=>{
     await page.evaluate(()=>refreshGitQuiet('test'));
     assert.equal(await page.locator('#convGit').isVisible(),false);
     assert.equal(await page.locator('#convAgentName').isVisible(),true,'无仓库也保留 Agent 名称');
-    await page.evaluate(()=>{api=()=>new Promise(resolve=>window.resolveGit=resolve);window.gitLoading=refreshGit('test');});
+    await page.evaluate(()=>{resetGitBtn();api=()=>new Promise(resolve=>window.resolveGit=resolve);window.gitLoading=refreshGit('test');});
     assert.equal(await page.locator('#convAgentName').isVisible(),true,'Git 加载时名称不闪退');
-    await page.evaluate(async()=>{resolveGit({json:async()=>({is_project:false})});await gitLoading;});
+    assert.equal(await page.locator('#convGit').isVisible(),false,'未知仓库状态不闪出 Git 按钮');
+    await page.evaluate(async()=>{
+      api=async()=>({ok:true,json:async()=>({is_project:true,repo_count:1,dirty:0,unmerged:0,unavailable:0,repositories:[
+        {name:'已定仓',state:'ready',scope:'session',branch:'main',dirty:0,unmerged:0}
+      ]})});
+      await refreshGitQuiet('test');
+      resolveGit({ok:true,json:async()=>({is_project:false})});
+      await gitLoading;
+    });
+    assert.match(await page.locator('#convGit').innerText(),/已定仓/,'较早的空响应不覆盖新仓库');
     await page.evaluate(()=>{testAgent=null;syncAgentHeader();});
     assert.equal(await page.locator('#convAgentName').isVisible(),false,'无归属时清除旧 Agent 名称');
     assert.deepEqual(errors,[]);

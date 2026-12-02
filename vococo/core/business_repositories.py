@@ -72,15 +72,20 @@ def session_sources(agent: dict, session_key: str) -> list[str]:
     return list(dict.fromkeys(roots))
 
 
+def session_copy_root(agent_id: str, session_key: str) -> Path:
+    from .repository_locks import session_digest
+
+    return config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories" / agent_id / session_digest(session_key)
+
+
 def copy_for_source(agent_id: str, session_key: str, source: str) -> RepositoryCopy:
-    session = hashlib.sha256(session_key.encode()).hexdigest()[:20]
-    base = config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories" / agent_id / session
+    base = session_copy_root(agent_id, session_key)
     root = Path(source).expanduser().resolve()
     digest = hashlib.sha256(str(root).encode()).hexdigest()[:12]
     checkout = base / digest
     if checkout.absolute() != checkout.resolve():
         raise ValueError(f"仓库副本路径不能经过软链接：{checkout}")
-    return RepositoryCopy(root, checkout, f"vococo/business-{session}-{digest}")
+    return RepositoryCopy(root, checkout, f"vococo/business-{base.name}-{digest}")
 
 
 def copies_for_session(agent: dict, session_key: str) -> tuple[RepositoryCopy, ...]:

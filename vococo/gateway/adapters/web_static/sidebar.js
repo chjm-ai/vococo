@@ -33,11 +33,16 @@ function gitBtnLabel(d){
   }
   return s;
 }
-// 拉一次状态,写进 S.git;调用方各自决定要不要顺带更新按钮/弹层
+// 定仓完成时会补查一次；较早的空响应不能覆盖仓库已就绪的结果。
+let gitRequestSeq=0;
 async function fetchGitStatus(conv){
+  if(S.conv!==conv) return null;
+  const seq=++gitRequestSeq;
   try{
-    const r=await api("/conv/git?conv="+encodeURIComponent(conv)); const d=await r.json();
-    if(S.conv!==conv) return null;                                 // 期间切走了,丢弃结果
+    const r=await api("/conv/git?conv="+encodeURIComponent(conv));
+    if(!r.ok) return null;
+    const d=await r.json();
+    if(S.conv!==conv || seq!==gitRequestSeq) return null;
     S.git=d; return d;
   }catch(e){ return null; }
 }
@@ -54,18 +59,19 @@ function applyGitBtn(d){
   if(!d.repositories && (!d.is_repo||d.error)){ btn.hidden=false; btn.textContent=d.error?'⎇ 读取失败':'⎇ 非 git 仓库'; return; }
   btn.hidden=false; btn.innerHTML=gitBtnLabel(d); btn.classList.toggle("dirty", (d.dirty>0)||(d.unmerged>0)||(d.unavailable>0));
 }
-// 切会话专用:先把按钮重置成加载态、收起弹层,再整份刷新(请求本身由 scheduleConvAux 延后)
+// 切会话先隐藏状态；无仓库的会话不用闪现加载按钮。
 function resetGitBtn(){
+  ++gitRequestSeq;
   S.git=null;
   $("#gitPop").replaceChildren();
   const btn=$("#convGit"), pbtn=$("#convProjName");
   $("#gitPop").hidden=true; $("#projPop").hidden=true;
-  btn.hidden=false; btn.classList.remove("dirty", "single-repo", "multi-repo");
-  btn.title="项目 Git 状态"; btn.textContent="⎇ …"; pbtn.hidden=true;
+  btn.hidden=true; btn.classList.remove("dirty", "single-repo", "multi-repo");
+  btn.title="项目 Git 状态"; btn.textContent=""; pbtn.hidden=true;
 }
 async function refreshGit(conv){
   const d=await fetchGitStatus(conv);
-  if(S.conv===conv) applyGitBtn(d);  // 旧请求返回 null 也不能隐藏新会话的按钮
+  if(d) applyGitBtn(d);
 }
 // 切会话的辅助读取(见 openConv):停留 ms 毫秒后才跑,期间又切走就作废。
 // 只作废前端触发的读取,不涉及任何写操作。
@@ -139,11 +145,9 @@ function renderGitRepositories(d, pop){
   const expanded=new Set(Array.from(pop.querySelectorAll('details[open]'), node=>node.dataset.repo));
   const changed=row=>row.dirty>0||row.unmerged>0;
   const rows=[...d.repositories].sort((a,b)=>Number(changed(b))-Number(changed(a)));
-  pop.innerHTML='<div class="gph"><span class="gbr">代码变化</span><span class="gah">'+d.changed_repos+' / '+d.repo_count+' 仓库有变化</span></div>'+
+  pop.innerHTML='<div class="gph"><span class="gbr">代码变化</span></div>'+
     (d.unavailable?'<div class="gmore gwarn">'+d.unavailable+' 个仓库未计入汇总</div>':'')+
-    '<div class="grepos">'+rows.map((row,i)=>renderGitRepository(row,hadList?expanded.has(row.project_path):i===0&&changed(row))).join('')+'</div>'+
-    (d.repositories.some(row=>row.scope==='shared')?'<div class="gmore gwarn">共享目录可能包含其他会话的改动</div>':'')+
-    '<div class="gmore">增删行数不含未跟踪文件</div>';
+    '<div class="grepos">'+rows.map((row,i)=>renderGitRepository(row,hadList?expanded.has(row.project_path):i===0&&changed(row))).join('')+'</div>';
 }
 function renderGitPop(){
   const d=S.git, pop=$("#gitPop");

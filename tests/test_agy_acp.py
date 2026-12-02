@@ -175,7 +175,7 @@ async def test_tool_updates_stream_start_and_end():
             'status': 'in_progress', 'title': 'echo hi', 'kind': 'execute',
             'rawInput': {'CommandLine': 'echo hi'}}}},
         {'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's', 'update': {
-            'sessionUpdate': 'tool_call_update', 'toolCallId': 't1', 'name': 'run_command',
+            'sessionUpdate': 'tool_call_update', 'toolCallId': 't1',
             'status': 'completed', 'rawOutput': {'output': 'hi\n', 'exit_code': 0}}}},
         {'jsonrpc': '2.0', 'id': 2, 'result': {'stopReason': 'end_turn'}},
     ])
@@ -185,6 +185,7 @@ async def test_tool_updates_stream_start_and_end():
     tools = [payload for kind, payload in events if kind == 'tool']
     assert tools[0]['phase'] == 'start' and tools[0]['input']['CommandLine'] == 'echo hi'
     assert tools[1]['phase'] == 'end' and tools[1]['exit_code'] == 0 and 'hi' in tools[1]['output']
+    assert tools[1]['name'] == tools[0]['name'] == 'run_command'
 
 
 @pytest.mark.anyio
