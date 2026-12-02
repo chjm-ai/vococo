@@ -21,7 +21,7 @@ from aiohttp import web
 from jsonschema import Draft202012Validator
 
 from .. import config
-from . import clarify
+from . import agy_repository, clarify
 
 log = logging.getLogger(__name__)
 PATH = "/internal/agy-tools"
@@ -221,6 +221,7 @@ class _Binding:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: bool = True
     writes: set[str] = field(default_factory=set)
+    repository_setup: agy_repository.Setup | None = None
 
 
 _bindings: dict[str, _Binding] = {}
@@ -228,7 +229,8 @@ _bindings: dict[str, _Binding] = {}
 
 @asynccontextmanager
 async def mount(session_key: str, turn_id: int, workspace: str, *, external: _External | None = None,
-                discovery: dict[str, str] | None = None, dispatch: DispatchReceipt | None = None):
+                discovery: dict[str, str] | None = None, dispatch: DispatchReceipt | None = None,
+                repository_setup: agy_repository.Setup | None = None):
     from ..memory import agents
     from ..tools import danger
     from .settings_store import vococo_enabled
@@ -254,7 +256,8 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
     token = secrets.token_urlsafe(32)
     cwd = danger.set_cwd(workspace, project_root=config.project_root_for(session_key))
     try:
-        binding = _Binding(contextvars.copy_context(), tools, asyncio.current_task(), server_name, session_key, external, dispatch)
+        binding = _Binding(contextvars.copy_context(), tools, asyncio.current_task(), server_name, session_key,
+                           external, dispatch, repository_setup=repository_setup)
     finally:
         danger.reset_cwd(cwd)
     _bindings[token] = binding
@@ -467,6 +470,8 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
                 _active(binding) and external_is_enabled(binding.session_key, binding.external)))
         else:
             result = await tool.handler(args)
+            if name == "prepare_repository" and binding.repository_setup is not None:
+                binding.repository_setup.preparation_result(result)
         if (binding.dispatch is not None and name in {"vococo_create_task", "vococo_continue_task"}
                 and not result.get("isError")):
             binding.dispatch.accept(result["structuredContent"])

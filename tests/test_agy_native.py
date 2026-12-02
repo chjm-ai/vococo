@@ -650,6 +650,73 @@ async def test_native_end_turn_reports_unresolved_write_with_host_reason(isolate
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("source", ["blocked-write", "invalid-preparation"])
+async def test_native_repo_guard_creates_action_card_and_bell_without_auto_init(isolated, monkeypatch, source):
+    from vococo.gateway import agy_tools, clarify, notice_actions, web_bridge
+    from vococo.memory import notices
+
+    workspace = isolated / "workspaces" / "agy-handoff" / "session-no-repo"
+    workspace.mkdir(parents=True)
+    key = "session:no-repo"
+    session_store.bind_session(key, agent_id="general")
+    session_store.set_chosen_model(key, HIGH, handoff="fresh")
+    turn = session_store.start_turn(key, "新建正式应用")
+    adapter = WebAdapter()
+    web_events, queued, setups = [], [], []
+    monkeypatch.setattr(adapter, "_emit", web_events.append)
+    monkeypatch.setattr(adapter, "_push_notify", lambda *args, **kwargs: None)
+    monkeypatch.setattr(adapter, "_queue_incoming", queued.append)
+    monkeypatch.setattr(web_bridge, "_dispatch_fn", adapter.inject)
+    mount = agy_tools.mount
+
+    def record_setup(*args, **kwargs):
+        if setup := kwargs.get("repository_setup"):
+            setups.append(setup)
+        return mount(*args, **kwargs)
+
+    monkeypatch.setattr(agy_tools, "mount", record_setup)
+
+    async def spec():
+        return native_spec_for((HIGH,))
+
+    async def stream_turn(*_, approve=None, **kwargs):
+        yield "session", NATIVE_ID
+        if source == "invalid-preparation":
+            setups[0].preparation_result({"isError": True, "structuredContent": {"repository_setup_required": True}})
+        else:
+            yield "delta", "先写页面。"
+            for tid in ("write-1", "write-2"):
+                args = {"Path": "app.py", "Content": "print('test')"}
+                yield "tool", {"phase": "start", "id": tid, "name": "write_file", "input": args}
+                assert await approve("write_file", {"toolCallId": tid, "rawInput": args}) == "deny"
+        yield "done", None
+
+    monkeypatch.setattr(agy_trial, "native_spec", spec)
+    monkeypatch.setattr(agy_handoff, "prepare", lambda *_: {"workspace": str(workspace), "agent_id": "general"})
+    monkeypatch.setattr(agy_acp, "stream_turn", stream_turn)
+    ctx = clarify.set_current(key, adapter, "no-repo", turn)
+    try:
+        events = [event async for event in agy_trial.stream_native(key, turn, HIGH, "新建正式应用")]
+    finally:
+        clarify.reset_current(ctx)
+    assert "仓库操作卡" in events[-1].reply.text and not events[-1].reply.is_error
+    notice, = notices.list_open()
+    card, = [event for event in web_events if event["type"] == "choice"]
+    assert notice["status"] == "expired" and notice["kind"] == "ask"
+    assert notice["session_key"] == key and notice["clarify_id"] == card["clarify_id"]
+    if source == "blocked-write":
+        _, cid, option = card["options"][1][0].split()
+        assert "确认建仓目录" in await GatewayRunner([adapter])._late_click(cid, option)
+    else:
+        assert (await notice_actions.act(notice["id"], notice["options"][1]))["ok"]
+    incoming, = queued
+    assert incoming.session_key == key and incoming.agy_trial_model == HIGH
+    assert "确认建仓目录" in incoming.text and not incoming.source_access
+    assert notices.get(notice["id"])["status"] == "answered"
+    assert not (workspace / ".git").exists() and not (workspace / "app.py").exists()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("progress", ["tool", "text", "failed", "started", "no-id", "denied", "policy-denied"])
 async def test_native_timeout_only_resumes_partial_progress(isolated, monkeypatch, progress):
     workspace = isolated / "workspaces" / "agy-handoff" / "session-partial"

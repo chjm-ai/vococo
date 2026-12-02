@@ -135,6 +135,25 @@ def _act_task_approval(n: dict, task: dict, access: dict, label: str, conv: str 
     return _start_retry(n, task, retry, label, conv)
 
 
+async def _resume_late_ask(n: dict, text: str, conv: str | None) -> str:
+    from . import agy_repository, agy_trial, web_bridge
+    from ..memory import session_store
+
+    key = n["session_key"]
+    if n["reason"] != agy_repository.NOTICE_REASON or n["tool"] != "prepare_repository":
+        return await resume(key, text)
+    model = session_store.get_chosen_model(key)
+    if not agy_trial.is_native_model(model) or model != n["resume_model"]:
+        raise RuntimeError("原生模型已切换，请在原会话直接回复仓库路径")
+    if conv is None or not web_bridge.available() or session_store.is_deleted_web_session(key):
+        raise RuntimeError("原会话没有可用的网页入口")
+    if n["source_turn_id"] != session_store.latest_turn_id(key):
+        raise RuntimeError("原会话已有新消息，请直接回复当前要用的仓库路径")
+    text += "\n请先向我索取确认的绝对路径；此选择不是写入或建仓审批。"
+    await web_bridge.continue_session(conv, text, agy_trial_model=model)
+    return "已发回原会话继续"
+
+
 async def _reply_late_ask(n: dict, label: str, conv: str | None) -> dict:
     # 补答可能要等原轮收尾，先锁定本条，避免另一端同时忽略却仍发出了答案。
     if not notices.set_status(n["id"], "replying", expected=n["status"]):
@@ -142,7 +161,7 @@ async def _reply_late_ask(n: dict, label: str, conv: str | None) -> dict:
     sent = False
     try:
         text = f"(补答)你之前问:「{n['prompt']}」\n我的回答:{label}\n请接着之前的工作继续。"
-        message = await resume(n["session_key"], text)
+        message = await _resume_late_ask(n, text, conv)
         sent = True
         return {"ok": True, "message": message, "conv": conv}
     except Exception as exc:  # noqa: BLE001

@@ -20,6 +20,10 @@ class RepositoryCopy:
     branch: str
 
 
+class RepositoryPathError(ValueError):
+    """所选路径不是 Git 原仓根目录。"""
+
+
 def normalize_repositories(value) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
         raise ValueError("代码仓库必须是目录路径列表")
@@ -28,9 +32,9 @@ def normalize_repositories(value) -> list[str]:
         try:
             root = _git(Path(path), "rev-parse", "--show-toplevel")
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            raise ValueError(f"请选择有效的 Git 仓库根目录：{path}") from exc
+            raise RepositoryPathError(f"请选择有效的 Git 仓库根目录：{path}") from exc
         if Path(root).resolve() != Path(path):
-            raise ValueError(f"请选择仓库根目录，而不是子目录：{path}")
+            raise RepositoryPathError(f"请选择仓库根目录，而不是子目录：{path}")
     return paths
 
 
