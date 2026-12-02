@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 
 from ..core import business_repositories as repos
 from ..memory import agents, session_store
@@ -181,7 +182,30 @@ def _application_html(target: Path, args: dict) -> bool:
     return target.name.lower() == 'index.html' and _project_dir(target.parent)
 
 
-def reason(tool: str, args: dict, cwd: str | None, key: str) -> str | None:
+def _native_html_delivery(raw: str, target: Path, cwd: str | None, workspace: str) -> bool:
+    from .. import config
+
+    root = Path(workspace).resolve()
+    handoff = config.AGENT_WORKSPACES_DIR.resolve() / 'agy-handoff'
+    if root.parent != handoff or not root.name.startswith('session-'):
+        return False
+    if not Path(raw).is_absolute() and (not cwd or Path(cwd).resolve() != root):
+        return False
+    path = Path(cwd or '/') / raw
+    deliveries = root / 'deliverables'
+    if (path != target or not path.is_relative_to(deliveries) or path == deliveries
+            or path.suffix.lower() not in ('.html', '.htm') or _git_root(path) is not None):
+        return False
+    # 只认直接路径和普通文件，防止利用已有链接把交付写入转到别处。
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def reason(tool: str, args: dict, cwd: str | None, key: str,
+           *, native_workspace: str | None = None) -> str | None:
     if tool == 'Bash':
         return _shell_reason(args.get('command') or '', cwd, key)
     raw = args.get('file_path') or args.get('notebook_path')
@@ -189,6 +213,8 @@ def reason(tool: str, args: dict, cwd: str | None, key: str) -> str | None:
         return None
     target = _literal(Path(cwd or '/'), raw)
     if not (_source(Path(raw)) or _source(target) or _application_html(target, args)):
+        return None
+    if native_workspace and tool in ('Write', 'Edit') and _native_html_delivery(raw, target, cwd, native_workspace):
         return None
     if (not cwd and not Path(raw).is_absolute()) or not _prepared(key, target):
         return f'仓库写入门槛：{target} 不在本会话已准备的仓库内。' + _GUIDANCE

@@ -178,7 +178,7 @@ async def test_native_commands_run_through_existing_guard(monkeypatch, tmp_path)
 
     calls = []
 
-    async def guard(payload, *_):
+    async def guard(payload, *_, **kwargs):
         calls.append((payload, danger.current_cwd()))
         return {"hookSpecificOutput": {"permissionDecision": "deny"}}
 
@@ -189,11 +189,45 @@ async def test_native_commands_run_through_existing_guard(monkeypatch, tmp_path)
     rules = json.loads(settings)["permissions"]
     assert "command(*)" in rules["ask"] and "write_file(*)" in rules["deny"]
     assert "write_file" in denied and "vococo_create_task" in brain
-    assert await agy_trial._approve_native_tool("run_command", {}, str(tmp_path), "main") == "deny"
-    assert not calls
+    decision, reason = await agy_trial._approve_native_tool("run_command", {}, str(tmp_path), "main")
+    assert decision == "deny" and reason and not calls
     call = {"rawInput": {"CommandLine": "printf synthetic"}}
-    assert await agy_trial._approve_native_tool("run_command", call, str(tmp_path), "main") == "deny"
+    decision, reason = await agy_trial._approve_native_tool("run_command", call, str(tmp_path), "main")
+    assert decision == "deny" and reason
     assert calls[0][0]["tool_name"] == "Bash" and calls[0][1] == str(tmp_path)
+
+
+@pytest.mark.anyio
+async def test_native_interactive_html_write_keeps_repository_boundary(isolated):
+    from os import link
+
+    from vococo import config
+    from vococo.gateway import agy_trial
+
+    workspace = (config.AGENT_WORKSPACES_DIR / "agy-handoff" / "session-synthetic").resolve()
+    deliverables = workspace / "deliverables"
+    deliverables.mkdir(parents=True)
+    nested_repo = deliverables / "repo"
+    (nested_repo / ".git").mkdir(parents=True)
+    outside = workspace.parent / "session-other" / "deliverables"
+    outside.mkdir(parents=True)
+    protected = outside / "target.html"
+    protected.write_text("<script>1</script>")
+    link(protected, deliverables / "hard.html")
+    (deliverables / "linked-dir").symlink_to(outside, target_is_directory=True)
+    (workspace / "linked-file.html").symlink_to(deliverables / "target.html")
+
+    async def approve(path):
+        return await agy_trial._approve_native_tool("write_file", {"rawInput": {
+            "Path": str(path), "Content": "<script>2</script>",
+        }}, str(workspace), "session:synthetic")
+
+    assert await approve(deliverables / "cockpit.html") == ("allow", "")
+    assert await approve("deliverables/nested/index.html") == ("allow", "")
+    for path in ("app.html", "deliverables/main.js", "deliverables/hard.html", "linked-file.html",
+                 "deliverables/linked-dir/target.html", nested_repo / "index.html", protected):
+        decision, reason = await approve(path)
+        assert decision == "deny" and "仓库写入门槛" in reason
 
 
 @pytest.mark.anyio

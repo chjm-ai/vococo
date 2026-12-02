@@ -969,16 +969,20 @@ async def _approve_native_tool(name, call, cwd, key):
     _, sdk_name = _NATIVE_GATED[name]
     raw = call.get("rawInput") or call.get("args")
     if not isinstance(raw, dict):
-        return "deny"
+        return "deny", "vococo 未收到可校验的工具参数。"
     args = _agy_tool_input("run_command" if name == "command" else name, raw)
     if not args.get("command" if sdk_name == "Bash" else "file_path"):
-        return "deny"
+        return "deny", "vococo 未收到可校验的命令或文件路径。"
     workdir = raw.get("Cwd") or raw.get("WorkingDirectory") or raw.get("working_directory")
     tokens = danger.set_cwd(workdir if isinstance(workdir, str) and os.path.isabs(workdir) else cwd,
                             project_root=config.project_root_for(key))
     try:
-        rc = await danger.pretool_guard_hook({"tool_name": sdk_name, "tool_input": args}, "", None)
-        return "deny" if rc.get("hookSpecificOutput", {}).get("permissionDecision") == "deny" else "allow"
+        rc = await danger.pretool_guard_hook({"tool_name": sdk_name, "tool_input": args}, "", None,
+                                             native_workspace=cwd if sdk_name != "Bash" else None)
+        decision = rc.get("hookSpecificOutput", {})
+        if decision.get("permissionDecision") == "deny":
+            return "deny", decision.get("permissionDecisionReason") or "vococo 未放行这次操作。"
+        return "allow", ""
     finally:
         danger.reset_cwd(tokens)
 
@@ -1085,6 +1089,12 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             dispatch_names = agy_acp._tool_names(agy_tools.BRAIN_NAME, dispatch_tools) | set(dispatch_tools)
             denied_tools = set()
             native_denied_note = ""
+            native_denials: dict[str, str] = {}
+            write_targets: dict[str, tuple[str, str]] = {}
+            failed_writes: set[str] = set()
+
+            def write_target(path, tid):
+                return os.path.normpath(os.path.join(cwd, path)) if path else tid
 
             async def approve(name, call):
                 nonlocal native_denied_note
@@ -1092,10 +1102,17 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     denied_tools.add(name)
                     return "deny"
                 if isinstance(name, str) and name in _NATIVE_GATED:
-                    decision = await _approve_native_tool(name, call, cwd, key)
+                    decision, reason = await _approve_native_tool(name, call, cwd, key)
                     if decision != "allow":
                         denied_tools.add(name)
                         native_denied_note = "Antigravity 的命令或写入未获批准，已跳过。"
+                        tid = call.get("toolCallId")
+                        if isinstance(tid, str) and tid:
+                            native_denials[tid] = danger.redact_secrets(reason)
+                            if name in ("write_file", "edit_file"):
+                                raw = call.get("rawInput") or call.get("args")
+                                path = _agy_tool_path(raw) if isinstance(raw, dict) else ""
+                                failed_writes.add(write_target(path, tid))
                     return decision
                 # 未在本轮挂载/允许的同名工具不能退回到共享 MCP。
                 if isinstance(name, str) and any(tool in name.lower() for tool in brain_tools):
@@ -1158,15 +1175,25 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             tid = payload.get("id") or ""
                             if payload.get("phase") == "start":
                                 has_tool_started = True
+                                args = _agy_tool_input(raw_name, payload.get("input") or {})
+                                if raw_name in ("write_file", "edit_file"):
+                                    write_targets[tid] = (display, write_target(args["file_path"], tid))
                                 yield ToolStarted(display, tid)
-                                yield ToolInput(display, tid,
-                                                _agy_tool_input(raw_name, payload.get("input") or {}))
+                                yield ToolInput(display, tid, args)
                             else:
                                 has_tool_results = True
                                 ok, preview, detail = _agy_tool_result(
                                     raw_name, payload.get("status") or "",
                                     payload.get("output") or "", payload.get("exit_code"))
                                 has_successful_tool |= ok
+                                if (write := write_targets.pop(tid, None)) is not None:
+                                    if ok:
+                                        failed_writes.discard(write[1])
+                                    else:
+                                        failed_writes.add(write[1])
+                                if (reason := native_denials.pop(tid, None)) and not ok:
+                                    # 原生 CLI 将宿主规则拦截也统一写成 user denied。
+                                    preview, detail = reason[:120], reason[:_TOOL_DETAIL_MAX]
                                 yield ToolFinished(display, ok, preview, tid, detail)
                                 if receipt.task and raw_name in dispatch_names:
                                     return
@@ -1225,10 +1252,19 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             else:
                 # 真实 agy 在用户拒绝写工具后可能直接 end_turn 且不产出正文；
                 # 这不是模型故障，给一条明确回执，并视为本轮没有成功执行。
-                denied_only = not "".join(chunks).strip() and bool(denied_tools or receipt.denied_note)
-                if denied_only:
+                has_text = bool("".join(chunks).strip())
+                denied_only = not has_text and bool(denied_tools or receipt.denied_note)
+                for tid, (display, _) in write_targets.items():
+                    if reason := native_denials.get(tid):
+                        yield ToolFinished(display, False, reason[:120], tid, reason[:_TOOL_DETAIL_MAX])
+                if failed_writes:
+                    prefix = "\n\n" if chunks else ""
+                    note = f"{prefix}本轮有 {len(failed_writes)} 个文件写入未成功，详情见工具卡片。"
+                    chunks.append(note)
+                    yield TextDelta(note)
+                elif denied_only:
                     chunks.append(receipt.denied_note or native_denied_note or "已拒绝 Antigravity 的写操作，本轮未执行。")
-                if not "".join(chunks).strip():
+                if not has_text and not denied_only:
                     raise UpstreamError("agy_no_result")
                 if denied_only and (not bound or recovered):
                     pass  # 只发生被拒写操作，不覆盖之前的原生会话
