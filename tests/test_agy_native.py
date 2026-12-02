@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.gateway import agy_acp, agy_handoff, agy_trial, core, settings_store
+from vococo.gateway import agy_acp, agy_handoff, agy_trial, core, settings_store, stats
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
 from vococo.memory import session_store
@@ -36,6 +36,8 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
     monkeypatch.setattr(settings_store, "_PATH", isolated / "settings.json")
     monkeypatch.setattr(agy_trial, "cli_binary", lambda: Path("/bin/sh"))
     monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    monkeypatch.setattr(stats, "_LOGS_DIR", isolated / "claude-logs")
+    monkeypatch.setattr(stats, "_stats_db", None)
     settings_store.set_web_default_model("deepseek-flash")
     called = []
     first_attempt_starts = []
@@ -87,6 +89,9 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
             raise agy_acp.AcpError("agy_unexpected_tool")
         yield "session", NATIVE_ID
         yield "delta", "测试通过"
+        yield "context_usage", (9999, 200000)
+        if model == "gemini-4-neon":
+            yield "turn_usage", {"in_tok": 80, "out_tok": 10, "total_tokens": 100}
         yield "done", None
 
     monkeypatch.setattr(agy_trial, "native_spec", spec)
@@ -101,6 +106,7 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
     runner = GatewayRunner([adapter])
     app = web.Application()
     app.add_routes([web.get("/models", adapter._handle_models), web.post("/model", adapter._handle_model_switch),
+                    web.get("/stats", adapter._handle_stats),
                     web.post("/effort", adapter._handle_effort_switch), web.post("/send", adapter._handle_send)])
     conv = "session:" + uuid.uuid4().hex
 
@@ -167,6 +173,20 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
         assert {HIGH, LOW} <= {x[0] for x in locked["choices"]}
         assert any(group != "agy-native" for _, _, group in locked["choices"])
         assert locked["default"] == "deepseek-flash"
+
+        resp = await client.get("/stats?range=all")
+        assert resp.status == 200, await resp.text()
+        usage = await resp.json()
+        assert usage["overview"]["total_tokens"] == 100
+        rows = {row["model"]: row for row in usage["models"]}
+        assert set(rows) == {HIGH, LOW}
+        assert rows[HIGH]["turns"] == 1 and rows[HIGH]["calls"] is None
+        assert (rows[HIGH]["in_tok"], rows[HIGH]["out_tok"], rows[HIGH]["total_tokens"]) == (80, 10, 100)
+        assert rows[LOW]["turns"] == 3 and rows[LOW]["in_tok"] is None
+        assert rows[HIGH]["cost"] is None and rows[LOW]["cost"] is None
+        session = next(row for row in usage["sessions"] if row["key"] == conv)
+        assert session["tokens"] == 100 and session["ctx"] == 9999
+        assert {row["model"]: row["turns"] for row in session["models"]} == {HIGH: 1, LOW: 3}
 
 
 @pytest.mark.anyio

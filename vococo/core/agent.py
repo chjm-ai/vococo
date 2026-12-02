@@ -424,6 +424,7 @@ class AgentReply:
     # 被预算打断时 ResultMessage 可能不带完整 usage,这个数更可靠
     stream_tokens: int = 0
     budget_exceeded: bool = False  # 本轮是否因超出 token_budget 被提前停止
+    agy_usage: dict[str, str | int] | None = None  # 原生网页轮次，独立于 SDK 用量
 
 
 # 「静默看门狗」收尾说明的开头。describe_llm_error 按它认这句话,不再套「出了点问题」的泛化前缀
