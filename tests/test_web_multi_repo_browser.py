@@ -87,8 +87,18 @@ const server=http.createServer((req,res)=>{
         assert.ok(Math.abs(name.y-button.y)<10,`Agent 名称与汇总换行 ${width}`);
       }
     }
-    data={...data,repo_count:1,changed_repos:0,dirty:0,added:0,removed:0,unmerged:0,
-      unavailable:0,repositories:[repo('很长的仓库名'.repeat(15),0)]};
+    data={...data,repo_count:1,dirty:0,added:0,removed:0,unmerged:0,unavailable:0,
+      repositories:[repo('vococo',0,{branch:'vococo/63fe8590adc84e63ab75d6206340c69c'})]};
+    await page.evaluate(()=>refreshGitQuiet('test'));
+    const branchFit=await page.locator('.git-repo-branch').evaluate(el=>{
+      const button=el.closest('button'), state=button.querySelector('.git-repo-state');
+      return {clipped:el.scrollWidth>el.clientWidth,
+        gap:state.getBoundingClientRect().left-el.getBoundingClientRect().right,
+        expectedGap:parseFloat(getComputedStyle(button).columnGap)};
+    });
+    assert.ok(!branchFit.clipped,'桌面有空间时不应截断常见会话分支');
+    assert.ok(Math.abs(branchFit.gap-branchFit.expectedGap)<1,'分支和状态之间没有多余空白');
+    data={...data,repositories:[repo('很长的仓库名'.repeat(15),0)]};
     await page.evaluate(()=>refreshGitQuiet('test'));
     assert.match(await page.locator('#convGit').innerText(),/很长的仓库名.*session-long-branch.*干净/s);
     assert.match(await page.locator('#convGit').getAttribute('title'),/很长的仓库名.*vococo\/session-long-branch/);

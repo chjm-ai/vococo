@@ -731,10 +731,12 @@
     white-space:nowrap;font-size:var(--fs-sm);color:var(--dim)}
   #convGit{max-width:min(190px,100%)}
   #convGit.multi-repo{max-width:min(calc(var(--sp-5)*17),100%)}
-  #convGit.single-repo:not([hidden]){display:inline-flex;align-items:center;gap:var(--sp-1);vertical-align:middle}
-  #convGit .git-repo-label{display:flex;gap:var(--sp-1);min-width:0;overflow:hidden}
+  #convGit.single-repo:not([hidden]){display:inline-flex;align-items:center;gap:var(--sp-1);vertical-align:middle;
+    max-width:min(calc(var(--sp-5)*23),100%)}
+  /* 短字段按文本取宽，把余量让给长字段，而不是固定比例截断。 */
+  #convGit .git-repo-label{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,max-content);
+    gap:var(--sp-1);min-width:0;overflow:hidden}
   #convGit .git-repo-name,#convGit .git-repo-branch{overflow:hidden;text-overflow:ellipsis}
-  #convGit .git-repo-branch{flex-shrink:0;max-width:45%}
   #convGit .git-repo-state{flex-shrink:0}
   .tgit{font-size:var(--fs-sm);color:var(--dim);font-weight:500;font-variant-numeric:tabular-nums;
     background:var(--panel2);border-radius:var(--r-sm);padding:1.5px var(--sp-2);max-width:190px;
