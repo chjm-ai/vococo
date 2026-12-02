@@ -1170,7 +1170,8 @@ function checkCmdMenu(){
 function modelShort(id){
   if(!id) return "模型";
   const ch=S.models.choices||[];
-  if(id.startsWith("agy-native:")) return ch.find(x=>x[0]===id)?.[1] || id.slice("agy-native:".length);
+  if(id.startsWith("agy-native:")) return ch.find(x=>x[0]===id)?.[1] ||
+    (S.models.chosen_model===id && S.models.chosen_native_label) || id.slice("agy-native:".length);
   // 精确命中,否则按前缀兜底(实跑 id 常带日期,如 claude-haiku-4-5-20251001)
   const c=ch.find(x=>x[0]===id) || ch.find(x=>id.indexOf(x[0])===0 || x[0].indexOf(id)===0);
   if(c) return c[1].replace(/[(（][^)）]*[)）]\s*$/,"").trim();   // 去掉末尾的 （订阅）/（API）标注
@@ -1242,23 +1243,19 @@ function ringSvg(id){
     '</svg>'+
     '<span class="mqtip"></span></'+tag+'>';
 }
-// Carbon 的 ID 无代号后缀；部分目录会把思考档位附在模型 ID 末尾。
-const HIDDEN_AGY_MENU_MODEL = /^agy-native:gemini-pro-orchestrator(?:-(?:neon|argon))?(?:-(?:low|medium|high|xhigh))?$/;
 function renderModelPop(){
   const pop=$("#modelPop"), cur=agyCopyActive() ? "agy-handoff" : curModel();
   const quotaFocused = !pop.hidden && pop.querySelector('.mring[data-m="agy-native"]:focus');
   hideUsageTip();
   const choices = (S.models.choices || []).filter(c=>S.surface!=="call" || c[2]!=="agy-native");
+  const agyQuota = S.surface!=="call" && S.models.agy_quota;
   var html = "";
   var groupsShown = 0;
   MODEL_GROUPS.forEach(function(g){
     const gkey=g[0], gname=g[1];
-    const groupChoices = choices.filter(c=>c[2]===gkey);
-    if(!groupChoices.length) return;
-    // 只隐藏切换按钮；额度和已有会话继续使用完整清单。
-    const items = groupChoices.filter(([id])=>!HIDDEN_AGY_MENU_MODEL.test(id));
+    const items = choices.filter(c=>c[2]===gkey);
+    if(!items.length && !(gkey==="agy-native" && agyQuota)) return;
     const showMeta = QUOTA_GROUPS.includes(gkey);
-    if(!items.length && !showMeta) return;
     if(groupsShown) html += '<div class="mdivider"></div>';
     groupsShown++;
     const meta = showMeta ? '<span class="mgmeta"><span class="mreset" data-m="'+esc(gkey)+'"></span>'+ringSvg(gkey)+'</span>' : "";
@@ -1279,7 +1276,7 @@ function renderModelPop(){
   // 也强制裁成非 visible(CSS 规范:两轴一边非 visible,另一边就跟着裁),
   // 卡片是绝对定位往圆环左侧展开的,会被裁没,看起来就是空白。
   pop.querySelectorAll(".mring").forEach(ring=>bindUsageRing(ring, quotaFocused));
-  loadModelQuotas(choices);
+  loadModelQuotas(choices,agyQuota);
   startQuotaResetClock();
 }
 function bindUsageRing(ring, restoreFocus){
@@ -1579,11 +1576,11 @@ function loadAgyQuota(){
   }
   return agyQuotaRequest;
 }
-function loadModelQuotas(choices){
-  // 额度按账号共享，圆环挂在分组标题上，每组只查一次。
+function loadModelQuotas(choices, agyQuota=false){
+  // 额度按账号共享，圆环不受 Antigravity 型号显示开关影响。
   QUOTA_GROUPS.forEach(function(gkey){
     const rep = choices.find(c=>c[2]===gkey);
-    if(!rep) return;
+    if(!rep && !(gkey==="agy-native" && agyQuota)) return;
     const request = gkey === "agy-native" ? loadAgyQuota() : loadUsage(rep[0]);
     request.then(data=>{
       quotaGroupData[gkey] = data;

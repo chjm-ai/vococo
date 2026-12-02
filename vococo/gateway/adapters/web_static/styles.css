@@ -555,6 +555,9 @@
   .srow .miniact.on{color:var(--accent)}
   .srow .miniact.danger:hover{color:var(--err);background:rgba(209,103,74,.12)}
   .srow.off .sname{color:var(--dim)}
+  [data-modelrow] .sw input:focus-visible + .track{outline:2px solid var(--focus-ring);outline-offset:2px}
+  [data-modelrow] .sw input:disabled + .track{opacity:.5;cursor:wait}
+  #mdConnections > summary{cursor:pointer}
 
   /* 技能作用范围:通用会话 / 明确选择的 Git 编程项目 */
   .skScope{display:flex;gap:4px;margin:12px 0 8px;padding:var(--sp-1);background:var(--panel2);border-radius:var(--r-md);width:max-content}
