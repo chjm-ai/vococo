@@ -2449,8 +2449,10 @@ class WebAdapter:
         key = config.resolve_session_key("web", conv) if conv else ""
         handoff = self._agy_handoff_available(key)
         spec = await agy_trial.native_spec() if self._agy_native_available(key) else {"models": {}}
-        native_choices = {mid: meta["label"] for mid, meta in spec["models"].items()}
-        choices.extend((mid, label, "agy-native") for mid, label in native_choices.items())
+        native_models = spec["models"]
+        hidden = set(settings_store.list_disabled_models()) if native_models else set()
+        native_choices = {mid: meta for mid, meta in self._native_picker_models(native_models).items() if mid not in hidden}
+        choices.extend((mid, meta["label"], "agy-native") for mid, meta in native_choices.items())
         chosen = session_store.get_chosen_model(key) if key else ""
         if key and not chosen:
             chosen = active_model
@@ -2469,9 +2471,11 @@ class WebAdapter:
                 session_store.set_chosen_model(key, norm_id)
                 chosen = norm_id
         efforts, tiers = {}, {}
-        for model, _, group in choices:
+        # 隐藏只影响选择器。仍在用的原生模型保留思考档位，不中断已有会话。
+        active_native = [(chosen, "", "agy-native")] if chosen in native_models and chosen not in native_choices else []
+        for model, _, group in [*choices, *active_native]:
             if group == "agy-native":
-                entry = spec["models"].get(model) or {}
+                entry = native_models.get(model) or {}
                 levels = entry.get("efforts") or []
                 options = model_preferences.for_model(key, model)
                 value = options["effort"] if options["effort"] in levels else entry.get("default_effort", "")
@@ -2496,6 +2500,8 @@ class WebAdapter:
                 "efforts": efforts,
                 "service_tiers": tiers,
                 "agy_handoff": handoff and not agy_trial.is_native_model(chosen),
+                "agy_quota": bool(native_models),
+                "chosen_native_label": (native_models.get(chosen) or {}).get("label", ""),
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
                 "blocked_commands": blocked_model_commands(chosen or active_model),
                 "choices": [[v, label, group] for v, label, group in choices],
@@ -2616,6 +2622,12 @@ class WebAdapter:
             except ValueError:
                 return False
         return agy_trial.accepts_session(key)
+
+    @staticmethod
+    def _native_picker_models(models: dict) -> dict:
+        # Carbon 没有代号后缀。只从选择器和设置隐藏旧三档，不影响已绑定的会话。
+        excluded = r"agy-native:gemini-pro-orchestrator(?:-(?:neon|argon))?(?:-(?:low|medium|high|xhigh))?"
+        return {mid: meta for mid, meta in models.items() if not re.fullmatch(excluded, mid)}
 
     @classmethod
     def _agy_native_available(cls, key: str) -> bool:
@@ -3339,6 +3351,8 @@ class WebAdapter:
     async def _handle_settings(self, request: web.Request) -> web.Response:
         """按页签读取配置；无 section 时保留旧客户端的完整快照。"""
         section = request.query.get("section")
+        if section == "native_models":
+            return web.json_response({"native_models": await self._settings_native_models()})
         if section is not None and section not in {"skills", "mcp", "models", "memory"}:
             return web.json_response({"error": "未知设置分区"}, status=400)
         data = {}
@@ -3374,6 +3388,15 @@ class WebAdapter:
         if section is None:
             data["brain_dir"] = str(config.AI_BRAIN_DIR)
         return web.json_response(data)
+
+    async def _settings_native_models(self) -> list[dict]:
+        # 目录冷启动会联网探测；单独加载，不把常规模型设置卡在上游请求上。
+        spec = await agy_trial.native_spec()
+        disabled = set(settings_store.list_disabled_models())
+        return [
+            {"id": mid, "label": meta["label"], "group": "agy-native", "disabled": mid in disabled}
+            for mid, meta in self._native_picker_models(spec["models"]).items()
+        ]
 
     @_authed
     @_json_body
@@ -3450,9 +3473,10 @@ class WebAdapter:
             return web.json_response({"error": "缺少 id"}, status=400)
         model_id = model_id.strip()
         if action in {"toggle", "toggle_builtin"}:
-            available = {
-                item[0] for item in providers.available_models(MODEL_CHOICES, True)
-            }
+            if agy_trial.is_native_model(model_id):
+                available = self._native_picker_models((await agy_trial.native_spec())["models"])
+            else:
+                available = {item[0] for item in providers.available_models(MODEL_CHOICES, True)}
             if model_id not in available:
                 return web.json_response({"error": "模型不存在"}, status=404)
             settings_store.set_model_disabled(model_id, bool(body.get("disabled")))
@@ -3460,6 +3484,8 @@ class WebAdapter:
         if action == "remove":
             settings_store.remove_web_extra_model(model_id)
             return web.json_response({"ok": True})
+        if agy_trial.is_native_model(model_id) or agy_trial.is_trial_model(model_id):
+            return web.json_response({"error": "Antigravity 型号由上游提供，只能显示或隐藏"}, status=400)
         err = self._save_model_configuration(model_id, body)
         if err:
             return web.json_response({"error": err}, status=400)

@@ -40,11 +40,14 @@ with tempfile.TemporaryDirectory() as directory:
     browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_EXECUTABLE});
     const page=await browser.newPage();
     await page.goto(origin);
-    await page.setContent('<button id="settingsBtn"></button><button id="setClose"></button><div id="setTabs"></div><div id="setModal"><div class="setbox"><div class="setbody"><div class="setpane" id="setPane"></div></div></div></div><div id="convBody"></div><div id="messages"></div>');
+    await page.setContent('<button id="settingsBtn"></button><button id="setClose"></button><div id="setTabs"></div><div id="setModal"><div class="setbox"><div class="setbody"><div class="setpane" id="setPane"></div></div></div></div><div id="convBody"></div><div id="messages"></div><div id="modelPop" hidden></div>');
     await page.addStyleTag({path:path.join(staticDir,'styles.css')});
     await page.addScriptTag({content:`
       const $=selector=>document.querySelector(selector);
       const S={model:'gpt-6.1-sol',models:{},conv:''};
+      const vococoLazy={ready(){}}, sessionModels=new Map(), permConvId=id=>id;
+      let modelsLoadSeq=0;
+      function setModel(id){ S.model=id||''; }
       const ic=()=>'';
       const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
       const api=(url,options)=>fetch(url,options);
@@ -103,8 +106,10 @@ with tempfile.TemporaryDirectory() as directory:
     await page.waitForFunction(()=>S.models.choices.some(m=>m[1]==='已改名'));
     await page.locator('[data-modelrow="gpt-new-browser"] .track').click();
     await page.waitForFunction(()=>!S.models.choices.some(m=>m[0]==='gpt-new-browser'));
+    await page.locator('[data-md-filter="hidden"]').click();
     await page.locator('[data-modelrow="gpt-new-browser"] .track').click();
     await page.waitForFunction(()=>S.models.choices.some(m=>m[0]==='gpt-new-browser'));
+    await page.locator('[data-md-filter="shown"]').click();
     await page.locator('[data-modelrow="gpt-6.1-terra"] [data-mdedit]').click();
     assert.equal(await page.locator('#mdProvider').isDisabled(),true);
     await page.locator('#mdLabel').fill('Terra 热更新');
@@ -118,6 +123,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert.equal(await page.evaluate(()=>S.models.choices.some(m=>m[0]==='gpt-wrong-route')),false);
     await page.locator('#mdCancel').click();
     page.on('dialog',dialog=>dialog.accept());
+    await page.locator('[data-modelrow="gpt-new-browser"] [data-mdedit]').click();
     await page.locator('[data-mddel="gpt-new-browser"]').click();
     await page.waitForFunction(()=>!S.models.choices.some(m=>m[0]==='gpt-new-browser'));
     assert.equal(await page.evaluate(()=>S.model),'gpt-6.1-sol');

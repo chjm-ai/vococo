@@ -89,3 +89,36 @@ renderSkillPane=()=>draws.push('skill'); drawStats=()=>draws.push(ST.data?.range
 """
     result = subprocess.run([node, '-'], input=test, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+def test_model_list_shows_overrides_once_and_can_filter_hidden_models():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('需要 Node 执行设置前端逻辑')
+    static = Path(__file__).resolve().parents[1] / 'vococo/gateway/adapters/web_static'
+    core = (static / 'app-core.js').read_text()
+    script = core[core.index('function html(strings'):core.index('// 标题栏弹层互斥')]
+    script += (static / 'settings.js').read_text()
+    test = """
+const assert=require('node:assert/strict');
+const $=()=>({}), vococoLazy={ready(){}}, esc=s=>String(s).replaceAll('<','&lt;');
+""" + script + """
+const md={active:'relay/claude-sonnet',providers:[{name:'relay',label:'API 中转'}],choices:[
+  {id:'relay/claude-sonnet',config_id:'claude-sonnet',label:'手填显示名',provider:'relay',group:'api'},
+  {id:'agy-native:gemini-4-neon',label:'Gemini 4 Neon',group:'agy-native',disabled:true}
+],custom:[{id:'claude-sonnet',label:'原始配置'},{id:'orphan',label:'无连接'}]};
+const shown=modelListHtml(md);
+assert.match(shown,/显示中 1/); assert.match(shown,/已隐藏 1/); assert.match(shown,/全部 3/);
+assert.match(shown,/API 中转/); assert.match(shown,/新会话默认/); assert.doesNotMatch(shown,/Gemini 4 Neon|原始配置/);
+SET.modelFilter='hidden';
+const hidden=modelListHtml(md);
+assert.match(hidden,/data-modelrow="agy-native:gemini-4-neon"/);
+assert.match(hidden,/aria-label="在聊天列表显示 Gemini 4 Neon"/);
+assert.doesNotMatch(hidden,/data-mdedit=|data-modelrow="relay/);
+SET.modelFilter='all';
+const all=modelListHtml(md);
+assert.equal((all.match(/data-modelrow=/g)||[]).length,3);
+assert.match(all,/暂不可用/); assert.doesNotMatch(all,/data-modeltgl="orphan"/);
+"""
+    result = subprocess.run([node, '-'], input=test, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr

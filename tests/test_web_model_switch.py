@@ -25,39 +25,33 @@ def test_handoff_dialog_is_not_inside_a_surface_hidden_by_chat_mode():
     assert dialog < page.index('<main id="callView"')
 
 
-def test_model_menu_hides_only_the_three_orchestrator_entries():
+def test_model_menu_keeps_quota_for_hidden_antigravity_models():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("function modelShort("):page.index("var usageTipEl =")]
     _run_node(source, r'''
 const assert=require("node:assert/strict");
-const hidden=[
-  ["agy-native:gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "agy-native"],
-  ["agy-native:gemini-pro-orchestrator", "Orchestrator (Carbon)", "agy-native"],
-  ["agy-native:gemini-pro-orchestrator-argon", "Orchestrator (Argon)", "agy-native"]
-];
-const variant=[hidden[0][0]+"-high", hidden[0][1], "agy-native"];
+const hidden="agy-native:gemini-pro-orchestrator-neon";
 const agy=["agy-native:gemini-4-neon", "Gemini 4 Neon", "agy-native"];
-const nextOrchestrator=["agy-native:gemini-pro-orchestrator-other", "Orchestrator (Other)", "agy-native"];
 const apiModel=["deepseek-flash", "DeepSeek Flash", "api"];
-const S={surface:"chat", model:hidden[0][0], models:{choices:[...hidden, variant, agy, nextOrchestrator, apiModel]}};
+const S={surface:"chat", model:hidden, models:{choices:[agy,apiModel],
+  chosen_model:hidden, chosen_native_label:"Orchestrator (Neon)", agy_quota:true}};
 const pop={querySelector:()=>null, querySelectorAll:()=>[]};
 const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, startQuotaResetClock=()=>{}, hideUsageTip=()=>{};
-let quotaChoices;
-const loadModelQuotas=choices=>{ quotaChoices=choices; };
-const renders=([id])=>pop.innerHTML.includes('data-m="'+id+'"');
+let quotaArgs;
+const loadModelQuotas=(...args)=>{ quotaArgs=args; };
+const renders=id=>pop.innerHTML.includes('data-m="'+id+'"');
 renderModelPop();
-for (const model of [...hidden, variant]) assert.ok(!renders(model));
-for (const model of [agy, nextOrchestrator, apiModel]) assert.ok(renders(model));
-assert.equal(modelShort(curModel()),hidden[0][1],"已有会话仍显示当前模型名");
-S.models.choices=[...hidden, apiModel];
+assert.ok(!renders(hidden)); assert.ok(renders(agy[0]));
+assert.equal(modelShort(curModel()),"Orchestrator (Neon)","已有会话仍显示当前模型名");
+S.models.choices=[apiModel];
 renderModelPop();
 assert.match(pop.innerHTML,/Antigravity<\/span><span class="mgmeta"><span class="mreset" data-m="agy-native"><\/span><button class="mring" data-m="agy-native"/,
-  "即使隐藏全部 AGY 模型，也要保留与 GPT 同样的重置时间和额度圆环");
-assert.deepEqual(quotaChoices,[...hidden, apiModel]);
+  "即使隐藏全部 AGY 模型，也要保留重置时间和额度圆环");
+assert.deepEqual(quotaArgs,[[apiModel],true]);
 S.surface="call";
 renderModelPop();
-assert.ok(!renders(["agy-native"]));
-assert.deepEqual(quotaChoices,[apiModel]);
+assert.ok(!renders("agy-native"));
+assert.deepEqual(quotaArgs,[[apiModel],false]);
 ''')
 
 

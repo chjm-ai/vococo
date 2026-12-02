@@ -95,6 +95,53 @@ async def test_settings_keep_same_name_claude_capabilities_separate(settings_mod
     assert settings_store.list_web_extra_models()[0]["id"] == alias
 
 
+@pytest.mark.anyio
+async def test_native_model_visibility_keeps_the_existing_session_model(settings_models_app, isolated, monkeypatch):
+    from vococo.gateway import agy_trial
+    from vococo.memory import session_store
+
+    hidden = "agy-native:gemini-4-neon"
+    visible = "agy-native:gemini-4-argon"
+    conv = "session:529298af43a0463d954eea960c690e6c"
+    monkeypatch.setattr(settings_store, "_PATH", isolated / "settings.json")
+    monkeypatch.setattr(WebAdapter, "_agy_native_available", lambda _, key: key == conv)
+    excluded = ["agy-native:gemini-pro-orchestrator" + suffix for suffix in ("", "-neon-high", "-argon")]
+    calls = 0
+
+    async def catalog():
+        nonlocal calls
+        calls += 1
+        return {"models": {m: {"label": m.split(":", 1)[1], "efforts": ["high"],
+                               "default_effort": "high"} for m in (hidden, visible, *excluded)}}
+
+    monkeypatch.setattr(agy_trial, "native_spec", catalog)
+    session_store.bind_session(conv, agent_id="general")
+    session_store.set_chosen_model(conv, hidden)
+    async with TestClient(TestServer(settings_models_app)) as client:
+        assert (await client.get("/settings?section=models")).ok
+        assert (await client.get("/settings")).ok
+        assert calls == 0  # 不让常规设置等待上游目录探测。
+        response = await client.post("/settings/model", json={"action": "toggle", "id": hidden, "disabled": True})
+        assert response.status == 200, await response.text()
+        settings = (await (await client.get("/settings?section=native_models")).json())["native_models"]
+        assert {m["id"]: m["disabled"] for m in settings} == {
+            hidden: True, visible: False,
+        }
+        catalog_response = await (await client.get("/models", params={"conv": conv})).json()
+        assert {m[0] for m in catalog_response["choices"] if m[2] == "agy-native"} == {visible}
+        assert catalog_response["chosen_model"] == hidden
+        assert catalog_response["efforts"][hidden]["value"] == "high"
+        assert (await client.post("/settings/model", json={"action": "toggle", "id": visible, "disabled": True})).ok
+        no_native = await (await client.get("/models", params={"conv": conv})).json()
+        assert not any(m[2] == "agy-native" for m in no_native["choices"]) and no_native["agy_quota"]
+        for model in (hidden, visible):
+            assert (await client.post("/settings/model", json={"action": "toggle", "id": model, "disabled": False})).ok
+        restored = await (await client.get("/models", params={"conv": conv})).json()
+        assert {m[0] for m in restored["choices"] if m[2] == "agy-native"} == {hidden, visible}
+        assert (await client.post("/settings/model", json={"action": "toggle", "id": "agy-native:missing", "disabled": True})).status == 404
+        assert (await client.post("/settings/model", json={"id": hidden, "label": "手填原生型号"})).status == 400
+
+
 @pytest.fixture
 def model_settings(monkeypatch):
     choices = [
