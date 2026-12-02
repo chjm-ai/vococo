@@ -3143,34 +3143,11 @@ class WebAdapter:
 
     @_authed
     async def _handle_conv_git(self, request: web.Request) -> web.Response:
-        """优先汇总 Agent 当前会话的仓库副本，兼容旧项目会话。"""
+        """只返回当前会话使用的 Git 副本，不展示 Agent 的仓库候选。"""
         key = config.resolve_session_key("web", request.query.get("conv", ""))
         if key.startswith("session:") and not session_store.session_binding(key):
             return web.json_response({"is_project": False})  # 草稿还没有仓库副本
-        repositories = await git_status.session_repository_status(key)
-        if repositories is not None:
-            return web.json_response(repositories)
-        # task: 等非项目 key 认不出项目 hash,补 get_worktree 兜底(与 core.py 一致)
-        cwd = config.project_cwd_for(key) or session_store.get_worktree(key)
-        if not cwd:
-            return web.json_response({"is_project": False})
-        info = await git_status.git_status(cwd)
-        # 项目名取"仓库根目录"的文件夹名,而不是 cwd —— cwd 在有独立 worktree 的会话
-        # 里是 data/worktrees/<hash>/<slug>,basename 是会话 slug,长得跟分支名一样,
-        # 标题栏就会显示成"分支名"而不是真正的项目名。
-        proj_root = config.project_root_for(key)
-        if proj_root is None and cwd:
-            # task: 等会话 key 无项目 hash,project_root_for 取不到;worktree 路径是
-            # <项目根>/data/worktrees/<hash>/<slug>,从路径反推项目根
-            p = Path(cwd)
-            if p.parent.parent.name == "worktrees":
-                proj_root = str(p.parent.parent.parent.parent)
-        proj_root = proj_root or cwd
-        info.update(
-            is_project=True, bound_project=True, path=cwd,
-            name=os.path.basename(proj_root) or proj_root, project_path=proj_root,
-        )
-        return web.json_response(info)
+        return web.json_response(await git_status.session_repository_status(key))
 
     @_authed
     @_json_body

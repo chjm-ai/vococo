@@ -642,6 +642,6 @@ async def test_project_agent_prepares_additional_unlinked_repository(isolated, m
     assert binding.source == source
     assert session_store.get_worktree(key) is None  # 不抢占主项目副本绑定。
     rows = _session_repositories(key, owner)
-    assert {row["project_path"] for row in rows} == {str(primary), str(source)}
+    assert [row["project_path"] for row in rows] == [str(source)]  # 未准备的主仓不显示。
     permissions.set_session(key, "standard")
     assert not danger._inside_agent_writable(str(binding.checkout / "article.md"), str(primary))

@@ -1,4 +1,4 @@
-"""多仓库优先读会话副本；尚无副本时只读原仓库，不隐式创建副本。"""
+"""标题栏只读当前会话已准备的 Git 副本。"""
 import subprocess
 from pathlib import Path
 
@@ -60,7 +60,6 @@ async def test_totals_include_all_current_session_copies_not_source_or_other_ses
 
     result = await git_status.session_repository_status(key)
     assert result["repo_count"] == 3
-    assert result["changed_repos"] == 2
     assert result["dirty"] == 3  # 未跟踪目录按文件计数，而不是算作一个目录。
     assert (result["added"], result["removed"], result["unmerged"]) == (2, 1, 1)
     assert result["unavailable"] == 0
@@ -68,51 +67,25 @@ async def test_totals_include_all_current_session_copies_not_source_or_other_ses
 
 
 @pytest.mark.anyio
-async def test_missing_copies_read_source_without_initializing_or_writing(isolated):
+async def test_agent_candidate_repositories_are_not_status_until_prepared(isolated):
     _, sources, key = owner_with_repositories(isolated)
     (sources[0] / "dirty.txt").write_text("主目录的变化\n")
-    before = git(sources[0], "status", "--porcelain=v1")
-    index_stamp = (sources[0] / ".git" / "index").stat().st_mtime_ns
-    result = await git_status.session_repository_status(key)
-    assert result["repo_count"] == 3
-    assert result["unavailable"] == 0
-    assert result["dirty"] == result["changed_repos"] == 1
-    assert [row["dirty"] for row in result["repositories"]] == [1, 0, 0]
-    for row, source in zip(result["repositories"], sources):
-        assert row["state"] == "ready"
-        assert row["scope"] == "shared"
-        assert row["path"] == row["project_path"] == str(source)
-    assert (sources[0] / ".git" / "index").stat().st_mtime_ns == index_stamp
-    assert git(sources[0], "status", "--porcelain=v1") == before
+    assert await git_status.session_repository_status(key) == {"is_project": False}
     assert not (config.AGENT_WORKSPACES_DIR / ".repositories").exists()
+    binding = business_repositories.prepare_for_session(key, str(sources[0]))
+    result = await git_status.session_repository_status(key)
+    row, = result["repositories"]
+    assert (row["path"], row["scope"], row["dirty"]) == (str(binding.checkout), "session", 0)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("missing_copy", [None, "removed-copy"])
-async def test_missing_project_copy_reads_original_repository(isolated, missing_copy):
+async def test_checkout_without_git_marker_cannot_read_parent_repository(isolated):
     source = repository(isolated / "project")
-    (source / "file.txt").write_text("shared change\n")
-    copy_path = str(isolated / missing_copy) if missing_copy else None
-    result = await git_status._repository_status({"project_path": str(source), "path": copy_path})
-    assert result["state"] == "ready"
-    assert result["scope"] == "shared"
-    assert result["path"] == str(source)
-    assert result["dirty"] == 1
-    assert not copy_path or not Path(copy_path).exists()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("problem", ["missing", "broken_index"])
-async def test_unavailable_original_without_copy_is_error_not_clean(isolated, problem):
-    source = repository(isolated / "project")
-    if problem == "missing":
-        source.rename(source.with_name("moved-project"))
-    else:
-        (source / ".git" / "index").write_text("损坏的索引\n")
-    result = await git_status._repository_status({"project_path": str(source), "path": None})
+    invalid_copy = source / "not-a-worktree"
+    invalid_copy.mkdir()
+    (source / "file.txt").write_text("不显示原仓改动\n")
+    result = await git_status._repository_status({"project_path": str(source), "path": str(invalid_copy)})
     assert result["state"] == "error"
-    assert result["scope"] == "shared"
-    assert result["path"] == str(source)
     assert "dirty" not in result
 
 
@@ -127,7 +100,7 @@ async def test_failed_repository_does_not_hide_healthy_one(isolated):
     (policy.repositories[1].checkout / "file.txt").write_text("healthy\n")
     result = await git_status.session_repository_status(key)
     assert result["repositories"][0]["state"] == "error"
-    assert result["unavailable"] == result["dirty"] == result["changed_repos"] == 1
+    assert result["unavailable"] == result["dirty"] == 1
 
 
 @pytest.mark.anyio
@@ -136,29 +109,28 @@ async def test_project_worktree_and_bound_copies_are_deduplicated(isolated):
     owner = agents.create("开发", str(source))
     agents.update(owner["id"], repositories=[str(source), str(extra)])
     key = agents.main_session_key(owner)
+    assert await git_status.session_repository_status(key) == {"is_project": False}
     worktree = isolated / "session-worktree"
     git(source, "worktree", "add", "-b", "session", str(worktree))
     session_store.set_worktree(key, str(worktree))
+    binding = business_repositories.prepare_for_session(key, str(source))
+    extra_copy = business_repositories.prepare_for_session(key, str(extra))
     (worktree / "file.txt").write_text("only-session\n")
     (source / "unrelated.txt").write_text("不能计入\n")
     result = await git_status.session_repository_status(key)
-    assert result["repo_count"] == 2
+    assert [row["path"] for row in result["repositories"]] == [str(worktree), str(extra_copy.checkout)]
     assert result["dirty"] == 1
-    assert result["unavailable"] == 0
-    assert result["repositories"][0]["path"] == str(worktree)
-    session_store.set_worktree(key, "")
+    session_store.set_worktree(key, str(source))  # 不接受把原仓登记成工作树的旧记录。
     result = await git_status.session_repository_status(key)
-    assert result["dirty"] == 1
-    assert result["unavailable"] == 0
-    assert result["repositories"][0]["path"] == str(source)
-    assert all(row["scope"] == "shared" for row in result["repositories"])
+    assert [row["path"] for row in result["repositories"]] == [str(binding.checkout), str(extra_copy.checkout)]
+    assert result["dirty"] == 0
 
 
 @pytest.mark.anyio
-async def test_agent_without_repositories_hides_git_and_legacy_session_falls_back(isolated):
+async def test_agent_and_legacy_sessions_without_worktrees_hide_git(isolated):
     owner = agents.create("没有仓库")
     assert await git_status.session_repository_status(agents.main_session_key(owner)) == {"is_project": False}
-    assert await git_status.session_repository_status("web:legacy-chat") is None
+    assert await git_status.session_repository_status("web:legacy-chat") == {"is_project": False}
 
 
 @pytest.mark.anyio
@@ -217,86 +189,46 @@ async def test_new_branch_without_commits_can_show_staged_lines(isolated, has_ma
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("writable", [True, False])
-async def test_linked_git_directory_is_shown_without_repository_binding(isolated, monkeypatch, writable):
-    source = repository(isolated / "linked-repo")
-    (source / "file.txt").write_text("linked change\n")
-    documents = isolated / "documents"
-    documents.mkdir()
-    owner = agents.create("业务")
-    agents.update(owner["id"], links=[{"path": str(source), "writable": writable},
-                                     {"path": str(documents), "writable": False}])
-    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
-    app = web.Application()
-    app.add_routes([web.get("/conv/git", WebAdapter()._handle_conv_git)])
-    before = git(source, "status", "--porcelain=v1")
-    index_stamp = (source / ".git" / "index").stat().st_mtime_ns
-    async with TestClient(TestServer(app)) as client:
-        response = await client.get("/conv/git", params={"conv": owner["main_conv"]})
-        assert response.status == 200
-        result = await response.json()
-    assert result["is_project"] is True
-    assert result["repo_count"] == result["dirty"] == 1
-    row, = result["repositories"]
-    assert row["scope"] == "shared"
-    assert row["path"] == row["project_path"] == str(source)
-    assert row["state"] == "ready"
-    assert (source / ".git" / "index").stat().st_mtime_ns == index_stamp
-    assert git(source, "status", "--porcelain=v1") == before
-    assert not (config.AGENT_WORKSPACES_DIR / ".repositories").exists()
-
-
-@pytest.mark.anyio
-async def test_linked_subdirectory_and_alias_are_deduplicated(isolated):
-    source = repository(isolated / "source")
+async def test_linked_sources_show_only_after_current_task_prepares_them(isolated, monkeypatch):
+    source, unused = repository(isolated / "source"), repository(isolated / "unused")
     nested = source / "nested"
     nested.mkdir()
-    alias = isolated / "alias"
-    alias.symlink_to(source, target_is_directory=True)
     owner = agents.create("业务")
+    key = agents.main_session_key(owner)
     agents.update(owner["id"], links=[{"path": str(path), "writable": True}
-                                     for path in (source, nested, alias)])
-    result = await git_status.session_repository_status(agents.main_session_key(owner))
-    assert result["repo_count"] == 1
-    assert result["repositories"][0]["path"] == str(source)
+                                     for path in (source, nested, unused)])
+    (unused / "file.txt").write_text("原仓改动，不计入\n")
 
+    def unexpected_probe(_):
+        pytest.fail("没有会话副本时不应探测 Agent 关联目录")
 
-@pytest.mark.anyio
-async def test_bound_session_copy_takes_priority_over_linked_source(isolated):
-    owner, sources, key = owner_with_repositories(isolated)
-    agents.update(owner["id"], links=[{"path": str(sources[0]), "writable": True}])
-    policy = execution.policy_for_session(key)
-    await execution.prepare_repositories(policy)
-    (sources[0] / "source-only.txt").write_text("不混入会话副本\n")
-    linked = repository(isolated / "extra-linked")
-    (linked / "file.txt").write_text("shared\n")
-    agents.update(owner["id"], links=[{"path": str(path), "writable": True}
-                                     for path in (sources[0], linked)])
+    with monkeypatch.context() as patch:
+        patch.setattr(business_repositories, "repository_sources", unexpected_probe)
+        assert await git_status.session_repository_status(key) == {"is_project": False}
+    binding = business_repositories.prepare_for_session(key, str(source))
+    (binding.checkout / "file.txt").write_text("会话改动\n")
     result = await git_status.session_repository_status(key)
-    assert result["repo_count"] == 2  # 关联列表是完整配置，取消的旧仓库不会复活。
-    assert result["dirty"] == 1
-    assert result["repositories"][0]["scope"] == "session"
-    assert result["repositories"][-1]["scope"] == "shared"
+    row, = result["repositories"]
+    assert (row["path"], row["scope"], row["dirty"]) == (str(binding.checkout), "session", 1)
 
 
 @pytest.mark.anyio
-async def test_broken_linked_repository_does_not_hide_healthy_link(isolated):
-    source, healthy = repository(isolated / "broken"), repository(isolated / "healthy")
-    owner = agents.create("业务")
-    agents.update(owner["id"], links=[{"path": str(path), "writable": True}
-                                     for path in (source, healthy)])
-    (source / ".git" / "index").write_text("损坏索引\n")
-    (healthy / "file.txt").write_text("healthy\n")
-    result = await git_status.session_repository_status(agents.main_session_key(owner))
-    assert result["repo_count"] == 2
-    assert result["unavailable"] == result["dirty"] == 1
-    assert result["repositories"][0]["scope"] == "shared"
-    assert result["repositories"][0]["state"] == "error"
+async def test_chat_hides_repositories_even_with_legacy_worktree_record(isolated):
+    from vococo.memory import chats
+
+    source = repository(isolated / "project")
+    owner = agents.create("开发", str(source))
+    key = chats.create(owner["id"])["conv"]
+    checkout = isolated / "legacy-checkout"
+    git(source, "worktree", "add", "-b", "legacy-chat", str(checkout))
+    session_store.set_worktree(key, str(checkout))
+    assert await git_status.session_repository_status(key) == {"is_project": False}
 
 
 @pytest.mark.anyio
 async def test_conv_git_endpoint_returns_multi_repo_summary(isolated, monkeypatch):
-    owner, _, _ = owner_with_repositories(isolated)
+    owner, _, key = owner_with_repositories(isolated)
+    await execution.prepare_repositories(execution.policy_for_session(key))
     monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
     app = web.Application()
     app.add_routes([web.get("/conv/git", WebAdapter()._handle_conv_git)])
@@ -341,6 +273,20 @@ async def test_general_chat_shows_only_its_prepared_repository(isolated, monkeyp
         assert (row["name"], row["path"], row["branch"]) == (source.name, str(binding.checkout), binding.branch)
         assert (row["scope"], row["state"], row["dirty"]) == ("session", "ready", 1)
         assert await status_for(other_key) == {"is_project": False}
+
+
+@pytest.mark.anyio
+async def test_approved_worktree_visible_during_limited_turn_without_granting_execution_access(isolated, monkeypatch):
+    source = repository(isolated / "approved")
+    owner = agents.create("业务")
+    key = agents.main_session_key(owner)
+    monkeypatch.setattr(session_store, "active_source_access", lambda _: {"mode": "standard"})
+    binding = business_repositories.prepare_for_session(key, str(source), "approved")
+    assert business_repositories.session_sources(owner, key) == []
+    result = await git_status.session_repository_status(key)
+    row, = result["repositories"]
+    assert row["path"] == str(binding.checkout)
+    assert row["state"] == "ready"
 
 
 @pytest.mark.anyio

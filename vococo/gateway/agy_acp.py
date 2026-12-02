@@ -99,7 +99,7 @@ def _tool_output(update: dict) -> tuple[str, int | None]:
     return '', code
 
 
-def _tool_events(update: dict, state: tuple[set[str], set[str]]):
+def _tool_events(update: dict, state: tuple[dict[str, str], set[str]]):
     """把一个 tool_call/tool_call_update 归并成 start/end 事件列表。
 
     同一个 toolCallId 只发一次 start、一次 end；pending/in_progress 之类的中转状态
@@ -113,12 +113,13 @@ def _tool_events(update: dict, state: tuple[set[str], set[str]]):
     status = update.get('status') if isinstance(update.get('status'), str) else ''
     events = []
     if tid not in started:
-        started.add(tid)
         raw = update.get('rawInput') or update.get('args') or {}
         events.append(('tool', {'phase': 'start', 'id': tid, 'name': name,
                                 'title': update.get('title') or '',
                                 'kind': update.get('kind') or '',
                                 'input': raw if isinstance(raw, dict) else {}}))
+    name = name or started.get(tid, '')  # ACP 终态可以只给调用 ID，不重复工具名。
+    started[tid] = name
     if status in _TOOL_DONE and tid not in ended:
         ended.add(tid)
         output, code = _tool_output(update)
@@ -266,7 +267,7 @@ class _Client:
         if check_deadline:
             check_deadline()
         await self._send({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
-        tool_state: tuple[set[str], set[str]] = (set(), set())
+        tool_state: tuple[dict[str, str], set[str]] = ({}, set())
         notified = None
         setting_model = method == 'session/set_model' or stage == 'model'
         prompt_session = params.get('sessionId') if method == 'session/prompt' else None

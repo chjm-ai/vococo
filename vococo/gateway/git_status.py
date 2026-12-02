@@ -109,85 +109,57 @@ async def git_status(cwd: str) -> dict:
     }
 
 
-def _primary_repository(session_key: str, agent: dict) -> dict | None:
+def _primary_repository(session_key: str, agent: dict | None) -> dict | None:
     from .. import config
     from ..core import tasks
     from ..memory import session_store
 
-    if agent.get("execution_mode") != "project":
+    if agent and agent.get("execution_mode") != "project":
         return None
     checkout = session_store.get_worktree(session_key)
-    source = config.project_root_for(session_key) or agent.get("workdir")
-    if checkout:
-        task = tasks.task_for_session(session_key)
-        source = (task or {}).get("cwd") or source
-        if not source:
-            path = Path(checkout)
-            source = path.parents[3] if len(path.parents) > 3 and path.parent.parent.name == "worktrees" else path
-    return {"project_path": str(Path(source).resolve()), "path": checkout} if source else None
+    if not checkout or not Path(checkout).is_dir():
+        return None
+    task = tasks.task_for_session(session_key)
+    source = (task or {}).get("cwd") or config.project_root_for(session_key) or (agent or {}).get("workdir")
+    path = Path(checkout)
+    if source and Path(source).resolve() == path.resolve():
+        return None  # 旧记录可能指向原目录，不应把它计为当前会话的改动。
+    if not source:
+        source = path.parents[3] if len(path.parents) > 3 and path.parent.parent.name == "worktrees" else path
+    return {"project_path": str(Path(source).resolve()), "path": checkout}
 
 
-def _session_repositories(session_key: str, agent: dict) -> list[dict]:
-    from ..core.business_repositories import copy_for_source, session_sources
+def _session_repositories(session_key: str, agent: dict | None) -> list[dict]:
+    from ..core.business_repositories import copy_for_source, session_copy_root, session_sources
+    from ..memory import session_store
 
     primary = _primary_repository(session_key, agent)
     repositories = [primary] if primary else []
-    for source in session_sources(agent, session_key):
+    if not agent or not session_copy_root(agent["id"], session_key).is_dir():
+        return repositories
+    sources = session_sources(agent, session_key)
+    # 面板只读：回合中的自动权限隔离不能隐藏该会话已获批的工作树，也不授予写权限。
+    approved = (source for source, grant in session_store.repository_grants(session_key, agent["id"]).items()
+                if grant == "approved")
+    for source in dict.fromkeys([*sources, *approved]):
+        if primary and source == primary["project_path"]:
+            continue
         try:
             binding = copy_for_source(agent["id"], session_key, source)
-            if source not in agent.get("repositories", []) and not binding.checkout.exists():
-                continue  # 尚未执行的关联仓库继续展示原目录状态，不隐式创建副本。
-            row = {"project_path": str(binding.source), "path": str(binding.checkout)}
+            if not binding.checkout.is_dir():
+                continue  # Agent 配置只是候选，不能用原仓状态填充会话状态。
+            repositories.append({"project_path": str(binding.source), "path": str(binding.checkout)})
         except (OSError, ValueError):
-            row = {"project_path": source, "path": None, "state": "error"}
-        if not any(item["project_path"] == row["project_path"] for item in repositories):
-            repositories.append(row)
+            repositories.append({"project_path": source, "path": None, "state": "error"})
     return repositories
-
-
-async def _linked_repository(link: dict) -> dict | None:
-    """只检查显式关联目录，不递归搜索，也不把普通资料目录当仓库。"""
-    path = Path(link["path"]).expanduser().resolve()
-    code, root, _ = await run_git(str(path), "rev-parse", "--show-toplevel")
-    if code != 0:
-        if not (path / ".git").exists():
-            return None
-        return {"project_path": str(path), "path": str(path), "scope": "shared", "state": "error"}
-    root = str(Path(root.strip()).resolve())
-    return {"project_path": root, "path": root, "scope": "shared"}
-
-
-async def _linked_repositories(agent: dict, repositories: list[dict]) -> list[dict]:
-    semaphore = asyncio.Semaphore(4)
-
-    async def discover(link):
-        async with semaphore:
-            try:
-                return await _linked_repository(link)
-            except (OSError, ValueError):
-                return {"project_path": link["path"], "path": link["path"],
-                        "scope": "shared", "state": "error"}
-
-    linked = await asyncio.gather(*(discover(link) for link in agent.get("links", [])))
-    sources = {row["project_path"] for row in repositories}
-    result = []
-    for row in linked:
-        # 已绑定副本时保持原来的会话隔离口径，同源关联和目录别名不重复计数。
-        if row is not None and row["project_path"] not in sources:
-            sources.add(row["project_path"])
-            result.append(row)
-    return result
 
 
 async def _repository_status(repository: dict) -> dict:
     source, cwd = repository["project_path"], repository["path"]
     row = {"scope": "session", **repository, "name": Path(source).name}
-    if row.get("state") == "error":
-        return row
-    # 状态展示不创建副本；尚无副本时只读原仓库，不影响执行时的隔离。
-    if not cwd or not Path(cwd).exists():
-        cwd = source
-        row.update(path=source, scope="shared")
+    # 不回退原仓；连 .git 都没有时，也不能误读到上级目录的仓库。
+    if not cwd or not (Path(cwd) / ".git").exists():
+        return {**row, "state": "error"}
     info = await git_status(cwd)
     state = "error" if info.get("error") or not info.get("is_repo") else "ready"
     return {**row, **info, "state": state}
@@ -195,25 +167,22 @@ async def _repository_status(repository: dict) -> dict:
 
 def _aggregate_repositories(repositories: list[dict], name: str) -> dict:
     ready = [row for row in repositories if row["state"] == "ready"]
-    changed = sum(bool(row["dirty"] or row["unmerged"]) for row in ready)
     totals = {field: sum(row[field] for row in ready)
               for field in ("dirty", "added", "removed", "unmerged")}
     return {"is_project": True, "name": name, "repositories": repositories,
-            "repo_count": len(repositories), "changed_repos": changed,
-            "unavailable": len(repositories) - len(ready), **totals}
+            "repo_count": len(repositories), "unavailable": len(repositories) - len(ready), **totals}
 
 
-async def session_repository_status(session_key: str) -> dict | None:
-    """汇总会话副本与显式关联的共享仓库；旧的普通会话由调用方兼容处理。"""
-    from ..memory import agents
+async def session_repository_status(session_key: str) -> dict:
+    """标题栏只汇总当前会话已准备的 Git 副本。"""
+    from ..memory import agents, chats
 
+    if chats.mode(session_key) == "chat":
+        return {"is_project": False}
     agent = agents.agent_for_session(session_key)
-    if not agent:
-        return None
     repositories = await asyncio.to_thread(_session_repositories, session_key, agent)
-    repositories.extend(await _linked_repositories(agent, repositories))
     if not repositories:
-        return None if agent["id"] == agents.GENERAL_ID else {"is_project": False}
+        return {"is_project": False}
     # 限制同时运行的 Git 进程数，多个仓库故障时也不会无限阻塞标题栏。
     semaphore = asyncio.Semaphore(4)
 
@@ -225,4 +194,4 @@ async def session_repository_status(session_key: str) -> dict | None:
                 return {**repository, "name": Path(repository["project_path"]).name, "state": "error"}
 
     rows = await asyncio.gather(*(collect(repository) for repository in repositories))
-    return _aggregate_repositories(rows, agent["name"])
+    return _aggregate_repositories(rows, agent["name"] if agent else rows[0]["name"])

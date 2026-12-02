@@ -951,6 +951,10 @@ function handleEvent(e){
   if(e.type==="tool_end" && e.ok && ["add_cron_job","delete_cron_job","set_cron_job_enabled","update_cron_job"].includes(e.name)){
     loadCronSidebar(true);
   }
+  if(e.conv===S.conv && e.type==="tool_end" && e.ok &&
+     /^(?:(?:mcp__vococo__|mcp_vococo[-_]web_))?prepare_repository$/.test(e.name)){
+    refreshGitQuiet(e.conv);
+  }
   // 会话有新回合 → 历史已变,作废其缓存(含磁盘),下次打开会重新拉取
   if(e.type==="done"||e.type==="message"){ delete S.histCache[e.conv]; idbDel("hist:"+e.conv); }
   // 维护每会话"进行中"缓冲:无论前台/后台都记录,切回该会话时可完整重建流式气泡

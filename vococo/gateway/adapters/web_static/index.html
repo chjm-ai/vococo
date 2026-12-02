@@ -2186,7 +2186,7 @@ async function openConv(conv, silentGroup, inCall=false){
   // 到头来只有最后一条有用,前面的都在排队。按钮/状态条先亮加载态,停留 400ms 才真发请求;
   // 期间又切走就作废。只是延后,不取消——停在这个会话上该有的数据照常拿到。
   // 权限胶囊不走这条:上面 refreshPerm 立即调用,先清旧权限显示,请求本身照常发。
-  resetGitBtn();                                 // 项目会话 → 按钮先变「⎇ …」加载态(不发请求)
+  resetGitBtn();                                 // 先隐藏上一会话的 Git 状态
   scheduleConvAux(conv, 400, ()=>{ refreshGit(conv); window.refreshTaskStatus && window.refreshTaskStatus(); });
   refreshPerm(conv);                             // 权限胶囊:本会话 / 所属 Agent 的权限档位
   renderConvs(); closeSidebar(); drawPending();  // 待发送队列按会话独立,切回时重绘
