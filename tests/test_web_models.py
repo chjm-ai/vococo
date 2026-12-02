@@ -105,27 +105,28 @@ async def test_native_model_visibility_keeps_the_existing_session_model(settings
     conv = "session:529298af43a0463d954eea960c690e6c"
     monkeypatch.setattr(settings_store, "_PATH", isolated / "settings.json")
     monkeypatch.setattr(WebAdapter, "_agy_native_available", lambda _, key: key == conv)
-    excluded = ["agy-native:gemini-pro-orchestrator" + suffix for suffix in ("", "-neon-high", "-argon")]
+    default_hidden = ["agy-native:gemini-pro-orchestrator" + suffix for suffix in ("", "-neon-high", "-argon")]
     calls = 0
 
     async def catalog():
         nonlocal calls
         calls += 1
         return {"models": {m: {"label": m.split(":", 1)[1], "efforts": ["high"],
-                               "default_effort": "high"} for m in (hidden, visible, *excluded)}}
+                               "default_effort": "high"} for m in (hidden, visible, *default_hidden)}}
 
     monkeypatch.setattr(agy_trial, "native_spec", catalog)
     session_store.bind_session(conv, agent_id="general")
     session_store.set_chosen_model(conv, hidden)
     async with TestClient(TestServer(settings_models_app)) as client:
         assert (await client.get("/settings?section=models")).ok
+        assert (await client.get("/settings?section=model_visibility")).ok
         assert (await client.get("/settings")).ok
         assert calls == 0  # 不让常规设置等待上游目录探测。
         response = await client.post("/settings/model", json={"action": "toggle", "id": hidden, "disabled": True})
         assert response.status == 200, await response.text()
         settings = (await (await client.get("/settings?section=native_models")).json())["native_models"]
         assert {m["id"]: m["disabled"] for m in settings} == {
-            hidden: True, visible: False,
+            hidden: True, visible: False, **dict.fromkeys(default_hidden, True),
         }
         catalog_response = await (await client.get("/models", params={"conv": conv})).json()
         assert {m[0] for m in catalog_response["choices"] if m[2] == "agy-native"} == {visible}
@@ -138,6 +139,23 @@ async def test_native_model_visibility_keeps_the_existing_session_model(settings
             assert (await client.post("/settings/model", json={"action": "toggle", "id": model, "disabled": False})).ok
         restored = await (await client.get("/models", params={"conv": conv})).json()
         assert {m[0] for m in restored["choices"] if m[2] == "agy-native"} == {hidden, visible}
+        for model in default_hidden:
+            assert (await client.post("/settings/model", json={"action": "toggle", "id": model, "disabled": False})).ok
+        settings_store.set_web_default_model("deepseek-flash")  # 其他设置保存后不重置显式恢复。
+        restored = await (await client.get("/models", params={"conv": conv})).json()
+        assert {m[0] for m in restored["choices"] if m[2] == "agy-native"} == {hidden, visible, *default_hidden}
+        assert (await client.post("/settings/model", json={"action": "toggle", "id": default_hidden[0], "disabled": True})).ok
+        flags = (await (await client.get("/settings?section=native_models")).json())["native_models"]
+        assert {m["id"] for m in flags if m["disabled"]} == {default_hidden[0]}
+        variant = default_hidden[1]
+        family = variant.removesuffix("-high")
+        default_hidden[1] = family  # 灰度目录改用不带档位的 ID，显式恢复还有效。
+        refreshed = await (await client.get("/models", params={"conv": conv})).json()
+        assert family in {m[0] for m in refreshed["choices"]}
+        assert (await client.post("/settings/model", json={"action": "toggle", "id": family, "disabled": True})).ok
+        default_hidden[1] = variant
+        flags = (await (await client.get("/settings?section=native_models")).json())["native_models"]
+        assert {m["id"] for m in flags if m["disabled"]} == {default_hidden[0], variant}
         assert (await client.post("/settings/model", json={"action": "toggle", "id": "agy-native:missing", "disabled": True})).status == 404
         assert (await client.post("/settings/model", json={"id": hidden, "label": "手填原生型号"})).status == 400
 

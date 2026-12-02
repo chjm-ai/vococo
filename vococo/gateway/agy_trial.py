@@ -607,6 +607,12 @@ async def native_spec():
         return last
 
 
+def native_model_family(model: str) -> str:
+    """同一原生模型的思考档位后缀不应改变可见性。"""
+    variant = _EFFORT_SUFFIX.fullmatch(model) if is_native_model(model) else None
+    return variant.group("base") if variant else model
+
+
 def find_native_model(spec, model):
     """把 `agy-native:xxx` 或旧 variant 映射到 (族 ID, 元数据, 后缀档位)。"""
     if not is_native_model(model) or not spec or not spec.get("models"):

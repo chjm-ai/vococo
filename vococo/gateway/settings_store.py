@@ -26,6 +26,7 @@ import os
 import re
 import tempfile
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 
 from .. import config
@@ -50,6 +51,7 @@ _DEFAULTS: dict = {
     "web_extra_models": [],     # 设置页手动加的模型档位:[{id,label,group?,provider?}]
     "web_providers": {},        # 设置页手动加的第三方服务商:name -> {base_url,api_key,model,label}
     "disabled_models": [],      # 模型选择面板隐藏名单，覆盖内置和第三方模型
+    "shown_native_models": [],  # 用户显式恢复了默认隐藏的 Antigravity 模型
     # 兼容 2026-09 前的设置文件；读取时会迁入 disabled_models。
     "disabled_builtin_models": [],
 }
@@ -69,7 +71,8 @@ def _load() -> dict:
     # 保证子结构类型正确(手改坏了也不崩)——同时必须复制出新对象,不能直接拿 _DEFAULTS
     # 里的 list/dict 引用:文件不存在时 data[key] 会等于 _DEFAULTS[key] 本身,调用方一
     # mutate(如 list.append/dict[k]=v)就把模块级默认值永久污染了。
-    for key in ("skills_enabled", "skills_hidden", "web_extra_models", "disabled_models", "disabled_builtin_models"):
+    for key in ("skills_enabled", "skills_hidden", "web_extra_models", "disabled_models",
+                "disabled_builtin_models", "shown_native_models"):
         data[key] = list(data[key]) if isinstance(data.get(key), list) else []
     for key in ("external_mcp", "web_providers", "web_efforts", "web_verbosities", "web_summaries", "web_service_tiers", "skill_profiles"):
         data[key] = dict(data[key]) if isinstance(data.get(key), dict) else {}
@@ -462,18 +465,47 @@ def remove_web_extra_model(model_id: str) -> None:
 
 
 # ── 模型选择面板的可见性 ───────────────────────────────────────────────────
+# 之前从聊天中固定排除的三款 Orchestrator 改成默认隐藏；Carbon 的 ID 没有代号后缀。
+_DEFAULT_HIDDEN_NATIVE = {
+    "agy-native:gemini-pro-orchestrator", "agy-native:gemini-pro-orchestrator-neon",
+    "agy-native:gemini-pro-orchestrator-argon",
+}
+
+
 def list_disabled_models() -> list[str]:
-    """返回模型选择面板隐藏名单，内置和第三方模型共用。"""
+    """返回用户隐藏的模型，内置和第三方模型共用。"""
     return list(_load()["disabled_models"])
+
+
+def _visibility_keys(ids: Iterable[str]) -> set[str]:
+    from .agy_trial import native_model_family
+
+    return {native_model_family(mid) for mid in ids if isinstance(mid, str)}
+
+
+def hidden_native_models(model_ids: Iterable[str]) -> set[str]:
+    from .agy_trial import native_model_family
+
+    data = _load()
+    shown = _visibility_keys(data["shown_native_models"])
+    hidden = _visibility_keys(data["disabled_models"]) | (_DEFAULT_HIDDEN_NATIVE - shown)
+    return {mid for mid in model_ids if native_model_family(mid) in hidden}
 
 
 def set_model_disabled(model_id: str, disabled: bool) -> None:
     """隐藏或恢复模型选择面板中的一个当前候选。"""
+    from .agy_trial import native_model_family
+
+    model_id = native_model_family(model_id)
     with _LOCK:
         d = _load()
-        hidden = set(d["disabled_models"])
+        hidden = _visibility_keys(d["disabled_models"])
         hidden.add(model_id) if disabled else hidden.discard(model_id)
         d["disabled_models"] = sorted(hidden)
+        if model_id in _DEFAULT_HIDDEN_NATIVE:
+            shown = _visibility_keys(d["shown_native_models"])
+            shown.discard(model_id) if disabled else shown.add(model_id)
+            d["shown_native_models"] = sorted(shown)
         _save(d)
 
 
