@@ -41,7 +41,7 @@ from ..gateway import clarify, settings_store
 from ..memory import agents, session_store
 from ..tools.builtin import build_mcp_servers
 from ..tools.danger import build_hooks
-from . import attachment_policy, client_pool, reviewer, subagent
+from . import attachment_policy, client_pool, engine_replay, reviewer, subagent
 from .repository_locks import protect_repositories
 from .checklist import CHECKLIST_TOOLS, ChecklistTracker, ChecklistUpdated
 from .token_usage import StreamUsage
@@ -431,6 +431,15 @@ class AgentReply:
 _IDLE_KILL_PREFIX = "上游静默"
 
 
+class _ReplayResumeMissing(RuntimeError):
+    """CLI 明确找不到历史 transcript，且该次尝试未执行用户请求。"""
+
+
+def _missing_sdk_resume(detail: str) -> bool:
+    text = detail.casefold()
+    return "no conversation found" in text or "no session found with id" in text
+
+
 def upstream_label(model: str) -> str:
     """按实际使用的模型给出上游服务名。
 
@@ -457,7 +466,7 @@ def upstream_label(model: str) -> str:
 
 
 def describe_llm_error(
-    api_error_status: int | None, detail: str = "", model: str = ""
+    api_error_status: int | None, detail: str = "", model: str = "", *, preserving_history: bool = False,
 ) -> str:
     """把一轮报错翻译成用户能看懂的提示,并标明是不是模型服务商那边的问题。
 
@@ -466,6 +475,8 @@ def describe_llm_error(
     真假参半,措辞留有余地)。model 用于标明出错的是哪家服务,空则按 Claude 官方。
     """
     label = upstream_label(model)
+    if preserving_history and (api_error_status == 413 or engine_replay.payload_limit(detail)):
+        return f"⚠️ 完整历史或附件超过 {label}的单次输入上限；没有删减历史并重试。"
     if api_error_status == 429:
         return f"⚠️ {label}触发限流(429),不是咱们服务器的问题,稍等片刻再试"
     if api_error_status == 529:
@@ -805,9 +816,12 @@ def _build_prompt(
     images: list[ImageAttachment],
     files: list[FileAttachment],
     *, attachment_units: int = attachment_policy.TOTAL_UNITS,
+    replay_blocks: list[dict] | None = None,
 ) -> str | AsyncIterator[dict[str, Any]]:
-    if not images and not files:
+    if not images and not files and not replay_blocks:
         return _compose_prompt(history, user_text)
+    if replay_blocks:
+        user_text = "[当前真实用户请求]\n" + user_text
     images, image_notes = attachment_policy.prepare_images(images, total_units=attachment_units)
     if image_notes:
         user_text += "\n\n" + image_notes
@@ -839,7 +853,7 @@ def _build_prompt(
             "type": "text",
             "text": f"[文件附件: {file.filename}]{where}\n{file_text}",
         })
-    return _attachment_prompt_stream(content)
+    return _attachment_prompt_stream([*(replay_blocks or ()), *content])
 
 
 def _compat_base_key(
@@ -1069,6 +1083,7 @@ async def stream_turn(
     tool_guard: Callable[[dict, str | None, Any], Awaitable[dict]] | None = None,
     usage_callback: Callable[[int], None] | None = None,
     require_resume: bool = False,
+    replay: engine_replay.Replay | None = None,
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
 
@@ -1128,6 +1143,7 @@ async def stream_turn(
     if isolated:
         resume = None
         history = []
+        replay = None
         if compact_only:
             raise ValueError("隔离模式不支持 compact_only")
     agent_rt = {} if isolated else agents.runtime_for_session(session_key)
@@ -1335,8 +1351,10 @@ async def stream_turn(
         else ""
     )
 
+    # CLI 会把 --autocompact 同时用作窗口上限，不让普通轮的 65% 设置挤掉交接历史。
+    compact_window = str(turn_window) if replay else _cli_autocompact_arg(turn_window)
     if pooling:
-        base_key += f":dispatch-v2={unified_dispatch}:review={review_profile}"
+        base_key += f":dispatch-v2={unified_dispatch}:review={review_profile}:compact={compact_window}"
 
     if business_policy and pooling:
         # 目录/沙箱范围变化时不能复用旧边界的进程。
@@ -1380,7 +1398,7 @@ async def stream_turn(
             max_buffer_size=_SDK_MAX_BUFFER_SIZE,
             stderr=_cli_stderr,  # 过滤 Bun 源码刷屏,见 _cli_stderr 顶部注释
             # 保留轮内压缩保护；进程的模型窗口与压缩参数取同一份配置。
-            extra_args={"autocompact": _cli_autocompact_arg(turn_window)},
+            extra_args={"autocompact": compact_window},
             **({"tools": ["WebSearch", "WebFetch"], "setting_sources": [],
                 "strict_mcp_config": True} if isolated else {}),
         )
@@ -1427,6 +1445,15 @@ async def stream_turn(
         # 保温命中:历史就在活 client 的会话里;resume 模式历史由 SDK transcript
         # 重放 —— 两者本轮都只发新消息(history 传空);非 resume 才把历史拼进 prompt。
         prompt_history = [] if (warm is not None or use_resume) else history
+        replay_blocks = []
+        if replay is not None and not (warm is not None or use_resume or compact_only):
+            if not (not source_access and session_store.get_chosen_model(replay.key) == selection_model
+                    and providers.accepts_codex_history(selection_model, endpoint=provider_env.get("ANTHROPIC_BASE_URL", ""))):
+                raise RuntimeError("当前没有可用的本机 GPT 交接通道，未发送历史。请检查模型设置后手动重试。")
+            can_read = not engine_replay.read_denied(disallowed_tools)
+            replay_blocks = await asyncio.to_thread(
+                replay.blocks, gemini=False, vision=vision.is_vision_capable(provider_env), can_read=can_read,
+            )
         query_text = user_text
         external_revision = 0
         if session_key and not isolated and not compact_only:
@@ -1506,7 +1533,7 @@ async def stream_turn(
                         query_text = f"<system-reminder>\n{CHECKLIST_GUIDANCE}\n</system-reminder>\n{query_text}"
                     await client.query(
                         _build_prompt(prompt_history, query_text, images or [], files or [],
-                                      attachment_units=attachment_units)
+                                      attachment_units=attachment_units, replay_blocks=replay_blocks)
                     )
                     client._vococo_checklist_guided = True
                 pending_subagents: set[str] = set()  # Agent/Task 调用 id,未拿到结果 = 子代理还在跑
@@ -1732,6 +1759,10 @@ async def stream_turn(
                                 or "; ".join(str(x) for x in errs)
                                 or (getattr(msg, "subtype", "") or "")
                             )
+                            if (replay and use_resume and not require_resume and api_error_status is None
+                                    and not (text_parts or tool_calls or tool_meta or live_tools or budget_hit)
+                                    and _missing_sdk_resume(err_detail)):
+                                raise _ReplayResumeMissing()
                         sess_id = getattr(msg, "session_id", None) or sess_id
                         num_turns = int(getattr(msg, "num_turns", 0) or 0)
                         u = getattr(msg, "usage", None) or {}
@@ -1793,6 +1824,10 @@ async def stream_turn(
                         pass
                 raise
 
+            if replay and not (result_seen or budget_hit or idle_killed):
+                is_error = True
+                err_detail = "GPT 未确认本轮完成，未绑定新的会话续接点。"
+
             # 收工、会话尚未断开 —— 此刻问 SDK 当前窗口的真实占用
             # (等价 CLI /context)。失败(旧 CLI 不支持等)则静默保留兜底值。
             # 静默看门狗刚判过死的连接不再问:control 请求同样可能石沉大海——刚出狼窝
@@ -1818,6 +1853,7 @@ async def stream_turn(
             # 绕开这层检查。本轮只要用了 MCP 工具,阈值收紧到 65%,不再等到 83%。
             if (
                 not isolated  # 一次性隔离 client 不续用,无需额外压缩并消耗预算
+                and not replay_blocks  # 切换首轮不主动压缩完整历史
                 and cu
                 and clean_finish
                 and not compact_seen
@@ -1969,6 +2005,12 @@ async def stream_turn(
             )
         )
 
+    def forget_replay_resume() -> None:
+        nonlocal resume
+        if session_key and resume:
+            session_store.forget_sdk_session(session_key, resume, model=selection_model)
+        resume = None
+
     if require_resume and not resume:
         raise RuntimeError("原模型会话不可恢复，已停止续接")
     # 三级链:保温命中 → resume 冷启动 → 历史 blob。保温 client 半途坏死(进程被杀/
@@ -1983,6 +2025,8 @@ async def stream_turn(
                         emitted = True
                     yield ev
                 return
+            except _ReplayResumeMissing:
+                forget_replay_resume()
             except Exception:
                 if emitted or usage_callback_failed:
                     raise
@@ -1995,6 +2039,8 @@ async def stream_turn(
                     emitted = True
                 yield ev
             return
+        except _ReplayResumeMissing:
+            forget_replay_resume()
         except Exception:
             if emitted or usage_callback_failed or require_resume:
                 raise  # 严格续接不能退回没有原上下文的空会话

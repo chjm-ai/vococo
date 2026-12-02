@@ -246,6 +246,11 @@ class _Client:
             code = error.get('code')
             if type(code) is int and -(2**31) <= code < 2**31:
                 self.trace.rpc_error = code
+            if method == 'session/prompt':
+                from ..core.engine_replay import payload_limit
+
+                if code == 413 or payload_limit(str(error.get('message', ''))):
+                    raise AcpError('agy_input_limit')
             raise AcpError('agy_session_mismatch' if method == 'session/load' else 'agy_rpc_error')
         result = message['result']
         if result is not None and not isinstance(result, dict):
@@ -514,9 +519,10 @@ async def _dispatch_deadline(accepted: asyncio.Event, deadline) -> None:
     deadline.reschedule(min(deadline.when(), asyncio.get_running_loop().time() + 2))
 
 
-async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window, *, image_blocks=(), dispatch_accepted=None):
+async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window, *,
+                         image_blocks=(), replay_blocks=(), dispatch_accepted=None):
     trace = client.trace
-    params = {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': prompt}, *image_blocks]}
+    params = {'sessionId': session_id, 'prompt': [*replay_blocks, {'type': 'text', 'text': prompt}, *image_blocks]}
 
     def check_deadline():
         # 已缓冲的消息不一定让出事件循环；不能只靠 asyncio 的取消回调。
@@ -561,7 +567,8 @@ def _turn_failure_code(exc, deadline):
 
 async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session_id=None,
                       extra_servers=(), allowed_tools=(), approve=None, max_timeout=None,
-                      progress_window=0, started_at=None, turn_id=None, image_blocks=(), settings=None, dispatch_accepted=None):
+                      progress_window=0, started_at=None, turn_id=None, image_blocks=(), replay_blocks=(),
+                      settings=None, dispatch_accepted=None):
     """原生 ACP 一轮；所有尝试共享同一个起点和硬上限。"""
     loop = asyncio.get_running_loop()
     start = loop.time() if started_at is None else started_at
@@ -581,14 +588,16 @@ async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session
                  '--settings', settings or agy_trial.SETTINGS_ACP, 'acp', '--stdio'),
                 workspace, asyncio.subprocess.PIPE)
             client = _Client(proc, allowed.union(allowed_tools or ()), approve=approve, trace=trace)
+            require_images = bool(image_blocks) or any(block['type'] == 'image' for block in replay_blocks)
             session_id, result = await _open_session(client, workspace, [*servers, *extra_servers], session_id,
-                                                     require_images=bool(image_blocks))
+                                                     require_images=require_images)
             await _apply_model(client, session_id, result, model, effort)
             yield 'session', session_id
             if dispatch_accepted is not None:
                 dispatch_watcher = asyncio.create_task(_dispatch_deadline(dispatch_accepted, deadline))
             async with aclosing(_stream_prompt(client, session_id, prompt, deadline, hard_end, progress_window,
-                                                image_blocks=image_blocks, dispatch_accepted=dispatch_accepted)) as events:
+                                                image_blocks=image_blocks, replay_blocks=replay_blocks,
+                                                dispatch_accepted=dispatch_accepted)) as events:
                 async for event in events:
                     yield event
         outcome = 'ok'

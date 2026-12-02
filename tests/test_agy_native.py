@@ -205,6 +205,10 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
     monkeypatch.setattr(agy_trial, "cli_binary", lambda: Path("/bin/sh"))
     monkeypatch.setattr(agy_trial, "enabled", lambda: True)
     settings_store.set_web_default_model("deepseek-flash")
+    monkeypatch.setattr(settings_store, "web_providers_raw", lambda: {
+        "codex-gpt": {"model": "gpt-6.2-sol", "base_url": "http://127.0.0.1:8317", "api_key": "synthetic"},
+        "remote": {"model": "gpt-elsewhere", "base_url": "https://example.com", "api_key": "synthetic"},
+    })
     monkeypatch.setattr(config, "IMAGES_DIR", isolated / "images")
     image_file = io.BytesIO()
     Image.new("RGB", (20, 20), "green").save(image_file, format="PNG")
@@ -219,7 +223,7 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
         return native_spec_for((HIGH, LOW))
 
     async def acp_turn(cwd, timeout, model, prompt, *, session_id=None, **kwargs):
-        acp.append((prompt, session_id, kwargs.get("image_blocks")))
+        acp.append((prompt, session_id, kwargs.get("image_blocks"), kwargs.get("replay_blocks")))
         yield "session", session_id or str(uuid.uuid4())
         if "第一次 AGY" in prompt:
             yield "context_usage", (0, 1_048_576)
@@ -227,9 +231,11 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
         yield "delta", "AGY_RESULT"
 
     async def normal_turn(history, prompt, *, resume, model, **kwargs):
-        sdk.append((model, history, resume))
+        replay = kwargs.get("replay")
+        blocks = replay.blocks(gemini=False, vision=True, can_read=True) if replay and not resume else []
+        sdk.append((model, history, resume, blocks))
         yield Done(AgentReply("NORMAL_RESULT", [], None, False, context_tokens=4200,
-                              turn_tokens=80, context_window=200_000, model=model))
+                              turn_tokens=80, context_window=200_000, model=model, sdk_session_id="sdk-ok"))
 
     async def cwd(key):
         return str(isolated)
@@ -237,8 +243,12 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
     async def no_title(*args):
         pass
 
+    def prepare(*_):
+        workspace.mkdir(exist_ok=True)
+        return meta
+
     monkeypatch.setattr(agy_trial, "native_spec", spec)
-    monkeypatch.setattr(agy_handoff, "prepare", lambda *_: meta)
+    monkeypatch.setattr(agy_handoff, "prepare", prepare)
     monkeypatch.setattr(agy_handoff, "prepare_into", lambda *_: meta)
     image_cap = False
 
@@ -323,7 +333,9 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
             "SECRET_ROW", "ATTACHMENT_MARKER", "FAILED_QUERY", "FAILED_RESULT", "library-only", "OLD_EXTERNAL_RESULT",
         ))
         assert (await choose("gpt-6.2-sol", handoff="recent", previous_model=LOW)).status == 409
-        ack = await choose("gpt-6.2-sol", handoff="recent")
+        untrusted = await choose("gpt-elsewhere")
+        assert untrusted.status == 409 and (await untrusted.json())["code"] == "handoff_required"
+        ack = await choose("gpt-6.2-sol")
         assert ack.status == 200
         ack_meta = await ack.json()
         first_gpt_segment = ack_meta["engine_segment"]
@@ -339,20 +351,38 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
         assert sdk[-1][0] == "gpt-6.2-sol" and sdk[-1][2] is None
         assert last_done()["ctx_tokens"] == 4200 and last_done()["can_regenerate"] is True
         assert (await last_history())["can_regenerate"] is True
-        assert not any(turn.assistant == "AGY_RESULT" for turn in sdk[-1][1]), "跨模型不自动交接附件轮"
-        assert (await choose(LOW, handoff="fresh")).status == 200
-        assert (await send("从新开始 AGY", LOW)).status == 200
+        assert "AGY_RESULT" in sdk[-1][3][0]["text"]
+        assert any(block.get("source", {}).get("data") == image_data for block in sdk[-1][3])
+        assert "synthetic_unknown_value" not in sdk[-1][3][0]["text"]
+        assert (await send("继续 GPT")).status == 200
         await runner._handle(adapter, await anext(adapter.receive()))
-        assert acp[-1][1] is None and "NORMAL_RESULT" not in acp[-1][0]
+        assert sdk[-1][2:] == ("sdk-ok", [])
+
+        assert (await choose(LOW)).status == 200  # GPT → Gemini 不再请求确认
+        assert (await send("再回 AGY", LOW)).status == 200
+        await runner._handle(adapter, await anext(adapter.receive()))
+        assert acp[-1][1] is None and "NORMAL_RESULT" in acp[-1][3][0]["text"]
+        assert any(block.get("data") == image_data for block in acp[-1][3])
         assert last_done()["ctx_tokens"] == last_done()["ctx_window"] == 0
-        assert session_store.agy_native_session(conv)["id"] != first_agy["id"]
-        assert (await choose("gpt-6.2-sol", handoff="recent")).status == 200
+        second_agy = session_store.agy_native_session(conv)["id"]
+        assert second_agy != first_agy["id"]
+        assert (await send("继续 AGY", LOW)).status == 200
+        await runner._handle(adapter, await anext(adapter.receive()))
+        assert acp[-1][1] == second_agy and acp[-1][3] is None
+        workspace.rename(workspace.with_name("lost-test-workspace"))
+        assert (await send("工作区丢失后恢复 AGY", LOW)).status == 200
+        await runner._handle(adapter, await anext(adapter.receive()))
+        assert acp[-1][1] is None and "继续 AGY" in acp[-1][3][0]["text"]
+        assert session_store.agy_native_session(conv)["id"] != second_agy
+
+        assert (await choose("gpt-6.2-sol")).status == 200
         old_tab = await send("旧标签页稿件", expected_model="gpt-6.2-sol", engine_segment=first_gpt_segment)
         assert old_tab.status == 409 and (await old_tab.json())["code"] == "model_mismatch"
         assert (await send("再回 GPT")).status == 200
         await runner._handle(adapter, await anext(adapter.receive()))
-        assert [turn.assistant for turn in sdk[-1][1]] == ["AGY_RESULT"]
-        assert len(session_store.load_history(conv)) == 9
+        for text in ("第一次 AGY", "现在 GPT", "继续 GPT", "再回 AGY", "继续 AGY"):
+            assert text in sdk[-1][3][0]["text"]
+        assert len(session_store.load_history(conv)) == 12
         assert session_store.external_context_state(conv, None)[1] == []
         assert (await choose("claude-sonnet-5")).status == 200
         assert settings_store.get_web_default_model() == "deepseek-flash"

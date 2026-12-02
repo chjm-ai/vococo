@@ -249,6 +249,30 @@ def model_provider_name(selection: str) -> str:
     return route.name if route and not route.is_official else ""
 
 
+def accepts_codex_history(selection: str, *, endpoint: str | None = None) -> bool:
+    """免确认的完整交接只发给现有本机 Codex 中转，不凭 GPT 显示名判断。"""
+    from urllib.parse import urlsplit
+
+    if not selection.rsplit("/", 1)[-1].lower().startswith("gpt-"):
+        return False
+    try:
+        found = _provider_entry_for_model(selection)
+        if not found:
+            return False
+        name, entry = found
+        model = _entry_field(entry, "model").rsplit("/", 1)[-1].lower()
+        url = _entry_field(entry, "base_url", "baseUrl")
+        address = urlsplit(url)
+        return (model.startswith("gpt-") and address.scheme in ("http", "https")
+                and address.hostname in ("127.0.0.1", "localhost", "::1")
+                and not (address.username or address.password)
+                and ("codex" in name.lower() or bool(_entry_field(entry, "mgmt_key")))
+                and bool(_entry_field(entry, "api_key", "apiKey"))
+                and (endpoint is None or endpoint == url))
+    except ValueError:
+        return False
+
+
 def supports_cli_context_override(model: str) -> bool:
     # CLI 对注册表里的 Claude 优先用原生模型上限，不采用这个环境变量。
     return not model.rsplit("/", 1)[-1].lower().startswith("claude-")

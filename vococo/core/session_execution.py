@@ -11,7 +11,7 @@ from .agent import (
     ToolFinished, ToolInput, ToolStarted, Turn, UpstreamRetry,
     effective_context_window, _window_ratio,
 )
-from . import attachment_policy
+from . import attachment_policy, engine_replay
 from .timeline import Timeline
 from .checklist import ChecklistUpdated
 
@@ -25,7 +25,11 @@ class SharedTurn:
         # 定时触发用完整指令独立执行；手动续聊仍保留同一会话的历史。
         self.resume = None if fresh else session_store.get_sdk_session_id(session_key)
         context = {} if fresh else session_store.engine_context(session_key)
-        if context:
+        self.replay = (engine_replay.Replay.for_context(session_key, context, turn_id)
+                       if engine_replay.is_gpt(self.chosen_model) else None)
+        if self.replay:
+            self.history = []  # 只在 SDK 无法续接时读取完整历史，正常对话不重复读取附件。
+        elif context:
             handoff = [Turn(user=u, assistant=a) for u, a in session_store.engine_handoff(session_key, context)]
             self.history = handoff + session_store.load_recent(session_key, after_id=context["cutoff"])
         else:
@@ -42,9 +46,11 @@ class SharedTurn:
             (self.session_key, self.turn_id),
         ).fetchone() is not None
 
-    def save_session(self, session_id: str | None) -> None:
+    def save_session(self, session_id: str | None, *, confirmed: bool = False) -> None:
         if not session_id or not self.alive():
             return
+        if self.replay and session_id != self.resume and not confirmed:
+            return  # SDK 的初始化不代表已接收历史；失败时下轮仍应完整恢复。
         self.resume = session_id
         session_store.set_sdk_session_id(
             self.session_key, session_id, expected_model=self.chosen_model,
@@ -59,7 +65,7 @@ class SharedTurn:
     def record_usage(self, reply) -> None:
         if not self.alive():
             return
-        self.save_session(reply.sdk_session_id)
+        self.save_session(reply.sdk_session_id, confirmed=not reply.is_error)
         if reply.context_tokens or reply.turn_tokens or reply.cli_context_window:
             is_current_model = session_store.get_chosen_model(self.session_key) == self.chosen_model
             session_store.record_usage(
@@ -109,7 +115,7 @@ class SharedTurn:
         elif isinstance(event, Done):
             self.reply = event.reply
             self.reply.text = danger.redact_secrets(self.reply.text)
-            self.save_session(self.reply.sdk_session_id)
+            self.save_session(self.reply.sdk_session_id, confirmed=not self.reply.is_error)
 
     async def observe_tool(self, event) -> None:
         if isinstance(event, ToolStarted):
@@ -160,6 +166,8 @@ async def stream_run(turn: SharedTurn, user_text: str, *, stream_fn, model=None,
     callback = options.get("usage_callback")
     if callback is not None and preflight_tokens:
         options["usage_callback"] = lambda tokens: callback(preflight_tokens + tokens)
+    if turn.replay:
+        options["replay"] = turn.replay
     async for event in stream_fn(turn.history, user_text, resume=turn.resume,
                                  compact_only=compact, **options):
         if isinstance(event, Done) and preflight_tokens:

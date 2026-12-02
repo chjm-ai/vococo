@@ -633,12 +633,12 @@ def record_usage(
     c.commit()
 
 
-def append(session_key: str, user_text: str, assistant_text: str) -> None:
+def append(session_key: str, user_text: str, assistant_text: str, *, replay_excluded: bool = False) -> None:
     c = _conn()
     c.execute(
-        "INSERT INTO turns(session_key, ts, user_text, assistant_text) "
-        "VALUES (?,?,?,?)",
-        (session_key, time.time(), user_text, assistant_text),
+        "INSERT INTO turns(session_key, ts, user_text, assistant_text, replay_excluded) "
+        "VALUES (?,?,?,?,?)",
+        (session_key, time.time(), user_text, assistant_text, int(replay_excluded)),
     )
     c.commit()
 
@@ -711,12 +711,15 @@ def active_source_access(session_key: str) -> dict:
     return json.loads(row[0]) if row and row[0] and row[1] else {}
 
 
-def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None) -> int:
+def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
+               replay_excluded: bool = False) -> int:
     """入库并标记轮次进行中；返回 row id 供 finish_turn/cancel_turn 配对。"""
     c = _conn()
     cur = c.execute(
-        "INSERT INTO turns(session_key, ts, user_text, assistant_text, source_access, in_progress) VALUES (?,?,?,'',?,1)",
-        (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None),
+        "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,replay_excluded) "
+        "VALUES (?,?,?,'',?,1,?)",
+        (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
+         int(replay_excluded)),
     )
     c.commit()
     return cur.lastrowid  # type: ignore[return-value]
@@ -993,16 +996,16 @@ def duplicate_session(src_key: str, dst_key: str, title: str) -> None:
     """
     c = _conn()
     rows = c.execute(
-        "SELECT id, user_text, assistant_text, draft_text, events, images, audios, files, videos, html_previews, failed "
-        "FROM turns WHERE session_key=? ORDER BY id",
+        "SELECT id, user_text, assistant_text, draft_text, events, images, audios, files, videos, html_previews, failed, "
+        "(replay_excluded OR COALESCE(source_access,'{}')!='{}') FROM turns WHERE session_key=? ORDER BY id",
         (src_key,),
     ).fetchall()
     now = time.time()
-    for old_id, user_text, assistant_text, draft, events, imgs, auds, fs, vids, htmls, failed in rows:
+    for old_id, user_text, assistant_text, draft, events, imgs, auds, fs, vids, htmls, failed, excluded in rows:
         cur = c.execute(
             "INSERT INTO turns(session_key, ts, user_text, assistant_text, "
-            "draft_text, events, failed) VALUES (?,?,?,?,?,?,?)",
-            (dst_key, now, user_text, assistant_text, draft, events, failed),
+            "draft_text, events, failed, replay_excluded) VALUES (?,?,?,?,?,?,?,?)",
+            (dst_key, now, user_text, assistant_text, draft, events, failed, excluded),
         )
         new_id = cur.lastrowid
         _clone_artifacts(c, src_key, old_id, dst_key, new_id)
@@ -1328,6 +1331,22 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
     return result
 
 
+def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None) -> list[tuple]:
+    """只读当前会话的已保存聊天；旧工具流程和受限来源不跨引擎交接。"""
+    with _db.read_connection():
+        c = _conn()
+        bounds = " AND id<?" if before_id is not None else ""
+        params = (session_key, max(_watermark(c, session_key), floor))
+        if before_id is not None:
+            params += (before_id,)
+        return c.execute(
+            "SELECT id, user_text, assistant_text, failed, images, files, audios, videos FROM turns "
+            "WHERE session_key=? AND id>? AND in_progress=0 AND user_text!='' AND replay_excluded=0 "
+            "AND COALESCE(source_access,'{}')='{}'" + bounds + " ORDER BY id",
+            params,
+        ).fetchall()
+
+
 def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None:
     """记住某会话用户选定的模型(下一轮要用哪个);/model 切换时写入,刷新/重启都不丢。
 
@@ -1341,12 +1360,15 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None
         "SELECT chosen_model, last_error FROM session_meta WHERE session_key=?",
         (session_key,),
     ).fetchone()
-    if handoff in ("recent", "fresh"):
+    if handoff in ("recent", "fresh", "full"):
         previous = engine_context(session_key)
         cutoff = c.execute(
             "SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (session_key,)
         ).fetchone()[0]
-        floor = previous.get("floor", 0) if handoff == "recent" else cutoff
+        floor = cutoff if handoff == "fresh" else previous.get("floor", 0)
+        context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=handoff != "fresh")
+        if handoff == "full":
+            context["full"] = True
         if row and row[1]:  # 兼容旧版只记录最后一轮失败的会话
             c.execute("UPDATE turns SET failed=1 WHERE id=(SELECT MAX(id) FROM turns "
                       "WHERE session_key=? AND user_text!='')", (session_key,))
@@ -1354,8 +1376,7 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None
             "INSERT INTO session_meta(session_key, engine_context) VALUES (?,?) "
             "ON CONFLICT(session_key) DO UPDATE SET engine_context=excluded.engine_context, "
             "ctx_tokens=0, ctx_window=0, checklist_json=NULL",
-            (session_key, json.dumps(dict(segment=uuid.uuid4().hex, cutoff=cutoff,
-                                          floor=floor, carry=handoff == "recent"))),
+            (session_key, json.dumps(context)),
         )
     elif row and row[0] and row[0].startswith("agy-native:") != model.startswith("agy-native:"):
         return  # 跨通道必须经网页确认交接方式
@@ -1434,6 +1455,14 @@ def set_sdk_session_id(session_key: str, sid: str, *, expected_model: str | None
         "ON CONFLICT(session_key) DO UPDATE SET sdk_session_id=excluded.sdk_session_id",
         (session_key, sid),
     )
+    c.commit()
+
+
+def forget_sdk_session(session_key: str, sid: str, *, model: str) -> None:
+    """只清除上游明确找不到的旧续接点，不覆盖并发切换。"""
+    c = _conn()
+    c.execute("UPDATE session_meta SET sdk_session_id=NULL WHERE session_key=? AND sdk_session_id=? AND chosen_model=?",
+              (session_key, sid, model))
     c.commit()
 
 
