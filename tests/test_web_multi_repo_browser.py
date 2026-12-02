@@ -90,11 +90,16 @@ const server=http.createServer((req,res)=>{
     data={...data,repo_count:1,changed_repos:0,dirty:0,added:0,removed:0,unmerged:0,
       unavailable:0,repositories:[repo('很长的仓库名'.repeat(15),0)]};
     await page.evaluate(()=>refreshGitQuiet('test'));
+    assert.match(await page.locator('#convGit').innerText(),/很长的仓库名.*session-long-branch.*干净/s);
+    assert.match(await page.locator('#convGit').getAttribute('title'),/很长的仓库名.*vococo\/session-long-branch/);
     assert.match(await page.locator('#gitPop').innerText(),/无变化/);
     await page.locator('summary').click();
     assert.match(await page.locator('#gitPop').innerText(),/工作区干净/);
     await page.setViewportSize({width:320,height:850});
     assert.ok(await page.locator('#gitPop').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    assert.ok(await page.locator('.git-repo-branch').evaluate(el=>el.clientWidth>0));
+    assert.ok(await page.locator('.git-repo-state').evaluate(el=>el.getBoundingClientRect().right<=
+      el.closest('button').getBoundingClientRect().right));
     data={...data,repo_count:2,dirty:1,changed_repos:1,unavailable:1,
       repositories:[repo('shared',1,{scope:'shared',path:'/repos/shared'}),
         repo('failed-shared',0,{scope:'shared',state:'error'})]};

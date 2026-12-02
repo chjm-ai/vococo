@@ -731,6 +731,11 @@
     white-space:nowrap;font-size:var(--fs-sm);color:var(--dim)}
   #convGit{max-width:min(190px,100%)}
   #convGit.multi-repo{max-width:min(calc(var(--sp-5)*17),100%)}
+  #convGit.single-repo:not([hidden]){display:inline-flex;align-items:center;gap:var(--sp-1);vertical-align:middle}
+  #convGit .git-repo-label{display:flex;gap:var(--sp-1);min-width:0;overflow:hidden}
+  #convGit .git-repo-name,#convGit .git-repo-branch{overflow:hidden;text-overflow:ellipsis}
+  #convGit .git-repo-branch{flex-shrink:0;max-width:45%}
+  #convGit .git-repo-state{flex-shrink:0}
   .tgit{font-size:var(--fs-sm);color:var(--dim);font-weight:500;font-variant-numeric:tabular-nums;
     background:var(--panel2);border-radius:var(--r-sm);padding:1.5px var(--sp-2);max-width:190px;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:background var(--t-fast),color var(--t-fast)}
@@ -782,6 +787,8 @@
   #gitPop .grepo-stat{text-align:right;font-size:var(--fs-sm);flex-shrink:0;font-variant-numeric:tabular-nums}
   #gitPop .grepo-body{padding-bottom:var(--sp-4)}
   @media(max-width:600px){
+    header.bar .title .tsub:has(#convGit.single-repo:not([hidden])){flex-wrap:wrap}
+    .tsub:has(#convGit.single-repo:not([hidden])) #gitBox{max-width:100%}
     #gitPop.multi-repo{position:fixed;left:var(--sp-4);right:var(--sp-4);top:calc(var(--sp-5)*5);width:auto}
     .tgit.multi-repo{max-width:calc(100vw - var(--sp-5)*6)}
   }

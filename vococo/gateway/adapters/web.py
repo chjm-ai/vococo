@@ -3152,17 +3152,13 @@ class WebAdapter:
             return web.json_response(repositories)
         # task: 等非项目 key 认不出项目 hash,补 get_worktree 兜底(与 core.py 一致)
         cwd = config.project_cwd_for(key) or session_store.get_worktree(key)
-        bound = cwd is not None
         if not cwd:
-            cwd = os.getcwd()
-        info = await git_status.git_status(cwd)
-        # 只有绑定项目的会话才强制显示;非项目会话仅在 cwd 真是 git 仓库时才暴露
-        if not bound and not info.get("is_repo"):
             return web.json_response({"is_project": False})
+        info = await git_status.git_status(cwd)
         # 项目名取"仓库根目录"的文件夹名,而不是 cwd —— cwd 在有独立 worktree 的会话
         # 里是 data/worktrees/<hash>/<slug>,basename 是会话 slug,长得跟分支名一样,
         # 标题栏就会显示成"分支名"而不是真正的项目名。
-        proj_root = config.project_root_for(key) if bound else cwd
+        proj_root = config.project_root_for(key)
         if proj_root is None and cwd:
             # task: 等会话 key 无项目 hash,project_root_for 取不到;worktree 路径是
             # <项目根>/data/worktrees/<hash>/<slug>,从路径反推项目根
@@ -3171,7 +3167,7 @@ class WebAdapter:
                 proj_root = str(p.parent.parent.parent.parent)
         proj_root = proj_root or cwd
         info.update(
-            is_project=True, bound_project=bound, path=cwd,
+            is_project=True, bound_project=True, path=cwd,
             name=os.path.basename(proj_root) or proj_root, project_path=proj_root,
         )
         return web.json_response(info)
