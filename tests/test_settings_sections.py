@@ -46,6 +46,12 @@ async def test_scoped_settings_skip_unrelated_readers_and_preserve_config(tmp_pa
                 assert result['models']['providers'][0]['api_key'] == 'test'
             else:
                 assert result == {section: full[section]}
+        visibility = await (await client.get('/settings?section=model_visibility')).json()
+        assert set(visibility) == {'model_visibility'}
+        entries = {item['id']: item for item in visibility['model_visibility']}
+        assert entries['example'] == {'id': 'example', 'label': 'example（API）', 'source': 'relay',
+                                      'group': 'api', 'disabled': False}
+        assert all(set(item) == {'id', 'label', 'source', 'group', 'disabled'} for item in entries.values())
         assert store.read_bytes() == original
         assert (await client.post('/settings/mcp/vococo', json={'enabled': False})).status == 200
         after = await (await client.get('/settings')).json()
@@ -91,34 +97,10 @@ renderSkillPane=()=>draws.push('skill'); drawStats=()=>draws.push(ST.data?.range
     assert result.returncode == 0, result.stderr
 
 
-def test_model_list_shows_overrides_once_and_can_filter_hidden_models():
+def test_model_list_only_controls_visibility_and_keeps_existing_selection():
     node = shutil.which('node')
     if not node:
         pytest.skip('需要 Node 执行设置前端逻辑')
-    static = Path(__file__).resolve().parents[1] / 'vococo/gateway/adapters/web_static'
-    core = (static / 'app-core.js').read_text()
-    script = core[core.index('function html(strings'):core.index('// 标题栏弹层互斥')]
-    script += (static / 'settings.js').read_text()
-    test = """
-const assert=require('node:assert/strict');
-const $=()=>({}), vococoLazy={ready(){}}, esc=s=>String(s).replaceAll('<','&lt;');
-""" + script + """
-const md={active:'relay/claude-sonnet',providers:[{name:'relay',label:'API 中转'}],choices:[
-  {id:'relay/claude-sonnet',config_id:'claude-sonnet',label:'手填显示名',provider:'relay',group:'api'},
-  {id:'agy-native:gemini-4-neon',label:'Gemini 4 Neon',group:'agy-native',disabled:true}
-],custom:[{id:'claude-sonnet',label:'原始配置'},{id:'orphan',label:'无连接'}]};
-const shown=modelListHtml(md);
-assert.match(shown,/显示中 1/); assert.match(shown,/已隐藏 1/); assert.match(shown,/全部 3/);
-assert.match(shown,/API 中转/); assert.match(shown,/新会话默认/); assert.doesNotMatch(shown,/Gemini 4 Neon|原始配置/);
-SET.modelFilter='hidden';
-const hidden=modelListHtml(md);
-assert.match(hidden,/data-modelrow="agy-native:gemini-4-neon"/);
-assert.match(hidden,/aria-label="在聊天列表显示 Gemini 4 Neon"/);
-assert.doesNotMatch(hidden,/data-mdedit=|data-modelrow="relay/);
-SET.modelFilter='all';
-const all=modelListHtml(md);
-assert.equal((all.match(/data-modelrow=/g)||[]).length,3);
-assert.match(all,/暂不可用/); assert.doesNotMatch(all,/data-modeltgl="orphan"/);
-"""
-    result = subprocess.run([node, '-'], input=test, text=True, capture_output=True, timeout=10)
+    script = Path(__file__).with_name('verbosity_settings.cjs')
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr

@@ -3,17 +3,26 @@
 // 与内联脚本同属全局作用域(无构建步骤),加载顺序见 index.html。
 
 // ── 设置(MCP / 技能 / 记忆 / 人设)────────────────────────────────────────
-const SET = { data:{}, tab:"stats", skq:"", skScope:"general", mcpFormOpen:false,
-  modelFormOpen:false, modelFilter:"shown", providerFormOpen:false, connectionsOpen:false };
+const SET = { data:{}, tab:"stats", skq:"", skScope:"general", mcpFormOpen:false };
 const setSections = new Map();
-const setSectionForTab = {skill:"skills", models:"models", mcp:"mcp", memory:"memory"};
-let setPaneVersion = 0;
+const setSectionForTab = {skill:"skills", models:"model_visibility", mcp:"mcp", memory:"memory"};
+let setPaneVersion = 0, modelVisibilityRevision = 0;
 
+async function readSetSection(section){
+  const tracksVisibility=section==="model_visibility"||section==="native_models";
+  let revision, data;
+  do{
+    revision=modelVisibilityRevision;
+    data=await settingsRequest("/settings?section="+section);
+    // 重新打开时，在途的旧目录响应可能晚于写入；不要让它覆盖刚保存的状态。
+  }while(tracksVisibility&&revision!==modelVisibilityRevision);
+  return data;
+}
 function loadSetSection(section){
   // 同一次打开内复用在途请求和结果；只合并该分区，不把其他字段当空配置。
   if(setSections.has(section)) return setSections.get(section);
   const key=section==="memory" ? "files" : section;
-  const request=settingsRequest("/settings?section="+section).then(data=>{
+  const request=readSetSection(section).then(data=>{
     if(data[key]==null) throw new Error("分区数据缺失");
     if(setSections.get(section)===request) SET.data[key]=data[key];
   }).catch(e=>{
@@ -29,7 +38,7 @@ function refreshSetSection(tab){
   if(setTabActive(tab)) return renderSetTab();
 }
 function openSettings(){
-  if($("#setModal").hidden) setSections.clear();
+  if($("#setModal").hidden){ setSections.clear(); SET.modelVisibilityError=""; }
   $("#setModal").hidden=false;
   closeSidebar();
   return renderSetTab();
@@ -390,17 +399,7 @@ async function saveMcpForm(){
   await refreshSetSection("mcp");
 }
 
-// ── 模型分区(模型面板同源显示/隐藏,保存配置不切换当前会话模型)───────────────
-function modelConfig(id){
-  const md=SET.data.models, choices=md.choices||md.builtin||[];
-  const choice=choices.find(m=>m.id===id)||{};
-  const configId=choice.config_id||id;
-  const custom=(md.custom||[]).find(m=>m.id===configId)||{};
-  // 第三方 Claude 的面板 ID 带供应商前缀，编辑时仍须更新原始配置记录。
-  return {...custom,...choice,id:configId,label:custom.label??choice.label,
-    context_window:Object.hasOwn(custom,"context_window")?custom.context_window:choice.context_window,
-    effort_levels:Object.hasOwn(custom,"effort_levels")?custom.effort_levels:choice.effort_levels};
-}
+// ── 聊天模型(只管显示/隐藏，不管理接入，也不切换当前会话)───────────────
 async function settingsRequest(url, body){
   const response=await api(url, body ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)} : undefined);
   const result=await response.json().catch(()=>{ throw new Error("服务器返回无效数据(HTTP "+response.status+")"); });
@@ -414,48 +413,6 @@ async function refreshChatModelList(){
   if(S.models===previous || !Array.isArray(S.models&&S.models.choices))
     throw new Error("配置已保存，但聊天页模型列表刷新失败，请重试");
 }
-async function refreshModelSettings(){
-  await Promise.all([refreshChatModelList(),refreshSetSection("models")]);
-}
-const modelOutputRequests=new Map();
-function modelOutputSettingsHtml(md,id,key,field,title){
-  const state=md[key]?.[id];
-  if(!state) return "";
-  const request=modelOutputRequests.get(field+":"+id);
-  const options=state.levels.map(([value,label])=>'<option value="'+esc(value)+'"'+
-    (state.value===value?' selected':'')+'>'+esc(label)+'</option>').join("");
-  return '<div class="fld"><label for="md-'+field+'">'+title+'（立即保存）</label>'+
-    '<select id="md-'+field+'" data-'+field+'="'+esc(id)+'"'+(request?.pending?' disabled':'')+'>'+options+'</select>'+
-    '<div class="mcperr" data-'+field+'-error role="status">'+esc(request?.error||"")+'</div></div>';
-}
-function bindVerbositySettings(){ bindOutputSettings("verbosities","verbosity","/verbosity"); }
-function bindSummarySettings(){ bindOutputSettings("summaries","summary","/reasoning-summary"); }
-function bindOutputSettings(key,field,url){
-  const pane=$("#setPane"), selector="[data-"+field+"]";
-  const input=pane.querySelector(selector);
-  if(!input) return;
-  input.onchange=async()=>{
-    const model=input.dataset[field], requestId=field+":"+model;
-    const request={pending:true,error:""};
-    modelOutputRequests.set(requestId,request); input.disabled=true;
-    pane.querySelector("[data-"+field+"-error]").textContent="";
-    try{
-      const result=await settingsRequest(url,{model,[field]:input.value});
-      const state=SET.data.models[key]?.[model];
-      if(state) state.value=result[field];
-    }catch(e){ request.error=e.message||"保存失败"; }
-    finally{
-      request.pending=false;
-      if(!request.error) modelOutputRequests.delete(requestId);
-      const current=pane.querySelector(selector);
-      const state=SET.data.models[key]?.[model];
-      if(current?.dataset[field]===model && state){
-        current.value=state.value; current.disabled=false;
-        pane.querySelector("[data-"+field+"-error]").textContent=request.error;
-      }
-    }
-  };
-}
 const MODEL_GROUP_NAMES = {anthropic:"Claude 订阅",codex:"GPT 订阅",kimi:"Kimi 订阅",api:"按量 API","agy-native":"Antigravity"};
 const modelTogglesPending = new Set();
 let nativeModelLoad;
@@ -467,9 +424,7 @@ function loadNativeModelSettings(){
   const refresh=failed=>{
     if(nativeModelLoad!==request) return;
     SET.nativeModelError=failed;
-    if(!setTabActive("models")) return;
-    if(!SET.modelFormOpen&&!SET.providerFormOpen) renderModelsPane();
-    else if($("#mdNativeStatus")) $("#mdNativeStatus").textContent=nativeModelStatus();
+    if(setTabActive("models")&&$("#modelsErr")) renderModelsPane();
   };
   request.then(()=>refresh(false),()=>refresh(true));
 }
@@ -477,237 +432,72 @@ function nativeModelStatus(){
   if(SET.nativeModelError) return "Antigravity 目录暂不可用，重新打开设置可重试。";
   return setSections.has("native_models")&&!SET.data.native_models ? "正在加载 Antigravity 目录…" : "";
 }
-function modelPickerRows(md){
-  return [...(md.choices||md.builtin||[]), ...(SET.data.native_models||[])];
+function modelPickerRows(){
+  return [...(SET.data.model_visibility||[]), ...(SET.data.native_models||[])];
 }
-function settingsModelRows(md){
-  const choices=modelPickerRows(md);
-  const ids=new Set(choices.flatMap(m=>[m.id,m.config_id]));
-  // 保留连接已移除等导致不可选的手填配置，但不再重复展示有效模型的覆盖记录。
-  return [...choices,...(md.custom||[]).filter(m=>!ids.has(m.id)).map(m=>({...m,unavailable:true}))];
+function modelRowHtml(model){
+  const {id,label,group,source,disabled}=model;
+  const name=(label||id).replace(/[(（](?:订阅|API)[)）]\s*$/,"").trim();
+  const action=disabled?"显示":"隐藏";
+  const toggle=`<button class="btn ghost sm" type="button" aria-label="${action} ${esc(name)}"
+    data-modeltgl="${esc(id)}"${modelTogglesPending.has(id)?' disabled':''}>${action}</button>`;
+  return settingsRow("data-modelrow",id,esc(name),esc(source||MODEL_GROUP_NAMES[group]||""),false,toggle);
 }
-function modelListHtml(md){
-  const rows=settingsModelRows(md);
-  const shown=rows.filter(m=>!m.disabled&&!m.unavailable), hidden=rows.filter(m=>m.disabled&&!m.unavailable);
-  const filters=[["shown","显示中",shown],["hidden","已隐藏",hidden],["all","全部",rows]];
-  const list=filters.find(([id])=>id===SET.modelFilter)[2];
-  const buttons=filters.map(([id,label,items])=>{
-    const active=id===SET.modelFilter;
-    return `<button class="btn sm ${active?"primary":"ghost"}" data-md-filter="${id}" aria-pressed="${active}">${label} ${items.length}</button>`;
-  }).join("");
-  const groups=new Map();
-  for(const m of list){
-    const provider=md.providers.find(p=>p.name===m.provider);
-    const name=m.unavailable?"暂不可用":provider?.label||provider?.name||m.provider||MODEL_GROUP_NAMES[m.group]||"其他";
-    const key=m.unavailable?"unavailable":m.provider?"provider:"+m.provider:m.group;
-    if(!groups.has(key)) groups.set(key,{name,models:[]});
-    groups.get(key).models.push(m);
+function modelListHtml(open){
+  const models=modelPickerRows();
+  const shown=models.filter(m=>!m.disabled), hidden=models.filter(m=>m.disabled);
+  const rows=shown.map(modelRowHtml).join("")||'<div class="setempty">聊天列表里还没有模型。</div>';
+  return '<div id="mdShown">'+rows+'</div>'+(hidden.length?`<details id="mdHidden"${open?' open':''}>
+    <summary class="sechd">已隐藏 · ${hidden.length}</summary>${hidden.map(modelRowHtml).join("")}</details>`:"");
+}
+function renderModelsPane(focusId){
+  const pane=$("#setPane"), oldHidden=pane.querySelector("#mdHidden"), open=oldHidden?.open;
+  const active=document.activeElement;
+  const restoreId=focusId||active?.dataset.modeltgl;
+  const restoreSummary=active===oldHidden?.querySelector("summary");
+  pane.innerHTML='<h3>'+ic("bot")+'聊天模型</h3>'+
+    '<p class="shint">隐藏只会从聊天选择器移除，不影响已有会话。</p>'+
+    '<div class="mcperr" id="modelsErr" role="status">'+esc(SET.modelVisibilityError||"")+'</div>'+modelListHtml(open)+
+    '<div class="shint" role="status">'+esc(nativeModelStatus())+'</div>';
+  const buttons=[...pane.querySelectorAll("[data-modeltgl]")];
+  buttons.forEach(btn=>{ btn.onclick=()=>toggleModelVisibility(btn); });
+  if(restoreId||restoreSummary){
+    const btn=buttons.find(x=>x.dataset.modeltgl===restoreId);
+    if(btn&&(!btn.closest("details")||open)) btn.focus();
+    else pane.querySelector("#mdHidden > summary")?.focus();
   }
-  const body=[...groups.values()].map(({name,models})=>
-    '<div class="sechd">'+esc(name)+'</div>'+models.map(m=>modelRowHtml(m,md.active)).join("")).join("");
-  return '<div class="secfilters" aria-label="筛选模型">'+buttons+'</div>'+
-    (body||'<div class="setempty">没有符合条件的模型</div>');
 }
-function modelRowHtml(model, preferred){
-  const {id, label, group, disabled, unavailable}=model;
-  const name=label||id;
-  const badge=id===preferred?' <span class="mctag cur">新会话默认</span>':'';
-  const edit=group==='agy-native'?'':'<button class="miniact" data-mdedit="'+esc(id)+'">编辑</button>';
-  const toggle=unavailable?'':`<label class="sw"><input type="checkbox" role="switch"
-    aria-label="在聊天列表显示 ${esc(name)}" data-modeltgl="${esc(id)}"${disabled?'':' checked'}${modelTogglesPending.has(id)?' disabled':''}>
-    <span class="track"></span></label>`;
-  return settingsRow("data-modelrow",id,esc(name)+badge,esc(id.replace(/^agy-native:/,"")),disabled||unavailable,edit+toggle)+
-    (SET.modelFormOpen&&SET.modelEditing===id?modelFormHtml():"");
-}
-function modelConnectionsHtml(md){
-  const rows=md.providers.map(p=>{
-    const sub=esc(p.model||"")+' · '+esc(p.base_url||"")+(p.api_key?' · 已设 key':' · 未设 key');
-    const acts='<button class="miniact" data-pvedit="'+esc(p.name)+'">编辑</button>'+
-      '<button class="miniact danger" data-pvdel="'+esc(p.name)+'">删除</button>';
-    return settingsRow("data-pvrow",p.name,esc(p.label||p.name),sub,false,acts);
-  }).join("");
-  return '<details id="mdConnections"'+(SET.connectionsOpen||SET.providerFormOpen?' open':'')+'>'+
-    '<summary class="sechd">连接管理 · '+md.providers.length+'</summary>'+
-    (rows||'<div class="setempty">还没有服务商连接</div>')+
-    '<div class="setrowbtns"><button class="btn ghost sm" id="pvAddBtn">'+ic("plus")+' 添加服务商</button></div>'+
-    (SET.providerFormOpen?providerFormHtml():"")+'</details>';
-}
-function renderModelsPane(){
-  const md=SET.data.models||{choices:[],custom:[],providers:[]};
-  $("#setPane").innerHTML='<h3>'+ic("bot")+'模型与连接</h3>'+
-    '<p class="shint">开关只控制聊天列表显示，不切换或停用模型。Antigravity 仅在支持的网页会话可选。</p>'+
-    '<div class="mcperr" id="modelsErr" role="status"></div>'+modelListHtml(md)+
-    '<div class="shint" id="mdNativeStatus" role="status">'+esc(nativeModelStatus())+'</div>'+
-    '<div class="setrowbtns"><button class="btn ghost sm" id="mdAddBtn">'+ic("plus")+' 添加模型</button></div>'+
-    (SET.modelFormOpen&&!SET.modelEditing?modelFormHtml():"")+modelConnectionsHtml(md);
-  bindModelsPane();
-}
-function modelFormHtml(){
-  const editing = SET.modelEditing;
-  const cur = editing ? modelConfig(editing) : {};
-  const md=SET.data.models, providers=md.providers||[];
-  const hasOverride=editing&&(md.custom||[]).some(m=>m.id===cur.id);
-  const output=editing?modelOutputSettingsHtml(md,editing,"verbosities","verbosity","输出详细程度")+
-    modelOutputSettingsHtml(md,editing,"summaries","summary","思考摘要"):"";
-  let options='<option value="">官方订阅</option>';
-  providers.forEach(p=>{ options+='<option value="'+esc(p.name)+'"'+(cur.provider===p.name?' selected':'')+'>'+esc(p.label||p.name)+'</option>'; });
-  if(cur.provider && !providers.some(p=>p.name===cur.provider))
-    options+='<option value="'+esc(cur.provider)+'" selected>'+esc(cur.provider)+'（未配置）</option>';
-  return '<div class="mcpform" id="mdForm">'+
-    '<div class="fld"><label>模型 id(填 API 认的那个模型名)</label>'+
-      '<input id="mdId" placeholder="claude-opus-5-5" value="'+esc(cur.id||"")+'"'+(editing?' readonly':'')+'></div>'+
-    '<div class="fld"><label>显示名(可空,默认用 id)</label><input id="mdLabel" placeholder="Opus 5.5（订阅）" value="'+esc(cur.label||"")+'"></div>'+
-    '<div class="fld"><label>供应商'+(cur.builtin?'（内置模型路由不可修改）':'')+'</label><select id="mdProvider"'+(cur.builtin?' disabled':'')+'>'+options+'</select></div>'+
-    '<div class="fld"><label>分组内排序（-1000000 到 1000000，越小越靠前）</label><input id="mdOrder" type="number" step="1" value="'+esc(String(cur.order??1000))+'"></div>'+
-    '<div class="fld"><label for="mdContext">上下文窗口（留空使用默认）</label><input id="mdContext" type="text" inputmode="numeric" value="'+esc(String(cur.context_window??""))+'"></div>'+
-    '<div class="fld"><label for="mdEfforts">思考档位（逗号分隔，留空使用默认）</label><input id="mdEfforts" placeholder="low,medium,high,xhigh,ultra,max,off" value="'+esc(Array.isArray(cur.effort_levels)?cur.effort_levels.join(","):"")+'"></div>'+
-    output+'<div class="mcperr" id="mdErr" role="status"></div>'+
-    '<div class="setrowbtns"><button class="btn primary sm" id="mdSave">保存</button><button class="btn ghost sm" id="mdCancel">取消</button>'+
-    (hasOverride?'<button class="btn ghost sm" data-mddel="'+esc(cur.id)+'">移除手动配置</button>':'')+'</div>'+
-  '</div>';
-}
-function providerFormHtml(){
-  const editing = SET.providerEditing;
-  const cur = editing ? (SET.data.models.providers.find(p=>p.name===editing)||{}) : {};
-  return '<div class="mcpform" id="pvForm">'+
-    '<div class="fld"><label>名称(唯一标识)</label><input id="pvName" placeholder="deepseek" value="'+esc(cur.name||"")+'"'+(editing?' readonly':'')+'></div>'+
-    '<div class="fld"><label>base_url</label><input id="pvUrl" placeholder="https://api.deepseek.com/anthropic" value="'+esc(cur.base_url||"")+'"></div>'+
-    '<div class="fld"><label>model</label><input id="pvModel" placeholder="deepseek-chat" value="'+esc(cur.model||"")+'"></div>'+
-    '<div class="fld"><label>api_key</label><input id="pvKey" type="password" placeholder="sk-..." value="'+esc(cur.api_key||"")+'"></div>'+
-    '<div class="fld"><label>显示名(可空)</label><input id="pvLabel" placeholder="" value="'+esc(cur.label||"")+'"></div>'+'<div class="fld"><label>mgmt_key(Codex 代理的管理钥匙,填了才有额度查询;可空)</label><input id="pvMgmt" type="password" placeholder="" value="'+esc(cur.mgmt_key||"")+'"></div>'+
-    '<div class="fld"><label style="display:flex;align-items:center;gap:6px"><input id="pvVision" type="checkbox"'+(cur.vision==="1"?' checked':'')+'><span>支持视觉直传(Codex 代理/GPT 勾选,图片不转文字)</span></label></div>'+
-    '<div class="mcperr" id="pvErr"></div>'+
-    '<div class="setrowbtns"><button class="btn primary sm" id="pvSave">保存</button><button class="btn ghost sm" id="pvCancel">取消</button></div>'+
-  '</div>';
-}
-async function toggleModelVisibility(inp){
-  const id=inp.dataset.modeltgl, disabled=!inp.checked;
-  if(modelTogglesPending.has(id)) return;
-  const focused=inp.matches(":focus-visible");
-  modelTogglesPending.add(id); inp.disabled=true;
-  $("#modelsErr").textContent="";
-  let saved=false, error="";
+async function toggleModelVisibility(button){
+  const id=button.dataset.modeltgl;
+  const model=modelPickerRows().find(m=>m.id===id);
+  if(!model||modelTogglesPending.has(id)) return;
+  const disabled=!model.disabled, focused=document.activeElement===button;
+  modelTogglesPending.add(id); button.disabled=true;
+  showModelVisibilityError("");
+  let saved=false;
   try{
     await settingsRequest("/settings/model",{action:"toggle",id,disabled});
+    modelVisibilityRevision++;
+    const current=modelPickerRows().find(m=>m.id===id);
+    if(current) current.disabled=disabled;
     saved=true;
-    const m=modelPickerRows(SET.data.models).find(x=>x.id===id);
-    if(m) m.disabled=disabled;
-    await refreshChatModelList();
-  }catch(e){
-    if(!saved) inp.checked=disabled;
-    error=e.message||"保存失败";
-  }finally{
-    modelTogglesPending.delete(id); inp.disabled=false;
-    if(!setTabActive("models")) return;
-    if(!SET.modelFormOpen&&!SET.providerFormOpen){
-      renderModelsPane();
-      if(focused) $("#setPane [data-md-filter][aria-pressed=true]").focus();
-    }else{
-      // 请求返回前可能筛选过列表并打开编辑；同步新开关，不覆盖正在填写的表单。
-      const current=[...$("#setPane").querySelectorAll("[data-modeltgl]")].find(x=>x.dataset.modeltgl===id);
-      if(current){
-        current.disabled=false; current.checked=saved?!disabled:disabled;
-        current.closest(".srow").classList.toggle("off",!current.checked);
-      }
+  }catch(e){ showModelVisibilityError(e.message||"保存失败"); }
+  finally{
+    modelTogglesPending.delete(id); button.disabled=false;
+    if(setTabActive("models")&&$("#modelsErr")){
+      const restore=focused&&(document.activeElement===button||document.activeElement===document.body);
+      renderModelsPane(restore?id:"");
     }
-    const err=$("#modelsErr"); if(err) err.textContent=error;
+  }
+  if(saved){
+    try{ await refreshChatModelList(); }
+    catch(e){ showModelVisibilityError(e.message); }
   }
 }
-function bindModelsPane(){
-  bindVerbositySettings();
-  bindSummarySettings();
-  const pane=$("#setPane");
-  $("#mdConnections").ontoggle=e=>{ SET.connectionsOpen=e.currentTarget.open; };
-  pane.querySelectorAll("[data-md-filter]").forEach(b=>{
-    b.onclick=()=>{
-      if(SET.modelFilter===b.dataset.mdFilter) return;
-      SET.modelFilter=b.dataset.mdFilter; SET.modelEditing=null; SET.modelFormOpen=false;
-      renderModelsPane();
-      pane.querySelector("[data-md-filter][aria-pressed=true]").focus();
-    };
-  });
-  pane.querySelectorAll("[data-modeltgl]").forEach(inp=>{ inp.onchange=()=>toggleModelVisibility(inp); });
-  pane.querySelectorAll("[data-mdedit]").forEach(b=>{
-    b.onclick=()=>{ SET.modelEditing=b.dataset.mdedit; SET.modelFormOpen=true; renderModelsPane(); $("#mdLabel").focus(); };
-  });
-  $("#setPane").querySelectorAll("[data-mddel]").forEach(b=>{
-    b.onclick = async()=>{
-      const id=b.dataset.mddel;
-      if(!confirm("删除模型档位配置「"+id+"」?内置或供应商已有模型只会恢复默认显示。")) return;
-      const err=$("#modelsErr"); err.textContent=""; b.disabled=true;
-      try{
-        await settingsRequest("/settings/model",{action:"remove", id});
-        if(SET.modelEditing===id){ SET.modelFormOpen=false; SET.modelEditing=null; }
-        await refreshModelSettings();
-      }catch(e){ err.textContent=e.message||"删除失败"; }
-      finally{ b.disabled=false; }
-    };
-  });
-  $("#setPane").querySelectorAll("[data-pvedit]").forEach(b=>{
-    b.onclick = ()=>{ SET.providerEditing=b.dataset.pvedit; SET.providerFormOpen=true; renderModelsPane(); };
-  });
-  $("#setPane").querySelectorAll("[data-pvdel]").forEach(b=>{
-    b.onclick = async()=>{
-      const name=b.dataset.pvdel;
-      if(!confirm("删除服务商「"+name+"」?")) return;
-      const err=$("#modelsErr"); err.textContent=""; b.disabled=true;
-      try{
-        await settingsRequest("/settings/provider",{action:"remove", name});
-        if(SET.providerEditing===name){ SET.providerFormOpen=false; SET.providerEditing=null; }
-        await refreshModelSettings();
-      }catch(e){ err.textContent=e.message||"删除失败"; }
-      finally{ b.disabled=false; }
-    };
-  });
-  const mdAdd=$("#mdAddBtn"); if(mdAdd) mdAdd.onclick=()=>{ SET.modelEditing=null; SET.modelFormOpen=true; renderModelsPane(); };
-  const mdCancel=$("#mdCancel"); if(mdCancel) mdCancel.onclick=()=>{ SET.modelFormOpen=false; SET.modelEditing=null; renderModelsPane(); };
-  const mdSave=$("#mdSave"); if(mdSave) mdSave.onclick=saveModelForm;
-  const pvAdd=$("#pvAddBtn"); if(pvAdd) pvAdd.onclick=()=>{ SET.providerEditing=null; SET.providerFormOpen=true; renderModelsPane(); };
-  const pvCancel=$("#pvCancel"); if(pvCancel) pvCancel.onclick=()=>{ SET.providerFormOpen=false; SET.providerEditing=null; renderModelsPane(); };
-  const pvSave=$("#pvSave"); if(pvSave) pvSave.onclick=saveProviderForm;
-}
-async function saveModelForm(){
-  const err=$("#mdErr"); err.textContent="";
-  const id=$("#mdId").value.trim();
-  if(!id){ err.textContent="请填模型 id"; return; }
-  const orderText=$("#mdOrder").value.trim(), order=orderText===""?1000:Number(orderText);
-  if($("#mdOrder").validity.badInput || !Number.isSafeInteger(order)){ err.textContent="排序必须是整数"; return; }
-  const contextText=$("#mdContext").value.trim(), context_window=contextText?Number(contextText):null;
-  if(contextText && (!/^\d+$/.test(contextText) || !Number.isSafeInteger(context_window) || context_window<=0)){
-    err.textContent="上下文窗口必须是正整数，留空使用默认"; return;
-  }
-  const effortText=$("#mdEfforts").value.trim();
-  const effort_levels=effortText?effortText.split(",").map(level=>level.trim()):null;
-  const allowed=["low","medium","high","xhigh","ultra","max","off"];
-  if(effort_levels && (effort_levels.some(level=>!allowed.includes(level)) || new Set(effort_levels).size!==effort_levels.length)){
-    err.textContent="思考档位须用英文逗号分隔，且不能重复；支持 low, medium, high, xhigh, ultra, max, off"; return;
-  }
-  const body={action:"add", id, label:$("#mdLabel").value.trim(), order, context_window, effort_levels};
-  // 新增表单也可能填入已有内置 ID，不能借此改掉它的路由。
-  if(!modelConfig(id).builtin) body.provider=$("#mdProvider").value;
-  const btn=$("#mdSave"); btn.disabled=true;
-  try{
-    await settingsRequest("/settings/model",body);
-    SET.modelFormOpen=false; SET.modelEditing=null;
-    await refreshModelSettings();
-  }catch(e){ err.textContent=e.message||"保存失败"; }
-  finally{ btn.disabled=false; }
-}
-async function saveProviderForm(){
-  const err=$("#pvErr"); err.textContent="";
-  const name=$("#pvName").value.trim();
-  if(!name){ err.textContent="请填名称"; return; }
-  const base_url=$("#pvUrl").value.trim();
-  const model=$("#pvModel").value.trim();
-  if(!base_url||!model){ err.textContent="base_url 和 model 都要填"; return; }
-  const body={action:"add", name, base_url, model, api_key:$("#pvKey").value.trim(), label:$("#pvLabel").value.trim(), vision:($("#pvVision")&&$("#pvVision").checked)?"1":"", mgmt_key:$("#pvMgmt")?$("#pvMgmt").value.trim():""};
-  const btn=$("#pvSave"); btn.disabled=true;
-  try{
-    await settingsRequest("/settings/provider",body);
-    SET.providerFormOpen=false; SET.providerEditing=null;
-    await refreshModelSettings();
-  }catch(e){ err.textContent=e.message||"保存失败"; }
-  finally{ btn.disabled=false; }
+function showModelVisibilityError(message){
+  SET.modelVisibilityError=message;
+  const err=setTabActive("models")&&$("#modelsErr");
+  if(err) err.textContent=message;
 }
 
 // ── 技能分区 ──────────────────────────────────────────────────────────────

@@ -193,16 +193,13 @@ Web 入口:`serve` 时设 `WEB_ENABLED=1` 即在同进程起网页服务(默认�
 
 ## 多供应商切换
 
-想用 **DeepSeek / Kimi** 或任意第三方 Anthropic 兼容中转:在 Web 设置页的「模型」
-管理界面直接添加(base_url + key + model),**每轮自动生效,无需重启**;会话里
-`/model <模型名>` 可临时覆盖。只用第三方时,`.env` 里的订阅 token 可留空。
-认证细节见 [REQUIREMENTS.md](REQUIREMENTS.md) §6。
+Web 的「设置 → 模型」只管理聊天选择器：点「隐藏」移出，展开「已隐藏」再点「显示」恢复。
+改动即时生效，不会切换当前会话或停用模型。Antigravity 与常规模型共用这套操作。
+会话里也可用 `/model <模型名>` 临时覆盖。
 
-新模型发布时，在「设置 → 模型 → 添加模型档位」填写模型 ID、选择已有供应商即可；
-例如新 GPT 选择 `codex-gpt`，不需改代码或重启。所有模型均可编辑显示名、分组内排序
-（整数越小越靠前）和隐藏状态，保存后立即刷新列表，不切换当前会话的模型。
-内置模型的通道不允许在这里改写；删除其自定义配置只恢复默认名称和排序。
-配置保存在 `data/web_settings.json`，代码内置列表仅作兜底。
+**DeepSeek / Kimi** 和第三方 Anthropic 兼容中转的接入不在这个页面配置。
+原有 `data/web_settings.json` 配置、`/settings/provider` 和 `/settings/model` 接口保留，
+已有供应商和手动型号不受影响；认证细节见 [REQUIREMENTS.md](REQUIREMENTS.md) §6。
 
 ## Agent 分层委托
 
@@ -348,8 +345,9 @@ uv run vococo chat
 
 ### GPT 输出详细程度
 
-在 **设置 → 模型 → 输出详细程度** 为每个 GPT 模型选择「模型默认 / 低 / 中 / 高」。
-保存后下一条消息生效，思考强度不受影响。「模型默认」不传详细程度参数，交给模型默认行为。
+现有 GPT 输出详细程度配置继续生效，模型设置页不再编辑这项高级参数。
+管理接口 `POST /verbosity` 接受模型和 `verbosity` 档位（`low` / `medium` / `high`，空值使用模型默认）。
+保存后下一条消息生效，思考强度不受影响。
 所有档位均使用原生 verbosity，不再逐轮追加表达提示；本轮用户明确要求仍应遵循。
 旧 SDK transcript 仍含此前的历史提醒，升级不会删除它们；干净对比请新建会话，不要清空所有现有会话。
 
@@ -373,7 +371,6 @@ v7 另外运行新增 executor 出站回归；其全量测试有 3 项上游既�
 
 ```bash
 uv run pytest tests/test_verbosity.py tests/test_verbosity_wire.py tests/test_client_pool.py -q
-node tests/verbosity_settings.cjs
 ```
 
 `test_verbosity_wire.py` 使用真实 SDK/CLI 向本地 HTTP 服务发请求，验证最终请求参数，
@@ -382,7 +379,8 @@ node tests/verbosity_settings.cjs
 
 ### GPT 思考摘要与真实效果测试
 
-在 **设置 → 模型 → 思考摘要** 按模型选择「模型默认 / 自动 / 简短 / 详细 / 关闭」。
+现有思考摘要配置继续生效。管理接口 `POST /reasoning-summary` 接受模型和 `summary` 档位
+（`auto` / `concise` / `detailed` / `none`，空值使用模型默认）。
 它只控制返回的摘要文字，不控制最终回答长短，也不会关闭模型思考；简单问题可能没有摘要。
 设置保存后下一轮生效，修改摘要不会改动思考强度或输出详细程度。
 

@@ -55,6 +55,27 @@ assert.deepEqual(quotaArgs,[[apiModel],false]);
 ''')
 
 
+def test_open_model_menu_updates_when_a_saved_visibility_change_arrives():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    source = page[page.index("async function loadModels()"):page.index("async function reloadSavedModels(")]
+    _run_node(source, r'''
+const assert=require("node:assert/strict");
+const active="gpt-6.2-sol", agy="agy-native:gemini-pro-orchestrator-argon";
+const S={conv:"session:test",model:active,models:{choices:[[active,"GPT","codex"]],chosen_model:active,agy_quota:true}};
+const permConvId=id=>id, sessionModels=new Map(), pop={hidden:true}, $=()=>pop;
+let modelsLoadSeq=0, renders=0, resolve;
+const setModel=model=>{ S.model=model; }, renderModelPop=()=>{ renders++; };
+const api=()=>new Promise(ok=>resolve=ok);
+(async()=>{
+  const reloading=loadModels();
+  pop.hidden=false;
+  resolve({ok:true,json:async()=>({...S.models,choices:[...S.models.choices,[agy,"Argon","agy-native"]]})});
+  await reloading;
+  assert.equal(renders,1); assert.equal(S.model,active);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+''')
+
+
 def test_agy_quota_draws_ring_and_preserves_official_details():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("async function loadUsage("):page.index("function metaRow(")]

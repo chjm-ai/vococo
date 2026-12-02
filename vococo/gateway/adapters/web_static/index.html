@@ -807,10 +807,12 @@ async function loadModels(){
     if(conv!==permConvId(S.conv) || seq!==modelsLoadSeq) return;
     data._conv=conv;
     sessionModels.set(conv,data);
-    const cliChanged=S.models.agy_handoff!==data.agy_handoff;
+    const previous=S.models;
     S.models=data;
     setModel(data.chosen_model||S.model);
-    if(cliChanged && !$("#modelPop").hidden) renderModelPop();
+    if(!$("#modelPop").hidden && (previous.agy_handoff!==data.agy_handoff ||
+        previous.agy_quota!==data.agy_quota || previous.chosen_model!==data.chosen_model ||
+        JSON.stringify(previous.choices)!==JSON.stringify(data.choices))) renderModelPop();
   }catch(e){}
 }
 async function reloadSavedModels(conv){
