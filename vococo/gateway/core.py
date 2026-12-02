@@ -487,6 +487,7 @@ async def _converse(
         shared.flush_draft()
         persisted = session_store.finish_turn(
             turn_id, reply.text, events=timeline.blocks, session_key=session_key, failed=reply.is_error,
+            agy_usage=reply.agy_usage,
         )
         # 删除会话会删掉这轮的行;后续旧流即使拿着被 SQLite 复用的 id 也必须止步，
         # 不得借 set_last_error / usage / sink.done 把已删除会话重新建回来。

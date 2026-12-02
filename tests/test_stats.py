@@ -167,6 +167,31 @@ def test_turn_etl_keeps_last_row_for_next_round(isolated, monkeypatch):
     assert stats._conn().execute("SELECT sum(calls) FROM tool_daily").fetchone()[0] == 3
 
 
+def test_agy_usage_survives_chat_deletion_without_retaining_chat_identity(isolated, monkeypatch):
+    from vococo.memory import _db, session_store
+
+    stats, _ = _prepare(isolated, monkeypatch)
+    key = "web:old"
+    metering = {"model": "agy-native:gemini-4-neon", "in_tok": 25, "out_tok": 10, "total_tokens": 40}
+    turn = session_store.start_turn(key, "测试")
+    assert not session_store.finish_turn(turn, "答", session_key="web:other", agy_usage=metering)
+    for _ in range(2):
+        assert session_store.finish_turn(turn, "答", session_key=key, agy_usage=metering)
+    session_store.delete_session(key)
+
+    db = _db.conn()
+    assert db.execute("SELECT turn_id,session_key FROM agy_turn_usage").fetchall() == [(None, None)]
+    new_turn = session_store.start_turn("web:new", "再问")
+    assert new_turn == turn  # 删除最后一条 turns 行后，SQLite 可复用 id。
+    session_store.finish_turn(new_turn, "答", session_key="web:new", agy_usage={"model": metering["model"]})
+    db.execute("UPDATE agy_turn_usage SET ts=? WHERE turn_id IS NULL", (time.time() - 40 * 86400,))
+    db.commit()
+    recent, = stats.overview("7d")["models"]
+    lifetime, = stats.overview("all")["models"]
+    assert (recent["turns"], recent["total_tokens"]) == (1, None)
+    assert (lifetime["turns"], lifetime["reported_turns"], lifetime["total_tokens"]) == (2, 1, 40)
+
+
 def test_range_filter(isolated, monkeypatch):
     """7 天范围不该把更早的轮次算进来。"""
     from vococo.memory import _db

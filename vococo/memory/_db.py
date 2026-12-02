@@ -27,6 +27,21 @@ CREATE TABLE IF NOT EXISTS turns(
   in_progress INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_key, id);
+CREATE TABLE IF NOT EXISTS agy_turn_usage(
+  turn_id INTEGER UNIQUE,
+  session_key TEXT,
+  ts REAL NOT NULL,
+  model TEXT NOT NULL,
+  in_tok INTEGER,
+  out_tok INTEGER,
+  total_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_agy_usage_ts ON agy_turn_usage(ts);
+-- 删除会话后仅保留模型总账，去掉聊天与轮次标识。
+CREATE TRIGGER IF NOT EXISTS detach_agy_turn_usage AFTER DELETE ON turns
+BEGIN
+  UPDATE agy_turn_usage SET turn_id=NULL, session_key=NULL WHERE turn_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS artifacts(
   id TEXT PRIMARY KEY,
   session_key TEXT NOT NULL,

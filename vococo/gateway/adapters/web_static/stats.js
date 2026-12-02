@@ -16,6 +16,8 @@ function stNum(n){
   if(n>=1e3) return (n/1e3).toFixed(1)+"k";
   return String(Math.round(n));
 }
+function stTokens(n){ return n==null ? "—" : stNum(n); }
+function stModelName(model){ return model.replace(/^agy-(native|trial):/, ""); }
 function stMoney(n){
   n = Number(n)||0;
   if(n>=1000) return "$"+(n/1000).toFixed(2)+"k";
@@ -153,28 +155,29 @@ function bindStatsPane(){
 // ── 总览 ────────────────────────────────────────────────────────────────
 function stOverview(){
   const d = ST.data, o = d.overview;
-  // 总账覆盖全部 AI 工作:包括 vococo 和终端直接运行 Claude Code。两者都是同一件任务
-  // 的不同入口,拆开反而无法回答"我总共花了多少"。
   const models = d.models||[];
-  const totalCost = models.reduce((s,m)=>s+m.cost,0);
-  const hitRead = models.reduce((s,m)=>s+m.cache_r,0);
-  const hitFresh = models.reduce((s,m)=>s+m.in_tok+m.cache_w,0);
-  const hit = (hitRead+hitFresh) ? (hitRead/(hitRead+hitFresh)*100) : 0;
-  // 与花费相同,累计 token 也按全部入口算;缓存读/写是实际发生的 token 用量,不能漏掉。
-  const totalInput = models.reduce((s,m)=>s+m.in_tok+m.cache_w+m.cache_r,0);
-  const totalOutput = models.reduce((s,m)=>s+m.out_tok,0);
-  const totalTokens = totalInput+totalOutput;
+  const agy = models.filter(m=>m.turns!=null);
+  const sdk = models.filter(m=>m.turns==null);
+  const totalCost = sdk.reduce((s,m)=>s+m.cost,0);
+  const hitRead = sdk.reduce((s,m)=>s+m.cache_r,0);
+  const hitFresh = sdk.reduce((s,m)=>s+m.in_tok+m.cache_w,0);
+  const hit = hitRead+hitFresh ? (hitRead/(hitRead+hitFresh)*100).toFixed(1)+"%" : "—";
+  // ACP 的总数可能包含思考 token，且缓存口径未对齐，不用 SDK 的加总法重算。
+  const sdkOutput = sdk.reduce((s,m)=>s+m.out_tok,0);
+  const totalInput = hitRead+hitFresh+agy.reduce((s,m)=>s+(m.in_tok??0),0);
+  const totalOutput = sdkOutput+agy.reduce((s,m)=>s+(m.out_tok??0),0);
+  const totalTokens = o.total_tokens;
   const tools = d.tools||[];
   const toolRate = o.tool_calls ? (o.tool_ok/o.tool_calls*100).toFixed(1) : "—";
 
   const kpis = [
     ["会话数", o.sessions, "活跃 "+o.days+" 天 · 已归档 "+o.archived],
     ["对话轮次", stNum(o.turns), o.days ? "日均 "+Math.round(o.turns/o.days)+" 轮" : ""],
-    ["累计 tokens", stNum(totalTokens), "输入 "+stNum(totalInput)+" · 输出 "+stNum(totalOutput)],
+    ["累计 tokens", stTokens(totalTokens), totalTokens!=null ? "输入 "+stNum(totalInput)+" · 输出 "+stNum(totalOutput) : "未上报"],
     ["工具调用", stNum(o.tool_calls), "成功率 "+toolRate+"%"],
-    ["等值花费", stMoney(totalCost),
+    ["等值花费", stMoney(totalCost), agy.length ? "不含 Antigravity" :
       (o.days?"日均 "+stMoney(totalCost/o.days):"") + (o.turns?" · 每轮 "+stMoney(totalCost/o.turns):"")],
-    ["缓存命中", hit.toFixed(1)+"%", "少花了 "+stMoney(models.reduce((s,m)=>s+(m.saved||0),0))],
+    ["缓存命中", hit, "少花了 "+stMoney(sdk.reduce((s,m)=>s+(m.saved||0),0))],
   ].map(k=>`<div class="k"><div class="n">${k[1]}</div><div class="l">${k[0]}</div><div class="d">${k[2]}</div></div>`).join("");
 
   // 工作强度日历:一格一天,从首次对话排到今天(最多一年),满宽自动换行。
@@ -207,31 +210,34 @@ function stOverview(){
   // 模型表:命中率按模型单列一列——全局那个平均数会被用得最多的模型带偏,
   // 拆开才看得出是哪个模型/哪种用法在反复重建上下文。
   const by = {};
-  models.forEach(m=>{
+  sdk.forEach(m=>{
     const t = by[m.model] || (by[m.model] = {calls:0,cost:0,in:0,out:0,cr:0,fresh:0});
     t.calls+=m.calls; t.cost+=m.cost; t.in+=m.in_tok+m.cache_w; t.out+=m.out_tok;
     t.cr+=m.cache_r; t.fresh+=m.in_tok+m.cache_w;
   });
   const list = Object.entries(by).sort((a,b)=>b[1].cost-a[1].cost);
+  const agyRows = agy.map(m=>[m.model, {turns:m.turns, reported:m.reported_turns, in:m.in_tok, out:m.out_tok}]);
   let modelSec = '<div class="setempty">这段时间没有模型调用记录</div>';
-  if(list.length){
+  if(models.length){
     const stack = list.map(([n,t],i)=>{
       const base = t.cr+t.fresh;
       const rate = base ? Math.round(t.cr/base*100)+"%" : "—";
       return `<div class="sttip-target" style="width:${totalCost?t.cost/totalCost*100:0}%;background:${ST_PALETTE[i%8]}"
         ${stTipAttr([n, `等值花费 ${stMoney(t.cost)}`, `调用 ${stNum(t.calls)} · 缓存命中 ${rate}`])}></div>`;
     }).join("");
-    const rows = list.map(([n,t],i)=>{
+    const rows = [...list,...agyRows].map(([n,t],i)=>{
       const base = t.cr+t.fresh;
       const rate = base ? Math.round(t.cr/base*100) : null;
+      const count = t.turns ? `${stNum(t.turns)} 轮` : stNum(t.calls);
+      const tip = t.turns ? stTipAttr([`Antigravity · ${t.reported} / ${t.turns} 轮上报用量`]) : "";
       return `<tr>
-      <td><span class="stdot" style="background:${ST_PALETTE[i%8]}"></span>${esc(n)}</td>
-      <td class="r">${stNum(t.calls)}</td><td class="r">${stNum(t.in)}</td><td class="r">${stNum(t.out)}</td>
+      <td><span class="stdot" style="background:${ST_PALETTE[i%8]}"></span>${esc(stModelName(n))}</td>
+      <td class="r${t.turns?" sttip-target":""}" ${tip}>${count}</td><td class="r">${stTokens(t.in)}</td><td class="r">${stTokens(t.out)}</td>
       <td class="r">${stMoney(t.cost)}</td><td class="r">${t.calls?stMoney(t.cost/t.calls):"—"}</td>
       <td class="r" style="${rate!==null&&rate<60?"color:var(--warn)":""}">${rate===null?"—":rate+"%"}</td></tr>`;
     }).join("");
-    modelSec = `<div class="ststack">${stack}</div>
-      <table class="sttab"><tr><th>模型</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th>
+    modelSec = `${stack?`<div class="ststack">${stack}</div>`:""}
+      <table class="sttab"><tr><th>模型</th><th class="r">次数</th><th class="r">输入</th><th class="r">输出</th>
       <th class="r">等值花费</th><th class="r" title="该模型平均每次调用的等值成本">单次均价</th>
       <th class="r" title="缓存读 ÷(缓存读+全价输入);低于 60% 标黄,通常意味着上下文被反复重建">缓存命中</th></tr>${rows}</table>`;
   }
@@ -265,16 +271,16 @@ function stOverview(){
     <p class="shint" style="margin-top:var(--sp-3)">花费是按官方单价折算的<b>等值成本</b>:Claude 官方走订阅、实际不额外扣钱,
       这个数用来看干了多少活;DeepSeek / Kimi / 中转这些按量计费的才是真实支出。
       单价表可在 <code>data/model_prices.json</code> 覆盖。
-      总账包含 vococo 与终端直接运行 Claude Code 的全部用量；会话明细只列 vococo 会话。</p></div>
+      Antigravity 按已确认的网页对话轮次统计，Token 只计上报值，不参与花费和缓存命中计算。</p></div>
   ${trend}
   <div class="stsec"><div class="sechd">运行健康</div><div class="stgrid2">
-    <div><svg class="sttip-target" ${stTipAttr([`缓存命中 ${hit.toFixed(1)}%`, `复用 ${stNum(hitRead)} / 全价 ${stNum(hitFresh)}`, `少花了 ${stMoney(models.reduce((s,m)=>s+(m.saved||0),0))}`])} width="104" height="104" viewBox="0 0 36 36">
+    <div><svg class="sttip-target" ${stTipAttr([`缓存命中 ${hit}`, `复用 ${stNum(hitRead)} / 全价 ${stNum(hitFresh)}`, `少花了 ${stMoney(sdk.reduce((s,m)=>s+(m.saved||0),0))}`])} width="104" height="104" viewBox="0 0 36 36">
       <circle cx="18" cy="18" r="15.9" style="fill:none;stroke:var(--panel2);stroke-width:3.2"/>
-      <circle cx="18" cy="18" r="15.9" stroke-dasharray="${hit.toFixed(1)} 100" transform="rotate(-90 18 18)"
+      <circle cx="18" cy="18" r="15.9" stroke-dasharray="${parseFloat(hit)||0} 100" transform="rotate(-90 18 18)"
         style="fill:none;stroke:var(--accent);stroke-width:3.2;stroke-linecap:round"/>
-      <text x="18" y="18.5" text-anchor="middle" style="fill:var(--text);font-size:6.5px;font-weight:600">${hit.toFixed(1)}%</text>
+      <text x="18" y="18.5" text-anchor="middle" style="fill:var(--text);font-size:6.5px;font-weight:600">${hit}</text>
       <text x="18" y="23" text-anchor="middle" style="fill:var(--dim);font-size:3px">缓存命中</text></svg>
-      <div class="stchips"><span class="stchip">累计 tokens ${stNum(totalTokens)}</span>
+      <div class="stchips"><span class="stchip">累计 tokens ${stTokens(totalTokens)}</span>
         <span class="stchip">复用 ${stNum(hitRead)} / 全价 ${stNum(hitFresh)}</span>
         <span class="stchip ${o.errors>20?"bad":"good"}">异常会话 ${o.errors}</span></div></div>
     <div>${toolBars||'<div class="setempty">没有工具调用</div>'}</div>
@@ -295,8 +301,8 @@ function stSessions(){
     return `<div class="strow" data-key="${esc(s.key)}">
       <div class="t"><div class="nm">${s.error?'<span style="color:var(--err)">⚠ </span>':""}${esc(s.title)}</div>
         <div class="mt">${esc(tags.join(" · "))}</div></div>
-      <div class="num"><b>${stNum(s.tokens)}</b><span>tokens</span></div>
-      <div class="num"><b>${s.linked?stMoney(s.cost):"—"}</b><span>${s.linked?"等值":"无日志"}</span></div>
+      <div class="num"><b>${stTokens(s.tokens)}</b><span>tokens</span></div>
+      <div class="num"><b>${s.linked?stMoney(s.cost):"—"}</b><span>${s.linked?"等值":s.agy_turns?"未计价":"无日志"}</span></div>
       <div class="num"><b>${base?Math.round(s.cache_read/base*100)+"%":"—"}</b><span>命中</span></div></div>`;
   }).join("");
   return `<div class="stsrch">${ic("search")}<input id="stQ" placeholder="搜索会话标题或模型…" value="${esc(ST.q)}"></div>
@@ -312,8 +318,8 @@ function stDetail(){
   const hit = base ? (s.cache_read/base*100).toFixed(1) : "—";
   const ctxPct = s.ctx_window ? Math.min(100, s.ctx/s.ctx_window*100) : 0;
   const models = s.models.length
-    ? s.models.map((m,i)=>`<span class="stchip"><span class="stdot" style="background:${ST_PALETTE[i%8]}"></span>${esc(m.model)} ×${m.calls}</span>`).join("")
-    : '<span class="stchip">没关联到日志(老会话没记 SDK 会话号)</span>';
+    ? s.models.map((m,i)=>`<span class="stchip"><span class="stdot" style="background:${ST_PALETTE[i%8]}"></span>${esc(stModelName(m.model))} ${m.turns?m.turns+" 轮":"×"+m.calls}</span>`).join("")
+    : '<span class="stchip">没有可关联的模型用量记录</span>';
   const tops = s.top_tools.length
     ? s.top_tools.map(t=>`<div style="margin-bottom:var(--sp-2)">
         <div style="display:flex;justify-content:space-between;font-size:var(--fs-sm)">
@@ -331,13 +337,13 @@ function stDetail(){
       ${s.error?' · <span style="color:var(--err)">有异常</span>':""}</div>
     <div class="kv">
       <div><span>对话轮次</span><b>${s.turns}</b></div>
-      <div><span>累计 tokens</span><b>${stNum(s.tokens)}</b></div>
+      <div><span>累计 tokens</span><b>${stTokens(s.tokens)}</b></div>
       <div><span>等值花费</span><b>${s.linked?stMoney(s.cost):"—"}</b></div>
       <div><span>缓存命中</span><b>${hit}${hit==="—"?"":"%"}</b></div>
-      <div><span>模型调用</span><b>${s.calls||"—"}</b></div>
+      <div><span>${s.agy_turns&&!s.calls?"Antigravity 轮次":"模型调用"}</span><b>${s.calls||s.agy_turns||"—"}</b></div>
       <div><span>工具调用</span><b>${s.tools}</b></div>
       <div><span>工具失败</span><b style="${s.tool_fail?"color:var(--err)":""}">${s.tool_fail}</b></div>
-      <div><span>单轮均价</span><b>${s.linked&&s.turns?stMoney(s.cost/s.turns):"—"}</b></div>
+      <div><span>单轮均价</span><b>${s.linked&&s.turns&&!s.agy_turns?stMoney(s.cost/s.turns):"—"}</b></div>
     </div>
     <div class="sechd" style="margin-top:0">上下文占用</div>
     <div class="stmini"><i style="width:${ctxPct}%"></i></div>
@@ -347,7 +353,7 @@ function stDetail(){
       <div><div class="sechd" style="margin-top:0">实际使用的模型</div>
         <div class="stchips" style="margin-top:0">${models}</div>
         <div class="sechd">缓存明细</div>
-        <div style="font-size:var(--fs-sm);color:var(--dim)">复用 ${stNum(s.cache_read)} · 新读 ${stNum(s.input_fresh)}</div></div>
+        <div style="font-size:var(--fs-sm);color:var(--dim)">${s.agy_turns&&!base?"—":`复用 ${stNum(s.cache_read)} · 新读 ${stNum(s.input_fresh)}`}</div></div>
       <div><div class="sechd" style="margin-top:0">工具使用 TOP5</div>${tops}</div>
     </div>
   </div>`;

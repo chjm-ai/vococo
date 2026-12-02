@@ -729,6 +729,7 @@ def finish_turn(
     *,
     session_key: str | None = None,
     failed: bool = False,
+    agy_usage: dict[str, str | int] | None = None,
 ) -> bool:
     """用 AI 回复填完 start_turn 占的坑;events=该轮过程时间线(可选)。
 
@@ -751,8 +752,16 @@ def finish_turn(
     if session_key is not None:
         sql += " AND session_key=?"
         params += (session_key,)
-    cur = c.execute(sql, params)
-    c.commit()
+    with c:
+        cur = c.execute(sql, params)
+        if cur.rowcount == 1 and agy_usage:
+            c.execute(
+                "INSERT INTO agy_turn_usage(turn_id, session_key, ts, model, in_tok, out_tok, total_tokens)"
+                " SELECT id, session_key, ts, ?, ?, ?, ? FROM turns WHERE id=?"
+                " ON CONFLICT(turn_id) DO NOTHING",
+                (agy_usage["model"], agy_usage.get("in_tok"), agy_usage.get("out_tok"),
+                 agy_usage.get("total_tokens"), turn_id),
+            )
     return cur.rowcount == 1
 
 
