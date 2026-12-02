@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import execution
+from vococo.core import business_repositories, execution, tasks
 from vococo.gateway import git_status
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.memory import agents, session_store
@@ -198,10 +198,15 @@ async def test_partial_git_failure_is_not_reported_as_zero(isolated, monkeypatch
 
 
 @pytest.mark.anyio
-async def test_new_repository_without_commits_can_show_staged_lines(isolated):
+@pytest.mark.parametrize("has_main", [False, True])
+async def test_new_branch_without_commits_can_show_staged_lines(isolated, has_main):
     path = isolated / "new-repo"
-    path.mkdir()
-    git(path, "init", "-b", "main")
+    if has_main:
+        repository(path)
+        git(path, "switch", "--orphan", "new-branch")
+    else:
+        path.mkdir()
+        git(path, "init", "-b", "main")
     (path / "first.txt").write_text("first\nsecond\n")
     git(path, "add", ".")
     result = await git_status.git_status(str(path))
@@ -303,3 +308,56 @@ async def test_conv_git_endpoint_returns_multi_repo_summary(isolated, monkeypatc
     assert data["unavailable"] == 0
     assert all(row["state"] == "ready" for row in data["repositories"])
     assert data["name"] == "业务"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("new_repo", [False, True])
+async def test_general_chat_shows_only_its_prepared_repository(isolated, monkeypatch, new_repo):
+    if new_repo:
+        source = isolated / "new-project"
+        source.mkdir()
+        git(source, "init", "-b", "main")
+    else:
+        source = repository(isolated / "existing-project")
+    owner = agents.get(agents.GENERAL_ID)
+    key, other_key = config.new_session_key(), config.new_session_key()
+    for session in (key, other_key):
+        session_store.bind_session(session, agent_id=owner["id"])
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    monkeypatch.chdir(source)  # 服务 cwd 即使在 Git 仓库，也不是会话绑定。
+    app = web.Application()
+    app.add_routes([web.get("/conv/git", WebAdapter()._handle_conv_git)])
+    async with TestClient(TestServer(app)) as client:
+        async def status_for(session):
+            response = await client.get("/conv/git", params={"conv": session})
+            assert response.status == 200
+            return await response.json()
+
+        assert await status_for(key) == {"is_project": False}
+        binding = business_repositories.prepare_for_session(key, str(source), "approved")
+        (binding.checkout / "hello.py").write_text("# 会话修改\n")
+        result = await status_for(key)
+        row, = result["repositories"]
+        assert (row["name"], row["path"], row["branch"]) == (source.name, str(binding.checkout), binding.branch)
+        assert (row["scope"], row["state"], row["dirty"]) == ("session", "ready", 1)
+        assert await status_for(other_key) == {"is_project": False}
+
+
+@pytest.mark.anyio
+async def test_legacy_task_counts_worktree_alongside_prepared_repository(isolated):
+    source = repository(isolated / "task-project")
+    extra = repository(isolated / "extra")
+    key = "task:legacy"
+    session_store.bind_session(key, agent_id=agents.GENERAL_ID)
+    tasks.create("旧任务", "任务内容", cwd=str(source), session_key=key)
+    checkout = isolated / "task-checkout"
+    git(source, "worktree", "add", "-b", "task-branch", str(checkout))
+    session_store.set_worktree(key, str(checkout))
+    (checkout / "file.txt").write_text("任务更改\n")
+    business_repositories.prepare_for_session(key, str(extra), "approved")
+
+    result = await git_status.session_repository_status(key)
+    assert result["repo_count"] == 2
+    primary, secondary = result["repositories"]
+    assert (primary["name"], primary["branch"], primary["dirty"]) == (source.name, "task-branch", 1)
+    assert (secondary["name"], secondary["scope"], secondary["dirty"]) == (extra.name, "session", 0)

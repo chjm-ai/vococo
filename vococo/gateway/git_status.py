@@ -76,7 +76,7 @@ async def git_status(cwd: str) -> dict:
             break
         if code != 1:
             return {"is_repo": True, "error": "读取失败"}
-    if default_branch:
+    if default_branch and not unborn:
         code, out, _ = await run_git(cwd, "rev-list", "--count", f"{default_branch}..HEAD")
         if code != 0 or not out.strip().isdigit():
             return {"is_repo": True, "error": "读取失败"}
@@ -109,16 +109,29 @@ async def git_status(cwd: str) -> dict:
     }
 
 
-def _session_repositories(session_key: str, agent: dict) -> list[dict]:
+def _primary_repository(session_key: str, agent: dict) -> dict | None:
     from .. import config
-    from ..core.business_repositories import copy_for_source, session_sources
+    from ..core import tasks
     from ..memory import session_store
 
-    repositories = []
-    if agent.get("execution_mode") == "project":
-        source = config.project_root_for(session_key) or agent["workdir"]
-        repositories.append({"project_path": str(Path(source).resolve()),
-                             "path": session_store.get_worktree(session_key)})
+    if agent.get("execution_mode") != "project":
+        return None
+    checkout = session_store.get_worktree(session_key)
+    source = config.project_root_for(session_key) or agent.get("workdir")
+    if checkout:
+        task = tasks.task_for_session(session_key)
+        source = (task or {}).get("cwd") or source
+        if not source:
+            path = Path(checkout)
+            source = path.parents[3] if len(path.parents) > 3 and path.parent.parent.name == "worktrees" else path
+    return {"project_path": str(Path(source).resolve()), "path": checkout} if source else None
+
+
+def _session_repositories(session_key: str, agent: dict) -> list[dict]:
+    from ..core.business_repositories import copy_for_source, session_sources
+
+    primary = _primary_repository(session_key, agent)
+    repositories = [primary] if primary else []
     for source in session_sources(agent, session_key):
         try:
             binding = copy_for_source(agent["id"], session_key, source)
@@ -195,12 +208,12 @@ async def session_repository_status(session_key: str) -> dict | None:
     from ..memory import agents
 
     agent = agents.agent_for_session(session_key)
-    if not agent or agent["id"] == agents.GENERAL_ID:
+    if not agent:
         return None
     repositories = await asyncio.to_thread(_session_repositories, session_key, agent)
     repositories.extend(await _linked_repositories(agent, repositories))
     if not repositories:
-        return {"is_project": False}
+        return None if agent["id"] == agents.GENERAL_ID else {"is_project": False}
     # 限制同时运行的 Git 进程数，多个仓库故障时也不会无限阻塞标题栏。
     semaphore = asyncio.Semaphore(4)
 

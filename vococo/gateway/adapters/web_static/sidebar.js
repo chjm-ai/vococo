@@ -12,8 +12,18 @@ function gitTotalsLabel(d){
   if(d.unavailable) s+=' <span class="gwarn">· '+d.unavailable+' 待查</span>';
   return s;
 }
+function gitSingleRepoLabel(row){
+  const ready=row.state==='ready';
+  const branch=ready?'<span class="git-repo-branch">· '+esc(row.branch.replace(/^vococo\//, ''))+'</span>':'';
+  const scope=row.scope==='shared'?'共享 · ':'';
+  const state=ready ? (row.dirty ? row.dirty+' 文件' : row.unmerged ? '' : '干净') : gitRepoState(row);
+  const commits=ready&&row.unmerged?' <span class="gahb">↑'+row.unmerged+'</span>':'';
+  return '<span class="gdot '+(ready?gitDotClass(row):'gdot-warn')+'"></span><span class="git-repo-label">'+
+    '<span class="git-repo-name">⎇ '+esc(row.name)+'</span>'+branch+'</span>'+
+    '<span class="git-repo-state">'+scope+state+commits+'</span>';
+}
 function gitBtnLabel(d){
-  if(d.repositories) return gitTotalsLabel(d);
+  if(d.repositories) return d.repositories.length===1 ? gitSingleRepoLabel(d.repositories[0]) : gitTotalsLabel(d);
   let s='<span class="gdot '+gitDotClass(d)+'"></span>⎇ '+esc(d.branch.replace(/^vococo\//, ""));
   if(d.unmerged) s+=' <span class="gahb">↑'+d.unmerged+'</span>';   // 未合并提交(相对 main):标题栏直接可见
   if(d.dirty) s+=' •'+d.dirty;
@@ -35,8 +45,12 @@ function applyGitBtn(d){
   const btn=$("#convGit"), pbtn=$("#convProjName");
   if(!d || !d.is_project){ btn.hidden=true; pbtn.hidden=true; return; }
   pbtn.textContent=d.name; pbtn.hidden=!!d.repositories;
+  const single=d.repositories?.length===1 ? d.repositories[0] : null;
   btn.classList.toggle("multi-repo", !!d.repositories);
-  btn.title=d.repositories ? '代码变化：'+d.repo_count+' 个仓库，'+d.dirty+' 个文件，'+d.unmerged+' 个未合并提交'+(d.unavailable?'，'+d.unavailable+' 个仓库未计入汇总':'')+(d.repositories.some(row=>row.scope==='shared')?'；含共享目录，可能包含其他会话改动':'') : '项目 Git 状态';
+  btn.classList.toggle("single-repo", !!single);
+  btn.title=single ? [single.name, single.branch, gitRepoState(single),
+    single.scope==='shared'?'共享目录，可能包含其他会话改动':'当前会话副本'].filter(Boolean).join(' · ')
+    : d.repositories ? '代码变化：'+d.repo_count+' 个仓库，'+d.dirty+' 个文件，'+d.unmerged+' 个未合并提交'+(d.unavailable?'，'+d.unavailable+' 个仓库未计入汇总':'')+(d.repositories.some(row=>row.scope==='shared')?'；含共享目录，可能包含其他会话改动':'') : '项目 Git 状态';
   if(!d.repositories && (!d.is_repo||d.error)){ btn.hidden=false; btn.textContent=d.error?'⎇ 读取失败':'⎇ 非 git 仓库'; return; }
   btn.hidden=false; btn.innerHTML=gitBtnLabel(d); btn.classList.toggle("dirty", (d.dirty>0)||(d.unmerged>0)||(d.unavailable>0));
 }
@@ -46,7 +60,8 @@ function resetGitBtn(){
   $("#gitPop").replaceChildren();
   const btn=$("#convGit"), pbtn=$("#convProjName");
   $("#gitPop").hidden=true; $("#projPop").hidden=true;
-  btn.hidden=false; btn.classList.remove("dirty"); btn.textContent="⎇ …"; pbtn.hidden=true;
+  btn.hidden=false; btn.classList.remove("dirty", "single-repo", "multi-repo");
+  btn.title="项目 Git 状态"; btn.textContent="⎇ …"; pbtn.hidden=true;
 }
 async function refreshGit(conv){
   const d=await fetchGitStatus(conv);
