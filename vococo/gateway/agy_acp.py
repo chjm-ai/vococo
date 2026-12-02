@@ -497,6 +497,18 @@ def _check_finish(result):
         raise AcpError('agy_finish_invalid')
 
 
+def _turn_usage(result):
+    # ACP 轮末用量是可选字段；不能用 usage_update 的上下文快照代替。
+    usage = result.get('usage')
+    if not isinstance(usage, dict):
+        return None
+    keys = ('in_tok', 'out_tok', 'total_tokens')
+    counts = tuple(usage.get(key) for key in ('inputTokens', 'outputTokens', 'totalTokens'))
+    if all(type(value) is int and 0 <= value < 2**31 for value in counts):
+        return dict(zip(keys, counts))
+    return None
+
+
 def _deadline_code(deadline, hard_end, trace):
     return 'agy_idle_timeout' if trace.extended and deadline.when() < hard_end else 'agy_timeout'
 
@@ -523,6 +535,9 @@ async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progres
                 check_deadline()
                 if kind == 'result':
                     trace.finish_received = True
+                    # 到达输出上限等异常终态也可能有真实用量，先交给宿主保存。
+                    if (usage := _turn_usage(payload)) is not None:
+                        yield 'turn_usage', usage
                     _check_finish(payload)
                     continue
                 text = kind == 'delta' and bool(payload.strip())

@@ -160,6 +160,10 @@ async def test_web_dispatch_closes_turn_and_reports_to_source(dispatch_env, monk
             current = await (await client.get("/history", params={"conv": conv})).json()
             last = current["turns"][-1]
             assert task_id in last["assistant"] and not last.get("failed")
+            usage = session_store._conn().execute(
+                "SELECT model, total_tokens FROM agy_turn_usage WHERE session_key=?", (key,),
+            ).fetchall()
+            assert usage == [(MODEL, None)]  # 可信派单回执已落库，但未等到 ACP 用量。
             assert any(e["type"] == "text" and task_id in e["text"] for e in last["events"])
             assert any(e["type"] == "text" and e["conv"] == conv and task_id in e["text"] for e in frames)
 

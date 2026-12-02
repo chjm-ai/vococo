@@ -139,6 +139,8 @@ async def test_trial_streams_through_web_and_does_not_leak_history(trial_web, mo
         assert (await client.post("/send", json={"text": "过期页面", "agy_trial_model": MEDIUM})).status == 409
         await runner._handle(adapter, queued)
         assert len(captured) == 1
+        usage = session_store._conn().execute("SELECT model, total_tokens FROM agy_turn_usage").fetchall()
+        assert usage == [(MEDIUM, None)]
 
 
 @pytest.fixture

@@ -1,7 +1,7 @@
 """运行数据统计:把散落的三处原始数据聚成设置页「数据」面板要的几张表。
 
-数据来源(都是既有的,不新增埋点):
-  1. state.db turns        —— 每轮对话的时间戳/工具事件 → 工作强度日历、工具排行
+数据来源:
+  1. state.db turns / agy_turn_usage —— 时间戳/工具事件/Antigravity 用量 → 日历、工具排行、模型用量
   2. state.db session_meta —— 会话级 token/缓存/模型/异常 → 会话明细
   3. ~/.claude/projects/*/*.jsonl —— SDK 逐条写的 usage 明细 → 按模型的用量与花费
 
@@ -338,6 +338,21 @@ def _since(range_key: str) -> float:
     return 0.0 if days == 0 else time.time() - days * 86400
 
 
+def _agy_models(st, since: float = 0.0, *, per_session: bool = False):
+    """原生 ACP 只有对话轮次，不是底层调用次数；没上报的 token 保留 NULL。"""
+    session_key = "session_key" if per_session else "NULL"
+    session_filter = " AND session_key IS NOT NULL" if per_session else ""
+    for key, model, turns, reported, i, o, total in st.execute(
+        f"SELECT {session_key}, model, count(*), count(total_tokens),"
+        " sum(in_tok), sum(out_tok), sum(total_tokens)"
+        f" FROM agy_turn_usage WHERE ts>=?{session_filter} GROUP BY 1, 2",
+        (since,),
+    ):
+        yield key, dict(model=model, scope="vococo", turns=turns, reported_turns=reported,
+                        total_tokens=total, in_tok=i, out_tok=o, calls=None, cost=None,
+                        cache_w=None, cache_r=None, saved=None)
+
+
 def overview(range_key: str = "30d") -> dict[str, Any]:
     """总览:概览数字 + 每日强度 + 模型花费 + 每日花费 + 工具排行。"""
     st, db = _state_conn(), _conn()
@@ -356,10 +371,10 @@ def overview(range_key: str = "30d") -> dict[str, Any]:
         f"SELECT count(*), count(DISTINCT date(ts,'unixepoch','localtime')) FROM turns {tw}",
         args).fetchone() or (0, 0))
     first_day = st.execute("SELECT date(min(ts),'unixepoch','localtime') FROM turns").fetchone()
-    sessions, archived, errors, tot_tok, cache_r, fresh_in = st.execute(
+    sessions, archived, errors, cache_r, fresh_in = st.execute(
         "SELECT count(*), COALESCE(sum(archived),0), COALESCE(sum(last_error),0),"
-        " COALESCE(sum(total_tokens),0), COALESCE(sum(cache_read_total),0),"
-        " COALESCE(sum(input_fresh_total),0) FROM session_meta").fetchone()
+        " COALESCE(sum(cache_read_total),0), COALESCE(sum(input_fresh_total),0)"
+        " FROM session_meta").fetchone()
 
     # 用量:范围内按 (模型, 归属) 聚合;顺带把每天花费摊进 daily
     dw = "WHERE day>=?" if since else ""
@@ -399,18 +414,23 @@ def overview(range_key: str = "30d") -> dict[str, Any]:
         ({"name": k, "calls": v[0], "ok": v[1]} for k, v in tools.items()),
         key=lambda x: -x["calls"])[:10]
 
+    agy = [m for _, m in _agy_models(st, since)]
+    known_totals = [m["total_tokens"] for m in agy if m["total_tokens"] is not None]
+    if models:
+        known_totals.append(sum(m["in_tok"] + m["out_tok"] + m["cache_w"] + m["cache_r"]
+                                for m in models.values()))
     return {
         "range": range_key,
         "overview": {
             "days": days_active, "first_day": first_day[0] if first_day else None,
             "sessions": sessions, "archived": archived, "turns": turns, "errors": errors,
-            "total_tokens": tot_tok,
+            "total_tokens": sum(known_totals) if known_totals else None,
             "cache_read": hit_read or cache_r, "input_fresh": hit_fresh or fresh_in,
             "tool_calls": sum(v[0] for v in tools.values()),
             "tool_ok": sum(v[1] for v in tools.values()),
         },
         "daily": {k: v for k, v in sorted(daily.items())},
-        "models": sorted(models.values(), key=lambda m: -m["cost"]),
+        "models": [*sorted(models.values(), key=lambda m: -m["cost"]), *agy],
         "tools": top_tools,
         "etl_at": _last_etl_at(),
     }
@@ -435,6 +455,10 @@ def sessions(range_key: str = "30d", limit: int = 200) -> list[dict]:
         e["input_fresh"] += i + cw
         e["models"].append({"model": model, "calls": calls})
 
+    per_session: dict[str, list[dict]] = {}
+    for key, model_usage in _agy_models(st, per_session=True):
+        per_session.setdefault(key, []).append(model_usage)
+
     tstat = {k: (n, a, b) for k, n, a, b in st.execute(
         "SELECT session_key, count(*), min(ts), max(ts) FROM turns GROUP BY session_key")}
     tools: dict[str, list] = {}
@@ -456,19 +480,26 @@ def sessions(range_key: str = "30d", limit: int = 200) -> list[dict]:
         if not t or (since and t[2] < since):
             continue
         u = per_sdk.get(sdk or "", {})
+        agy = sorted(per_session.get(key, []), key=lambda m: -m["turns"])
+        tokens = tot or 0
+        if agy:
+            if tokens or any(m["total_tokens"] is not None for m in agy):
+                tokens += sum(m["total_tokens"] or 0 for m in agy)
+            else:
+                tokens = None
         tl = tools.get(key, [0, 0, {}])
         top = sorted(tl[2].items(), key=lambda x: -x[1])[:5]
         out.append({
             "key": key, "title": title or "(未命名)", "model": chosen or model or "-",
             "turns": t[0], "start": t[1], "end": t[2],
-            "tokens": tot or 0,
+            "tokens": tokens, "agy_turns": sum(m["turns"] for m in agy),
             "cache_read": u.get("cache_read", cr or 0),
             "input_fresh": u.get("input_fresh", fresh or 0),
             "archived": bool(arch), "error": bool(err), "worktree": bool(wt),
             "ctx": ctx or 0, "ctx_window": win or 0,
             "cost": round(u.get("cost", 0.0), 4), "calls": u.get("calls", 0),
             "linked": bool(u),  # 老会话没记 sdk_session_id,关联不上日志 → 花费显示"—"
-            "models": sorted(u.get("models", []), key=lambda m: -m["calls"])[:4],
+            "models": [*agy, *sorted(u.get("models", []), key=lambda m: -m["calls"])][:4],
             "tools": tl[0], "tool_fail": tl[1],
             "top_tools": [{"name": n, "calls": c} for n, c in top],
         })

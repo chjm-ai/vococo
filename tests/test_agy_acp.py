@@ -69,6 +69,25 @@ async def test_context_usage_only_accepts_valid_updates_from_active_prompt():
 
 
 @pytest.mark.anyio
+async def test_stream_prompt_keeps_reported_usage_on_output_limit():
+    proc = Proc([{'id': 1, 'result': {'stopReason': 'max_tokens', 'usage': {
+        'inputTokens': 80, 'outputTokens': 10, 'totalTokens': 100,
+    }}}])
+    client = agy_acp._Client(proc, set())
+    async with asyncio.timeout(10) as deadline:
+        events = agy_acp._stream_prompt(client, 's', '验证', deadline, deadline.when(), 0)
+        assert await anext(events) == ('turn_usage', {'in_tok': 80, 'out_tok': 10, 'total_tokens': 100})
+        with pytest.raises(agy_acp.AcpError) as error:
+            await anext(events)
+        assert error.value.code == 'agy_finish_limit'
+
+
+@pytest.mark.parametrize('invalid', [None, -1, True, 2**53, '42'])
+def test_turn_usage_does_not_invent_incomplete_or_invalid_counts(invalid):
+    assert agy_acp._turn_usage({'usage': {'inputTokens': invalid, 'outputTokens': 0, 'totalTokens': 99}}) is None
+
+
+@pytest.mark.anyio
 async def test_permission_allows_only_exact_context_tools():
     proc = Proc([
         {'jsonrpc': '2.0', 'id': 1, 'result': {}},
@@ -248,7 +267,9 @@ async def test_stream_turn_creates_session_and_streams_reply(tmp_path, monkeypat
         {'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {
             'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'name': 'run_command',
             'status': 'in_progress', 'rawInput': {'CommandLine': 'echo hi'}}}},
-        {'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'end_turn'}},
+        {'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'end_turn', 'usage': {
+            'inputTokens': 800, 'outputTokens': 40, 'totalTokens': 900, 'thoughtTokens': 60,
+        }}},
     ])
 
     calls = []
@@ -265,6 +286,7 @@ async def test_stream_turn_creates_session_and_streams_reply(tmp_path, monkeypat
     monkeypatch.setattr(agy_acp.agy_trial, 'cli_binary', lambda: Path('/bin/true'))
     events = await collect(agy_acp.stream_turn(workspace, 10, 'gemini-x', '你好', turn_id=42))
     assert ('session', sid) in events and ('delta', '新回复') in events and ('done', None) in events
+    assert events[-2] == ('turn_usage', {'in_tok': 800, 'out_tok': 40, 'total_tokens': 900})
     log = capsys.readouterr().out
     assert 'turn_id=42 outcome=ok stage=session/prompt' in log and 'finish_received=True' in log
     assert "'session/new':" in log and 'first_text_s=' in log

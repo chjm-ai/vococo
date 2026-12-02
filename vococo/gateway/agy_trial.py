@@ -999,6 +999,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     has_tool_results = has_tool_started = False
     has_successful_tool = False
     session_id = None
+    agy_usage = None
     if not refusal and (not prompt.strip() or len(prompt) > MAX_PROMPT):
         refusal = f"Antigravity 的消息正文需为 1–{MAX_PROMPT} 字。"
     if not refusal and native_pending(key):
@@ -1129,7 +1130,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 return session_store.save_agy_native_session(key, entry_id, turn_id, native, previous=saved_bound)
 
             async def consume_once(sid, replay_options):
-                nonlocal session_id, has_tool_results, has_tool_started, has_successful_tool, context_usage
+                nonlocal session_id, has_tool_results, has_tool_started, has_successful_tool, context_usage, agy_usage
                 context_usage = (0, 0)
                 async with aclosing(agy_acp.stream_turn(
                         cwd, NATIVE_TURN_TIMEOUT, base, turn_prompt, effort=effort, session_id=sid,
@@ -1167,6 +1168,10 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             session_id = payload
                         elif event == "context_usage":
                             context_usage = payload
+                        elif event == "turn_usage":
+                            agy_usage = {"model": entry_id, **payload}
+                        elif event == "done" and agy_usage is None:
+                            agy_usage = {"model": entry_id}
 
             async def consume(sid):
                 replay_options = {}
@@ -1203,6 +1208,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 else:
                     raise
             if receipt.task:
+                # 可信回执意味着模型已经触发派单，即使宿主先于 ACP 轮末收流。
+                if agy_usage is None:
+                    agy_usage = {"model": entry_id}
                 if _valid_native_id(session_id) and (not bound or recovered):
                     save_native()
                 accepted = ("\n\n" if chunks else "") + _dispatch_receipt_text(receipt.task)
@@ -1253,13 +1261,15 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             finally:
                 _native_pending.discard(key)
                 _active_trials.discard(task)
-    yield Done(AgentReply("".join(chunks), [], None, bool(refusal), error=refusal, model=model))
+    yield Done(AgentReply("".join(chunks), [], None, bool(refusal), error=refusal, model=model,
+                          agy_usage=agy_usage))
 
 
 async def stream_trial(model: str, prompt: str, refusal: str = ""):
     from ..core.agent import AgentReply, Done, TextDelta
 
     chunks = []
+    agy_usage = None
     if not refusal and (model not in CHOICES or not enabled()):
         refusal = "Antigravity 试用未启用或已结束，请切换模型。"
     if not refusal and (not prompt.strip() or len(prompt) > MAX_PROMPT):
@@ -1274,8 +1284,11 @@ async def stream_trial(model: str, prompt: str, refusal: str = ""):
                         if event == "delta":
                             chunks.append(payload["text"])
                             yield TextDelta(payload["text"])
+                        elif event == "done":
+                            agy_usage = {"model": model}
         except UpstreamError as exc:
             refusal = _ERRORS.get(exc.code, "Antigravity 未返回完整回复，请重试。")
         finally:
             _active_trials.discard(task)
-    yield Done(AgentReply("".join(chunks), [], None, bool(refusal), error=refusal, model=model))
+    yield Done(AgentReply("".join(chunks), [], None, bool(refusal), error=refusal, model=model,
+                          agy_usage=agy_usage))
