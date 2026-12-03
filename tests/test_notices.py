@@ -106,6 +106,19 @@ def test_act_late_approval_once_grants_and_resumes(resumed):
     assert "已批准" in resumed[0][1]
 
 
+def test_late_approval_does_not_grant_while_codex_native_is_selected(resumed):
+    from vococo.memory import approvals, session_store
+
+    key = "web:codex-native"
+    session_store.set_chosen_model(key, "codex-native:gpt-6-luna", handoff="fresh")
+    nid = _expired_approval(key)
+    assert not anyio.run(notice_actions.act, nid, "允许一次")["ok"]
+    assert not anyio.run(notice_actions.act, nid, "永远允许")["ok"]
+    assert not danger._take_one_shot(key, danger._category("外部写"))
+    assert not approvals.list_rules()
+    assert not resumed and notices.get(nid)["status"] == "expired"
+
+
 def test_act_late_approval_forever_saves_rule(resumed):
     from vococo.memory import approvals
 

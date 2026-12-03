@@ -55,6 +55,26 @@ assert.deepEqual(quotaArgs,[[apiModel],false]);
 ''')
 
 
+def test_model_menu_distinguishes_native_codex_from_relay_and_hides_it_in_calls():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    source = page[page.index("function modelShort("):page.index("var usageTipEl =")]
+    _run_node(source, r'''
+const assert=require("node:assert/strict");
+const relay=["gpt-6-luna", "Luna", "codex"], native=["codex-native:gpt-6-luna", "GPT-6 Luna", "codex-native"];
+const S={surface:"chat", model:native[0], models:{choices:[relay,native]}};
+const pop={querySelector:()=>null, querySelectorAll:()=>[]};
+const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, loadModelQuotas=()=>{}, hideUsageTip=()=>{};
+const startQuotaResetClock=()=>{};
+renderModelPop();
+assert.match(pop.innerHTML,/GPT 中转/);
+assert.match(pop.innerHTML,/Codex 原生/);
+assert.match(pop.innerHTML,/data-m="codex-native:gpt-6-luna"/);
+S.surface="call";
+renderModelPop();
+assert.doesNotMatch(pop.innerHTML,/codex-native:gpt-6-luna/);
+''')
+
+
 def test_open_model_menu_updates_when_a_saved_visibility_change_arrives():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("async function loadModels()"):page.index("async function reloadSavedModels(")]

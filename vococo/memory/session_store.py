@@ -1331,7 +1331,8 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
     return result
 
 
-def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None) -> list[tuple]:
+def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,
+                      limit: int | None = None, text_only: bool = False) -> list[tuple]:
     """只读当前会话的已保存聊天；旧工具流程和受限来源不跨引擎交接。"""
     with _db.read_connection():
         c = _conn()
@@ -1339,12 +1340,18 @@ def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None) ->
         params = (session_key, max(_watermark(c, session_key), floor))
         if before_id is not None:
             params += (before_id,)
-        return c.execute(
+        if text_only:
+            bounds += " AND failed=0 AND assistant_text!='' AND substr(user_text,1,1)!='/'"
+            for column in ("images", "files", "audios", "videos"):
+                bounds += f" AND COALESCE({column},'[]') IN ('','[]')"
+        order = " ORDER BY id" if limit is None else " ORDER BY id DESC LIMIT ?"
+        rows = c.execute(
             "SELECT id, user_text, assistant_text, failed, images, files, audios, videos FROM turns "
             "WHERE session_key=? AND id>? AND in_progress=0 AND user_text!='' AND replay_excluded=0 "
-            "AND COALESCE(source_access,'{}')='{}'" + bounds + " ORDER BY id",
-            params,
+            "AND COALESCE(source_access,'{}')='{}'" + bounds + order,
+            params if limit is None else (*params, limit),
         ).fetchall()
+        return rows if limit is None else rows[::-1]
 
 
 def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None:
@@ -1378,7 +1385,9 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None
             "ctx_tokens=0, ctx_window=0, checklist_json=NULL",
             (session_key, json.dumps(context)),
         )
-    elif row and row[0] and row[0].startswith("agy-native:") != model.startswith("agy-native:"):
+    elif row and row[0] and any(
+        row[0].startswith(prefix) != model.startswith(prefix) for prefix in ("agy-native:", "codex-native:")
+    ):
         return  # 跨通道必须经网页确认交接方式
     if row and row[0] != model:
         # 老会话没记模型时也不能确认旧 transcript 的身份，保守地走历史恢复。

@@ -116,7 +116,7 @@ def _act_task_approval(n: dict, task: dict, access: dict, label: str, conv: str 
     if task_runner.session_busy(key) or web_bridge.session_busy(key):
         return {"ok": False, "error": "原任务还在执行，请等本轮结束后再操作"}
     model = session_store.get_chosen_model(key) or config.MODEL
-    if model.startswith(("agy-native:", "agy-trial:")):
+    if model.startswith(("agy-native:", "agy-trial:", "codex-native:")):
         return {"ok": False, "error": "请选择支持后台任务的模型后再继续"}
     if label == RERUN_LABEL:
         retry = task_runner.ApprovalRetry(n["id"], model, access)
@@ -202,6 +202,8 @@ async def act(notice_id: str, label: str) -> dict:
             return {"ok": False, "error": "选项不存在"}
         if session_store.is_deleted_web_session(n["session_key"]):
             return {"ok": False, "error": "原会话已删除"}
+        if session_store.get_chosen_model(n["session_key"]).startswith("codex-native:"):
+            return {"ok": False, "error": "Codex 原生不执行工具，请切回原模型后再补批。本次未发放授权。"}
         task, access, restricted = _approval_scope(n)
         if restricted:
             if not task or access is None:
