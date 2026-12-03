@@ -514,6 +514,8 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
         _owned_task(task["id"])  # 不能用完整会话 key 绕过网页任务归属校验。
         _reject(409, "这是网页派发的任务，请用裸任务 ID 续接，结果会返回派单会话")
     current = session_store.get_chosen_model(session_key)
+    if current.startswith("codex-native:") or model.startswith("codex-native:"):
+        _reject(409, "Codex 原生仅支持在网页手动发送；如需跨会话续接，请先在网页切换模型")
     if model and current.startswith("agy-native:") != model.startswith("agy-native:"):
         # set_chosen_model 对跨通道切换是静默忽略的；宁可拒绝，也不能假装换了模型。
         _reject(409, "目标会话是 Antigravity 原生通道，跨通道切换需在网页确认交接；本次未发送")

@@ -37,7 +37,7 @@ from ... import config, providers
 from ...core import engine_replay, model_preferences, title
 from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
-from .. import agy_trial
+from .. import agy_trial, codex_native
 from .. import git_status, settings_store, stats
 from ..core import COMMAND_LIST, MODEL_CHOICES, Choice, Sink, blocked_model_commands, is_command
 from .base import AudioAttachment, ImageAttachment, Incoming, VideoAttachment
@@ -151,8 +151,9 @@ async def _security_mw(request: web.Request, handler):
 
 
 def _can_regenerate(key: str, turn_id: int | None) -> bool:
-    return (turn_id is not None
-            and not agy_trial.is_trial_model(session_store.get_chosen_model(key))
+    chosen = session_store.get_chosen_model(key)
+    return (turn_id is not None and not agy_trial.is_trial_model(chosen)
+            and not codex_native.is_native_model(chosen)
             and turn_id > session_store.engine_context(key).get("cutoff", 0))
 
 
@@ -1291,6 +1292,17 @@ class WebAdapter:
             text = str(body.get("text") or "").strip()
             command = is_command(text)
             clarify_reply = text.startswith("/clarify ")
+            codex_marker = ""
+            if codex_native.is_native_model(selected):
+                if error := codex_native.validate_message(text, body):
+                    return web.json_response({"error": error}, status=400)
+                if not command:
+                    if body.get("expected_model") != selected:
+                        raise ModelChangedError
+                    if not (selected == codex_native.MODEL_ID and codex_native.accepts_session(key)
+                            and codex_native.cli_binary()):
+                        return web.json_response({"error": "这个会话的 Codex 原生不可用"}, status=400)
+                    codex_marker = selected
             # 审批按钮走 /send，但由网关在进模型前消费，不能要求按钮带模型标记。
             native_marker = isinstance(expected, str) and agy_trial.is_native_model(expected)
             native_involved = not clarify_reply and (agy_trial.is_native_model(selected) or native_marker)
@@ -1361,7 +1373,7 @@ class WebAdapter:
                 conv, message.text, publish_key=publish_key, images=message.images, audios=message.audios,
                 files=message.files, videos=message.videos,
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
-                agy_trial_model=trial_model if expected == trial_model else "",
+                agy_trial_model=codex_marker or (trial_model if expected == trial_model else ""),
             )
         except ModelChangedError:
             return web.json_response({"code": "model_mismatch", "error": "模型已变化，消息未发送。请确认模型后重试。"}, status=409)
@@ -1576,6 +1588,10 @@ class WebAdapter:
         session_key = config.resolve_session_key("web", conv)
         trial = agy_trial.is_trial_model(model)
         native = agy_trial.is_native_model(model)
+        codex = codex_native.is_native_model(model)
+        if codex and not (model == codex_native.MODEL_ID and codex_native.accepts_session(session_key)
+                          and codex_native.cli_binary()):
+            return web.json_response({"error": "该 Codex 原生模型或会话不可用"}, status=400)
         if native:
             spec = await agy_trial.native_spec()
             hit = agy_trial.resolve_native_choice(spec, model)
@@ -1598,11 +1614,13 @@ class WebAdapter:
         if (body.get("previous_model", current) != current
                 or body.get("engine_segment", old_context.get("segment")) != old_context.get("segment")):
             return web.json_response({"code": "model_mismatch", "error": "模型已在另一处变化，请重新选择。"}, status=409)
-        if (current != model and (native or agy_trial.is_native_model(current))
+        was_agy = agy_trial.is_native_model(current)
+        was_codex = codex_native.is_native_model(current)
+        if (current != model and (native or was_agy or codex or was_codex)
                 and (agy_trial.native_pending(session_key) or self.has_queued(session_key)
                      or web_bridge.session_busy(session_key))):
             return web.json_response({"error": "会话正在回复或有消息待发送，请等本轮结束再切换。"}, status=409)
-        crossing = agy_trial.is_native_model(current) != native
+        crossing = was_agy != native or was_codex != codex
         handoff = body.get("handoff") if crossing else ""
         agy_model, sdk_model = (model, current) if native else (current, model)
         if crossing and engine_replay.is_gemini(agy_model) and providers.accepts_codex_history(sdk_model):
@@ -2455,6 +2473,8 @@ class WebAdapter:
         hidden = settings_store.hidden_native_models(native_models) if native_models else set()
         native_choices = {mid: meta for mid, meta in native_models.items() if mid not in hidden}
         choices.extend((mid, meta["label"], "agy-native") for mid, meta in native_choices.items())
+        if key and codex_native.accepts_session(key) and codex_native.cli_binary():
+            choices.append((codex_native.MODEL_ID, codex_native.LABEL, "codex-native"))
         chosen = session_store.get_chosen_model(key) if key else ""
         if key and not chosen:
             chosen = active_model
@@ -2476,6 +2496,9 @@ class WebAdapter:
         # 隐藏只影响选择器。仍在用的原生模型保留思考档位，不中断已有会话。
         active_native = [(chosen, "", "agy-native")] if chosen in native_models and chosen not in native_choices else []
         for model, _, group in [*choices, *active_native]:
+            if group == "codex-native":
+                efforts[model] = {"levels": [], "value": codex_native.EFFORT}
+                continue
             if group == "agy-native":
                 entry = native_models.get(model) or {}
                 levels = entry.get("efforts") or []

@@ -313,7 +313,7 @@ async def _converse(
     from .. import config  # 懒加载,与本模块其余用法一致
 
     from ..tools import danger  # 懒加载,避免 config↔tools 循环
-    from . import agy_trial
+    from . import agy_trial, codex_native
 
     from ..core import tasks as bg_tasks, worktree  # 懒加载
 
@@ -331,7 +331,8 @@ async def _converse(
     if task and task.get("cwd"):
         root = task["cwd"]
     agy_model = model if agy_trial.is_trial_model(model) else None
-    if agy_trial.is_native_model(agy_model):
+    codex_path = codex_native.is_native_model(model)
+    if agy_trial.is_native_model(agy_model) or codex_path:
         cwd = None  # 原生纯文本会话在独立目录，不为这一轮准备项目副本
     elif cwd_override is not None:
         cwd = cwd_override
@@ -341,8 +342,10 @@ async def _converse(
     cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     agy_path = bool(agy_model)
     stored_user = store_user if store_user is not None else user_text
-    if agy_path:
+    if agy_path or codex_path:
         stored_user = danger.redact_secrets(stored_user)
+    if codex_path and codex_native.contains_credentials(stored_user):
+        stored_user = "[含疑似凭据的消息未发送]"
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=store_user is not None or compact)
     from ..core import dispatch
@@ -354,11 +357,11 @@ async def _converse(
     manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
                      and not source_access and store_user is None and not compact)
     prompt_files = []
-    if not agy_path or manual_native:
+    if (not agy_path and not codex_path) or manual_native:
         user_text, prompt_files = prepare_turn_attachments(
             turn_id, user_text, images=images, audios=audios, files=files, videos=videos,
         )
-    shared = SharedTurn(session_key, turn_id, sink, fresh=True) if agy_path else SharedTurn(session_key, turn_id, sink)
+    shared = SharedTurn(session_key, turn_id, sink, fresh=agy_path or codex_path)
     reply: AgentReply | None = None
     timeline = shared.timeline
     _err_msg = ""           # 流式期间抛出的异常消息
@@ -390,7 +393,15 @@ async def _converse(
                 raise ValueError(refused)
             execution_options = {"token_budget": budget, "usage_callback": track_automatic_usage,
                                  "max_turns": config.TASK_MAX_TURNS, "require_resume": True}
-        if agy_path:
+        if codex_path:
+            refusal = codex_native.validate_message(user_text, dict(
+                images=images, audios=audios, files=files, videos=videos,
+            ))
+            if not allow_agy_trial or source_access or store_user is not None or compact:
+                refusal = "Codex 原生仅支持在网页手动发送文字。"
+            async for ev in codex_native.stream_native(session_key, turn_id, model, user_text, refusal):
+                await shared.observe(ev)
+        elif agy_path:
             from contextlib import aclosing
 
             refusal = ""
@@ -593,7 +604,7 @@ def is_command(text: str) -> bool:
 
 
 def blocked_model_commands(model: str | None) -> tuple[str, ...]:
-    if (model or "").startswith("agy-native:"):
+    if (model or "").startswith(("agy-native:", "codex-native:")):
         return ("/model", "/new", "/clear", "/reset", "/compact")
     return ()
 
@@ -604,7 +615,8 @@ def handle_command(text: str, session_key: str, current_model: str) -> CommandOu
     cmd, arg = cmd.lower(), arg.strip()
 
     if cmd in blocked_model_commands(current_model):
-        return CommandOutcome(reply="当前使用 Antigravity。请用网页模型面板切换模型；跨通道时可选择是否带上最近文字。")
+        name = "Codex 原生" if current_model.startswith("codex-native:") else "Antigravity"
+        return CommandOutcome(reply=f"当前使用 {name}。请用网页模型面板切换模型；跨通道时可选择是否带上最近文字。")
     if cmd in ("/exit", "/quit"):
         return CommandOutcome(reply="再见。", exit=True)
     if cmd in ("/new", "/reset"):
@@ -621,6 +633,8 @@ def handle_command(text: str, session_key: str, current_model: str) -> CommandOu
         if arg:
             from . import agy_trial
 
+            if arg.startswith("codex-native:"):
+                return CommandOutcome(reply="请通过网页模型面板选择 Codex 原生。", handled=True)
             if agy_trial.is_trial_model(arg):
                 return CommandOutcome(reply="请通过网页模型选择器启用 Antigravity 试用。", handled=True)
             session_store.set_chosen_model(session_key, arg)  # 持久化,刷新/重启不丢

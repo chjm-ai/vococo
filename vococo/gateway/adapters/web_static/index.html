@@ -1190,7 +1190,8 @@ function setModel(id){ S.model=id||""; renderModelChip(); renderEffortChip(); re
 function renderModelChip(){
   const copy=typeof agyCopyActive==="function" && agyCopyActive();
   const model=curModel();
-  $("#modelName").textContent=copy ? "Antigravity CLI" : modelShort(model)+(model.startsWith("agy-native:") ? " · AGY" : "");
+  const badge=model.startsWith("agy-native:") ? " · AGY" : model.startsWith("codex-native:") ? " · Codex 原生" : "";
+  $("#modelName").textContent=copy ? "Antigravity CLI" : modelShort(model)+badge;
   if(typeof updateSendBtn==="function") updateSendBtn();
 }
 async function selectAgyHandoff(){
@@ -1225,7 +1226,7 @@ function syncModelLock(){
 }
 // 模型面板分组:Anthropic 订阅(拿不到具体用量,只显示重置时间)/ Kimi 订阅(有具体用量,带小圆环)
 // / API(按量计费,不查额度)。分组顺序固定,组间只画一条分割线,不做折叠。
-var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","Codex 订阅"],["agy-native","Antigravity"],["api","API"]];
+var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","GPT 中转"],["codex-native","Codex 原生"],["agy-native","Antigravity"],["api","API"]];
 var QUOTA_GROUPS = ["anthropic", "kimi", "codex", "agy-native"];
 var quotaCache = {};
 var agyQuotaRequest = null;
@@ -1249,7 +1250,7 @@ function renderModelPop(){
   const pop=$("#modelPop"), cur=agyCopyActive() ? "agy-handoff" : curModel();
   const quotaFocused = !pop.hidden && pop.querySelector('.mring[data-m="agy-native"]:focus');
   hideUsageTip();
-  const choices = (S.models.choices || []).filter(c=>S.surface!=="call" || c[2]!=="agy-native");
+  const choices = (S.models.choices || []).filter(c=>S.surface!=="call" || !["agy-native","codex-native"].includes(c[2]));
   const agyQuota = S.surface!=="call" && S.models.agy_quota;
   var html = "";
   var groupsShown = 0;
