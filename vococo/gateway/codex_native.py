@@ -17,9 +17,12 @@ from ..memory import agents, session_store
 from ..tools.danger import redact_secrets
 
 PREFIX = "codex-native:"
-MODEL = "gpt-6-luna"
-MODEL_ID = PREFIX + MODEL
-LABEL = "GPT-6 Luna"
+MODELS = {
+    PREFIX + "gpt-6.2-astra": "GPT-6.2 Astra",
+    PREFIX + "gpt-6.2-sol": "GPT-6.2 Sol",
+    PREFIX + "gpt-6.1-terra": "GPT-6.1 Terra",
+    PREFIX + "gpt-6-luna": "GPT-6 Luna",
+}
 EFFORT = "medium"
 _DESKTOP_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 _TIMEOUT = 180
@@ -122,9 +125,9 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _command(binary: str) -> list[str]:
+def _command(binary: str, upstream_model: str) -> list[str]:
     return [binary, "-a", "never", "exec", "--json", "--ephemeral", "--sandbox", "read-only",
-            "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--model", MODEL,
+            "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--model", upstream_model,
             "-c", f'model_reasoning_effort="{EFFORT}"', "-c", 'web_search="disabled"',
             "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}", "-c", 'model_provider="openai"',
             "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
@@ -152,10 +155,10 @@ async def _read_turn(proc: asyncio.subprocess.Process, prompt: str) -> str:
     return answer
 
 
-async def _execute(binary: str, prompt: str) -> str:
+async def _execute(binary: str, upstream_model: str, prompt: str) -> str:
     with tempfile.TemporaryDirectory(prefix="vococo-codex-") as cwd:
         proc = await asyncio.create_subprocess_exec(
-            *_command(binary), cwd=cwd, env=_env(), stdin=asyncio.subprocess.PIPE,
+            *_command(binary, upstream_model), cwd=cwd, env=_env(), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1024 * 1024,
         )
         try:
@@ -173,14 +176,14 @@ async def stream_native(key: str, turn_id: int, model: str, text: str, refusal: 
     if refusal:
         raise CodexError(refusal)
     binary = cli_binary()
-    if not (model == MODEL_ID and binary and accepts_session(key)):
+    if not (model in MODELS and binary and accepts_session(key)):
         raise CodexError("这个会话不能使用 Codex 原生，或服务器未安装官方 Codex CLI。")
     try:
         prompt = await asyncio.wait_for(asyncio.to_thread(build_prompt, key, turn_id, text), 8)
     except TimeoutError as exc:
         raise CodexError("读取会话或 Agent 上下文超时，本轮没有发送。") from exc
     try:
-        answer = redact_secrets(await _execute(binary, prompt))
+        answer = redact_secrets(await _execute(binary, model.removeprefix(PREFIX), prompt))
     except TimeoutError as exc:
         raise CodexError("Codex 原生等待超时，本轮未完成。") from exc
     except (OSError, ValueError) as exc:
