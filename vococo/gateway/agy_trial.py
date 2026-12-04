@@ -286,7 +286,9 @@ def _parse_quota(report):
             groups.append({"name": name[:80], "limits": limits})
     if not groups:
         raise ValueError("quota unavailable")
-    primary = max((limit for group in groups for limit in group["limits"]), key=lambda limit: limit["utilization"])
+    # 一组同时受所有窗口限制；组内取最紧的窗口，再显示余量最多的组。
+    tightest = (min(group["limits"], key=lambda limit: limit["remaining_fraction"]) for group in groups)
+    primary = max(tightest, key=lambda limit: limit["remaining_fraction"])
     return {"provider": "agy", "groups": groups, "primary_limit": primary}
 
 

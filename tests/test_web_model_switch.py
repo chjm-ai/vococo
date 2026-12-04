@@ -109,7 +109,8 @@ Date.now=()=>now;
 const limit={label:"5 小时", utilization:0.75, remaining_fraction:0.25, resets_at:now/1000+10};
 const weekly={label:"每周", utilization:0.20, remaining_fraction:0.8, resets_at:now/1000+7200};
 const data={provider:"agy", primary_limit:limit, groups:[{name:"Gemini Models", limits:[limit,weekly]},
-  {name:"Claude and GPT models", limits:[{...weekly,resets_at:null}]}], fetched_at:now/1000, expires_at:now/1000+86400};
+  {name:"Claude and GPT models", limits:[{...weekly,utilization:1,remaining_fraction:0,resets_at:null}]}],
+  fetched_at:now/1000, expires_at:now/1000+86400};
 let reply={status:200, body:data};
 const api=async(path,opts,behavior)=>{
   assert.equal(path,"/api/usage?model=agy-native");
@@ -130,8 +131,8 @@ const $=()=>pop, usageTipRing=ring, showUsageTip=()=>{ visibleTip=tip.innerHTML;
   assert.equal(calls,1,"模型菜单重绘复用进行中的请求");
   assert.match(reset.textContent,/重置/);
   assert.equal(ring.dataset.state,"ok");
-  assert.equal(+arc["stroke-dashoffset"],QUOTA_ARC*0.25,"环形弧长和 GPT 一样表示已用比例");
-  assert.match(visibleTip,/已用最多.*75\.0%.*官方 CLI · 查询于.*Gemini Models.*5 小时.*剩 25\.0%.*重置.*每周.*剩 80\.0%.*Claude and GPT models.*重置时间未知/);
+  assert.equal(+arc["stroke-dashoffset"],QUOTA_ARC*0.25,"圆环采用尚有余量的 Gemini，而不是已用完的 Claude");
+  assert.match(visibleTip,/剩余最多.*25\.0%.*官方 CLI · 查询于.*Gemini Models.*5 小时.*剩 25\.0%.*重置.*每周.*剩 80\.0%.*Claude and GPT models.*剩 0\.0%.*重置时间未知/);
   now+=10000;
   applyUsageRow(model,data);
   assert.equal(reset.textContent,"待更新");
