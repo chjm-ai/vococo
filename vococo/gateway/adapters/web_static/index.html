@@ -1473,8 +1473,8 @@ function agyWindowEnded(limit, now){
   return !!limit.resets_at && limit.resets_at*1000 <= now;
 }
 function renderAgyQuota(data, now){
-  const used = !data.stale && agyWindowEnded(data.primary_limit, now) ? "待更新" : fmtPct(data.primary_limit.utilization);
-  let html = '<div class="mqh">Antigravity 订阅额度</div><div class="mqrow"><span>已用最多</span><b>'+used+'</b></div>';
+  const remaining = !data.stale && agyWindowEnded(data.primary_limit, now) ? "待更新" : fmtPct(data.primary_limit.remaining_fraction);
+  let html = '<div class="mqh">Antigravity 订阅额度</div><div class="mqrow"><span>剩余最多</span><b>'+remaining+'</b></div>';
   const queried = data.fetched_at ? new Date(data.fetched_at*1000).toLocaleString("zh-CN", {
     month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"}) : "";
   html += '<div class="mqrow mqsub">官方 CLI'+(queried ? ' · 查询于 '+esc(queried) : "")+'</div>';

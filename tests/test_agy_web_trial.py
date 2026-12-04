@@ -162,7 +162,8 @@ async def test_trial_quota_uses_authenticated_official_groups(trial_web, quota_s
         ]},
         {"name": "Claude and GPT models", "buckets": [
             {"window": "weekly", "remaining_fraction": 0, "reset_time": "bad"},
-            {"window": "five_hour", "remaining_fraction": True},
+            {"window": "five_hour", "remaining_fraction": 0.95},
+            {"window": "invalid", "remaining_fraction": True},
         ]},
     ]}}}
 
@@ -189,9 +190,12 @@ async def test_trial_quota_uses_authenticated_official_groups(trial_web, quota_s
         assert replies[0].headers["Cache-Control"] == "no-store"
         assert data["source"] == "official_cli" and not data["stale"]
         assert data["fetched_at"] == 1795698800 and data["retry_after"] == 300
-        assert data["primary_limit"]["remaining_fraction"] == 0
-        assert data["primary_limit"]["resets_at"] is None
-        assert [len(group["limits"]) for group in data["groups"]] == [2, 1]
+        # Claude 已用完，圆环取 Gemini；5 小时满额也不能掩盖 Gemini 的周限额。
+        assert data["primary_limit"]["remaining_fraction"] == 0.9
+        assert data["primary_limit"]["resets_at"] == 1795698913
+        assert data["groups"][1]["limits"][0]["remaining_fraction"] == 0
+        assert data["groups"][1]["limits"][0]["resets_at"] is None
+        assert [len(group["limits"]) for group in data["groups"]] == [2, 2]
         assert data["groups"][0]["limits"][1]["resets_at"] == 1795698913
 
         monkeypatch.setattr(agy_trial, "_quota_cli_ready", lambda: True)
