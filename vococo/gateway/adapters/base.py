@@ -32,6 +32,7 @@ class Incoming:
     agy_trial_model: str = ""  # 只由已认证的 Web 发送入口对已选试用模型设置
 
     publish_key: str = ""  # 仅已认证网页对上一轮具体发布的答复可携带
+    codex_session_refs: frozenset[str] = frozenset()  # 仅从网页本轮原始正文提取，不从附件提取。
 
     @property
     def session_key(self) -> str:

@@ -148,6 +148,25 @@ def test_inputs_keep_complete_allowed_history_after_watermark(isolated, monkeypa
 
 
 @pytest.mark.anyio
+async def test_session_scope_is_captured_before_library_links_are_added(native_web, monkeypatch):
+    from vococo.gateway import library_api
+
+    adapter, app = native_web
+    direct, linked, forged = ("session:" + value * 32 for value in "abc")
+    url = f"https://example.invalid/ {linked}"
+    monkeypatch.setattr(library_api, "resolve_refs", lambda _: ([], [url]))
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        assert (await client.post("/model", json={"conv": CONV, "model": MODEL})).status == 200
+        response = await client.post("/send", json={"conv": CONV, "expected_model": MODEL,
+                                                     "text": f"请看看{direct}的记录", "library_refs": ["example"],
+                                                     "codex_session_refs": [forged]})
+        assert response.status == 200, await response.text()
+    message = adapter._inbox.get_nowait()
+    assert linked in message.text
+    assert message.codex_session_refs == {direct}
+
+
+@pytest.mark.anyio
 async def test_codex_images_are_not_gated_by_agy_cli(native_web, isolated, monkeypatch):
     from vococo.gateway import agy_acp
 

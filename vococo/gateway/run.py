@@ -318,6 +318,7 @@ class GatewayRunner:
                             is_explicit_project_override=is_explicit_project_override,
                             compact=compact_flag, source_access=inc.source_access,
                             allow_agy_trial=allow_agy_trial,
+                            codex_session_refs=inc.codex_session_refs,
                         )
                 except TimeoutError:
                     pass  # 超时静默处理,不向用户发送错误消息

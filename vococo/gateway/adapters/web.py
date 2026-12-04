@@ -37,7 +37,7 @@ from ... import config, providers
 from ...core import engine_replay, model_preferences, title
 from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
-from .. import agy_trial, codex_native
+from .. import agy_trial, codex_native, codex_tools
 from .. import git_status, settings_store, stats
 from ..core import COMMAND_LIST, MODEL_CHOICES, Choice, Sink, blocked_model_commands, is_command
 from .base import AudioAttachment, ImageAttachment, Incoming, VideoAttachment
@@ -1374,6 +1374,7 @@ class WebAdapter:
                 files=message.files, videos=message.videos,
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
                 agy_trial_model=codex_marker or (trial_model if expected == trial_model else ""),
+                codex_session_refs=codex_tools.explicit_session_refs(text) if codex_marker else frozenset(),
             )
         except ModelChangedError:
             return web.json_response({"code": "model_mismatch", "error": "模型已变化，消息未发送。请确认模型后重试。"}, status=409)
@@ -1505,6 +1506,7 @@ class WebAdapter:
         ownership: dict | None = None,
         agy_trial_model: str = "",
         publish_key: str = "",
+        codex_session_refs: frozenset[str] = frozenset(),
     ) -> None:
         """把一条消息塞进指定会话的处理流水线——浏览器发送(_handle_send)和外部注入
         (语音跨端续聊,见 inject()/gateway/web_bridge.py)共用同一份逻辑,保证标题
@@ -1555,6 +1557,7 @@ class WebAdapter:
                 self.platform, conv, text,
                 images=images, audios=audios, files=files, videos=videos,
                 source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
+                codex_session_refs=codex_session_refs,
             )
         )
 
