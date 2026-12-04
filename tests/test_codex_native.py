@@ -1,14 +1,16 @@
-import asyncio
+import base64
+import io
 import json
-import sys
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 from vococo import config, providers
+from vococo.core.session_execution import SharedTurn
 from vococo.gateway import codex_native, core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
@@ -17,8 +19,10 @@ from vococo.memory import agents, session_store
 
 UPSTREAM_MODELS = ("gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra")
 MODEL = "codex-native:gpt-6-luna"
+REGULAR = "claude-sonnet-5-5"
 TOKEN = "native-web-test"
 CONV = "session:2dca668448614304af3d9c6c078a3376"
+THREAD = "a" * 36
 
 
 @pytest.fixture
@@ -27,7 +31,7 @@ def native_web(isolated, monkeypatch):
     monkeypatch.setattr(settings_store, "_PATH", isolated / "web_settings.json")
     monkeypatch.setattr(codex_native, "cli_binary", lambda: "/bin/codex")
     monkeypatch.setattr(WebAdapter, "_agy_native_available", lambda *_: False)
-    settings_store.set_web_default_model("gpt-6-luna")
+    settings_store.set_web_default_model(REGULAR)
     session_store.bind_session(CONV, agent_id="general")
     adapter = WebAdapter()
     app = web.Application()
@@ -38,29 +42,40 @@ def native_web(isolated, monkeypatch):
     return adapter, app
 
 
-def history_from(prompt):
-    lines = prompt.splitlines()
-    return json.loads(next(line for line in lines if line.startswith("此前会话")).split("：", 1)[1])
-
-
 @pytest.mark.anyio
-async def test_model_switch_and_real_web_route_replay_existing_and_native_text(native_web, monkeypatch):
+async def test_web_switches_without_dialog_and_resumes_native_thread(native_web, monkeypatch):
     adapter, app = native_web
     runner = GatewayRunner([adapter])
     adapter.set_model_switch_callback(runner.update_model_cache)
-    prompts = []
-    upstream_calls = []
+    starts, threads = [], []
 
-    async def execute(binary, upstream_model, prompt):
-        upstream_calls.append(upstream_model)
-        prompts.append(prompt)
-        return f"原生回执{len(prompts)}"
+    class Client:
+        thread = THREAD
 
-    monkeypatch.setattr(codex_native, "_execute", execute)
+        async def open_thread(self, model, cwd, tools, previous):
+            assert any(item["name"] == "edit_file" for item in tools)
+            threads.append(previous)
+
+        async def start_turn(self, model, effort, inputs, cwd):
+            starts.append((model, inputs))
+            self.events = iter([
+                ("item/completed", {"item": {"type": "agentMessage", "text": f"原生回执{len(starts)}"}}, None),
+                ("turn/completed", {"turn": {"status": "completed"}}, None),
+            ])
+
+        async def next_event(self):
+            return next(self.events)
+
+    @asynccontextmanager
+    async def connect(*_):
+        yield Client(), "/isolated-codex"
+
+    monkeypatch.setattr(codex_native.codex_app, "connect", connect)
     monkeypatch.setattr(codex_native, "_context", lambda _: {"AGENT.md": "Agent 范围内的规则"})
-    key = CONV
-    session_store.append(key, "旧中转消息", "旧中转回执")
-    monkeypatch.setattr(adapter, "_start_server", AsyncMock())  # TestServer 已监听，不再另开端口。
+    monkeypatch.setattr(adapter, "_start_server", AsyncMock())
+    session_store.append(CONV, "最早的中转消息", "最早的中转回执")
+    for i in range(60):
+        session_store.append(CONV, f"合成历史 {i}", "合成回执")
     async with TestClient(TestServer(app)) as client, aclosing(adapter.receive()) as inbox:
         assert (await client.get("/models", params={"conv": CONV})).status == 401
         client.session.headers.update({"X-Auth-Token": TOKEN})
@@ -68,96 +83,129 @@ async def test_model_switch_and_real_web_route_replay_existing_and_native_text(n
         assert {mid for mid, _, group in models["choices"] if group == "codex-native"} == {
             f"codex-native:{mid}" for mid in UPSTREAM_MODELS
         }
-        change = await client.post("/model", json={"conv": CONV, "model": MODEL})
-        assert (await change.json())["code"] == "handoff_required"
-        change = await client.post("/model", json={"conv": CONV, "model": MODEL, "handoff": "recent"})
-        assert change.status == 200, await change.text()
-        segment = (await change.json())["engine_segment"]
+        segment = None
         for index, upstream in enumerate(UPSTREAM_MODELS, start=1):
             model = f"codex-native:{upstream}"
             change = await client.post("/model", json={"conv": CONV, "model": model})
             assert change.status == 200, await change.text()
-            assert (await change.json())["engine_segment"] == segment
+            new_segment = (await change.json())["engine_segment"]
+            assert not segment or new_segment == segment
+            segment = new_segment
             response = await client.post("/send", json={"conv": CONV, "text": f"本轮问题{index}", "expected_model": model})
             assert response.status == 200, await response.text()
             await runner._handle(adapter, await anext(inbox))
-        assert settings_store.get_web_default_model() == "gpt-6-luna"
-    assert tuple(upstream_calls) == UPSTREAM_MODELS
-    assert history_from(prompts[0]) == [{"user": "旧中转消息", "assistant": "旧中转回执"}]
-    assert history_from(prompts[-1])[-1] == {"user": "本轮问题3", "assistant": "原生回执3"}
-    assert "Agent 范围内的规则" in prompts[0]
-    assert session_store.load_recent(key)[-1].assistant == "原生回执4"
+        change = await client.post("/model", json={"conv": CONV, "model": REGULAR})
+        assert change.status == 200, await change.text()
+        assert settings_store.get_web_default_model() == REGULAR
+    assert tuple(model for model, _ in starts) == UPSTREAM_MODELS
+    assert threads == [None, THREAD, THREAD, THREAD]
+    assert "最早的中转消息" in starts[0][1][0]["text"]
+    assert "Agent 范围内的规则" in starts[0][1][-1]["text"]
+    assert all("最早的中转消息" not in row["text"] for row in starts[-1][1])
+    assert session_store.load_recent(CONV)[-1].assistant == "原生回执4"
+    replay = SharedTurn(CONV, None).replay
+    assert replay and replay.portable
+    assert "原生回执4" in replay.blocks(gemini=False, vision=False, can_read=True)[0]["text"]
 
 
 @pytest.mark.anyio
-async def test_web_only_rejects_stale_route_attachments_and_sensitive_text(native_web):
+async def test_web_only_rejects_stale_route_command_attachments_and_sensitive_text(native_web):
     adapter, app = native_web
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
         unknown = await client.post("/model", json={"conv": CONV, "model": "codex-native:unknown"})
         assert unknown.status == 400
         assert (await client.post("/model", json={"conv": CONV, "model": MODEL})).status == 200
         assert (await client.post("/send", json={"conv": CONV, "text": "未标记的请求"})).status == 409
-        body = {"conv": CONV, "expected_model": MODEL}
         for extra in (
-            {"text": "带文件", "files": [{"id": "file"}]},
             {"text": "/help", "audios": [{"id": "audio"}]},
             {"text": "password=example12345"},
             {"text": "这是示例 https://test:example12345@example.invalid/"},
         ):
-            assert (await client.post("/send", json={**body, **extra})).status == 400
+            assert (await client.post("/send", json={"conv": CONV, "expected_model": MODEL, **extra})).status == 400
         assert adapter._inbox.empty()
-    key = CONV
-    assert session_store.load_recent(key) == []
-    assert core.handle_command(f"/model {MODEL}", key, "gpt-6-luna").new_model is None
+    assert session_store.load_recent(CONV) == []
+    assert core.handle_command(f"/model {MODEL}", CONV, REGULAR).new_model is None
     with pytest.raises(ValueError, match="网页手动"):
-        providers.resolve(MODEL, "gpt-6-luna")
+        providers.resolve(MODEL, REGULAR)
 
 
-def test_prompt_respects_reset_current_turn_and_credential_boundary(isolated, monkeypatch):
-    key = CONV
+def test_inputs_keep_complete_allowed_history_after_watermark(isolated, monkeypatch):
+    session_store.bind_session(CONV, agent_id="general")
     monkeypatch.setattr(codex_native, "_context", lambda _: {})
-    session_store.append(key, "不应跨清空边界", "旧回复")
-    session_store.set_chosen_model(key, MODEL, handoff="fresh")
-    session_store.append(key, "保留的会话", "保留的回复")
-    session_store.append(key, "password=example12345", "不应发送的回复")
-    session_store.append(key, "注入会话", "应排除", replay_excluded=True)
-    for _ in range(41):
-        other_id = session_store.start_turn(key, "附件会话")
-        session_store._conn().execute("UPDATE turns SET files=? WHERE id=?", ('[{"name":"fixture.txt"}]', other_id))
-        session_store.finish_turn(other_id, "不转交附件", session_key=key)
-    turn_id = session_store.start_turn(key, "本轮问题")
-    prompt = codex_native.build_prompt(key, turn_id, "本轮问题")
-    assert history_from(prompt) == [{"user": "保留的会话", "assistant": "保留的回复"}]
-    assert prompt.count("本轮问题") == 1
+    session_store.append(CONV, "不应跨清空边界", "旧回复")
+    session_store.set_chosen_model(CONV, MODEL, handoff="fresh")
+    session_store.append(CONV, "保留的会话", "保留的回复")
+    session_store.append(CONV, "password=example12345", "凭据过滤不必丢掉其余回合")
+    session_store.append(CONV, "https://fixture-only-token@example.invalid/", "不发送 URL 凭据")
+    session_store.append(CONV, "注入会话", "应排除", replay_excluded=True)
+    for i in range(60):
+        session_store.append(CONV, f"历史{i}", "完成")
+    turn_id = session_store.start_turn(CONV, "本轮问题")
+    inputs, _ = codex_native._inputs(CONV, turn_id, "本轮问题", True)
+    joined = "".join(item.get("text", "") for item in inputs)
+    assert "保留的会话" in joined and "历史59" in joined and joined.count("本轮问题") == 1
+    assert not any(x in joined for x in ("example12345", "fixture-only-token", "注入会话", "不应跨清空边界"))
+
+
+@pytest.mark.anyio
+async def test_codex_images_are_not_gated_by_agy_cli(native_web, isolated, monkeypatch):
+    from vococo.gateway import agy_acp
+
+    adapter, app = native_web
+    monkeypatch.setattr(agy_acp, "image_input_available", AsyncMock(return_value=False))
+    monkeypatch.setattr(config, "IMAGES_DIR", isolated / "images")
+    monkeypatch.setattr(codex_native, "_context", lambda _: {})
+    image = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(image, format="PNG")
+    payload = base64.b64encode(image.getvalue()).decode()
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        assert (await client.post("/model", json={"conv": CONV, "model": MODEL})).status == 200
+        response = await client.post("/send", json={"conv": CONV, "expected_model": MODEL, "text": "看图", "images": [
+            {"data": payload, "media_type": "image/png"},
+        ]})
+        assert response.status == 200, await response.text()
+    incoming = adapter._inbox.get_nowait()
+    earlier = session_store.start_turn(CONV, "图片历史")
+    session_store.save_turn_images(earlier, incoming.images)
+    session_store.finish_turn(earlier, "收到图片", session_key=CONV)
+    current = session_store.start_turn(CONV, "本轮")
+    inputs, paths = codex_native._inputs(CONV, current, "本轮", True, images=incoming.images)
+    assert [item["type"] for item in inputs].count("image") == 2
+    assert paths and all(path.parent == config.IMAGES_DIR for path in paths)
 
 
 def test_agent_context_carries_goal_plan_notes_without_secrets(native_web):
     agents.write_doc(agents.GENERAL_ID, "GOAL.md", "# 目标\n验证目标内容")
     agents.write_doc(agents.GENERAL_ID, "PLAN.md", "# 计划\n验证计划内容")
     agents.write_doc(agents.GENERAL_ID, "NOTES.md", "验证笔记内容")
-    prompt = codex_native.build_prompt(CONV, session_store.start_turn(CONV, "合成问题"), "合成问题")
+    prompt = json.dumps(codex_native._context(CONV), ensure_ascii=False)
     assert all(fragment in prompt for fragment in ("验证目标内容", "验证计划内容", "验证笔记内容"))
     agents.write_doc(agents.GENERAL_ID, "NOTES.md", "https://test:example12345@example.invalid/")
-    prompt = codex_native.build_prompt(CONV, session_store.start_turn(CONV, "合成问题"), "合成问题")
-    assert "example12345" not in prompt
+    assert "example12345" not in json.dumps(codex_native._context(CONV))
 
 
 @pytest.mark.anyio
-async def test_invalid_cli_output_cannot_hold_session_open(monkeypatch):
-    code = "import sys; sys.stdin.read(); sys.stdout.buffer.write(b'not-json\\n' + b'x' * 4000000)"
-    monkeypatch.setattr(codex_native, "_command", lambda *_: [sys.executable, "-c", code])
-    with pytest.raises(ValueError):
-        await asyncio.wait_for(codex_native._execute("unused", "gpt-6-luna", "测试"), timeout=5)
+async def test_app_server_rejects_overridden_endpoint_before_starting_thread():
+    from vococo.gateway import codex_app
+
+    client = codex_app.Client(None)
+    client.send = AsyncMock()
+    client.call = AsyncMock(side_effect=[{}, {"config": {**codex_app._OFFICIAL,
+                                                        "chatgpt_base_url": "https://example.invalid"}}])
+    with pytest.raises(codex_app.ProtocolError, match="官方上游"):
+        await client.initialize("/isolated")
+    assert [call.args[0] for call in client.call.await_args_list] == ["initialize", "config/read"]
 
 
-def test_cli_does_not_inherit_credentials_and_disables_local_tools(monkeypatch):
+def test_app_server_does_not_inherit_secrets_or_enable_desktop_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-do-not-forward")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-do-not-forward")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('[mcp_servers.fake-server]\ncommand="/usr/bin/false"\n')
     monkeypatch.setattr(codex_native, "getproxies", lambda: {"https": "127.0.0.1:7890"})
     env = codex_native._env()
     assert "OPENAI_API_KEY" not in env and "ANTHROPIC_API_KEY" not in env
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
-    command = codex_native._command("codex", "gpt-6.2-astra")
-    assert command[1:4] == ["-a", "never", "exec"]
-    assert command[command.index("--model") + 1] == "gpt-6.2-astra"
-    assert {"--ignore-user-config", "read-only", "shell_tool", "unified_exec", 'web_search="disabled"'} <= set(command)
+    command = codex_native.codex_app._command("codex", env)
+    assert {"shell_tool", "unified_exec", "hooks", 'web_search="disabled"',
+            "mcp_servers.fake-server.enabled=false"} <= set(command)

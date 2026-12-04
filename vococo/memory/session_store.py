@@ -563,7 +563,7 @@ def new_session(session_key: str) -> None:
         "VALUES (?,?,0,0) "
         "ON CONFLICT(session_key) DO UPDATE SET "
         "watermark_id=excluded.watermark_id, ctx_tokens=0, total_tokens=0, engine_context=NULL, "
-        "ctx_cli_window=0, ctx_compact_threshold=0, "
+        "codex_native_session=NULL, ctx_cli_window=0, ctx_compact_threshold=0, "
         "last_in=0, last_cache=0, last_out=0, sdk_session_id=NULL, checklist_json=NULL, "
         "cache_read_total=0, input_fresh_total=0",
         (session_key, row[0]),
@@ -1293,6 +1293,25 @@ def save_agy_native_session(session_key: str, model: str, turn_id: int, native: 
     return cur.rowcount == 1
 
 
+def codex_native_session(session_key: str) -> dict | None:
+    row = _conn().execute("SELECT codex_native_session FROM session_meta WHERE session_key=?", (session_key,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def save_codex_native_session(session_key: str, model: str, turn_id: int, segment: str | None,
+                              native: dict | None, *, previous: dict | None) -> bool:
+    c = _conn()
+    cur = c.execute(
+        "UPDATE session_meta SET codex_native_session=? WHERE session_key=? AND chosen_model=? "
+        "AND json_extract(engine_context, '$.segment') IS ? AND json(codex_native_session) IS json(?) "
+        "AND EXISTS (SELECT 1 FROM turns WHERE session_key=? AND id=? AND in_progress=1)",
+        (json.dumps(native) if native is not None else None, session_key, model, segment,
+         json.dumps(previous) if previous is not None else None, session_key, turn_id),
+    )
+    c.commit()
+    return cur.rowcount == 1
+
+
 def engine_context(session_key: str) -> dict:
     row = _conn().execute("SELECT engine_context FROM session_meta WHERE session_key=?", (session_key,)).fetchone()
     return json.loads(row[0]) if row and row[0] else {}
@@ -1354,7 +1373,7 @@ def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,
         return rows if limit is None else rows[::-1]
 
 
-def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None:
+def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portable: bool = False) -> None:
     """记住某会话用户选定的模型(下一轮要用哪个);/model 切换时写入,刷新/重启都不丢。
 
     如果模型确实发生变化,同时清掉 sdk_session_id —— 不同模型/供应商的 CLI
@@ -1376,6 +1395,8 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "") -> None
         context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=handoff != "fresh")
         if handoff == "full":
             context["full"] = True
+            if portable:
+                context["portable"] = True
         if row and row[1]:  # 兼容旧版只记录最后一轮失败的会话
             c.execute("UPDATE turns SET failed=1 WHERE id=(SELECT MAX(id) FROM turns "
                       "WHERE session_key=? AND user_text!='')", (session_key,))

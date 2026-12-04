@@ -36,7 +36,7 @@ _PRIVATE_FILENAME = re.compile(
     r"(?i)(?:^\.env(?:\.|$)|^\.(?:netrc|npmrc|pypirc)$|^id_(?:rsa|dsa|ecdsa|ed25519)$"
     r"|\.(?:pem|p12|pfx|key)$|(?:^|[._-])(?:credentials?|secrets?)(?:[._-]|$))"
 )
-_CREDENTIAL_URL = re.compile(r"(?i)(https?://)[^\s/@]+:[^\s/@]+@")
+_CREDENTIAL_URL = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@?#]+@")
 _IMAGE_WIRE_BYTES = 64 * 1024 * 1024  # 不让同轮累积的原图编码拖垮常驻进程；超限整轮拒绝。
 
 
@@ -76,21 +76,29 @@ class Replay:
     key: str
     floor: int
     before_id: int | None
+    portable: bool = False
 
     @classmethod
     def for_context(cls, key: str, context: dict, before_id: int | None) -> Replay | None:
-        return cls(key, context["floor"], before_id) if context.get("full") else None
+        return cls(key, context["floor"], before_id, bool(context.get("portable"))) if context.get("full") else None
 
-    def blocks(self, *, gemini: bool, vision: bool, can_read: bool) -> list[dict]:
+    def _rows(self):
+        for row in session_store.full_handoff_rows(self.key, floor=self.floor, before_id=self.before_id):
+            _, user, assistant, *_ = row
+            # 老库没有 replay_excluded；只识别明确的本机回执，不误删真实 /skill 轮次。
+            if not (user.startswith("⚙️[系统]") or _LEGACY_COMMAND.match(user)
+                    or (user.startswith("/") and assistant.startswith("未知命令 "))):
+                yield row
+
+    def attachment_paths(self) -> set[Path]:
+        return {attachment.path for tid, _, _, _, *stored in self._rows()
+                for attachment in _attachments(tid, *stored)
+                if attachment.path and not attachment.protected}
+
+    def blocks(self, *, gemini: bool, vision: bool, can_read: bool, paths: set[Path] | None = None) -> list[dict]:
         turns, media = [], []
         image_budget = _IMAGE_WIRE_BYTES
-        for tid, user, assistant, failed, images, files, audios, videos in session_store.full_handoff_rows(
-            self.key, floor=self.floor, before_id=self.before_id,
-        ):
-            # 老库没有 replay_excluded；只识别明确的本机回执，不误删真实 /skill 轮次。
-            if (user.startswith("⚙️[系统]") or _LEGACY_COMMAND.match(user)
-                    or (user.startswith("/") and assistant.startswith("未知命令 "))):
-                continue
+        for tid, user, assistant, failed, images, files, audios, videos in self._rows():
             turn = {"用户": _safe_text(user), "助理": _safe_text(assistant)}
             if failed:
                 turn["状态"] = "此轮失败或中断"
@@ -99,6 +107,8 @@ class Replay:
                 ref = attachment.metadata(can_read=can_read)
                 block = attachment.block(gemini=gemini, vision=vision, can_read=can_read,
                                          ref=ref, image_budget=image_budget)
+                if paths is not None and attachment.path and ref.get("本机原件"):
+                    paths.add(attachment.path)
                 if block:
                     if block["type"] == "image":
                         image_budget -= len(block["data"] if gemini else block["source"]["data"])

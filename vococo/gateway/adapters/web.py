@@ -1294,7 +1294,7 @@ class WebAdapter:
             clarify_reply = text.startswith("/clarify ")
             codex_marker = ""
             if codex_native.is_native_model(selected):
-                if error := codex_native.validate_message(text, body):
+                if error := codex_native.validate_message(text, body, command=command):
                     return web.json_response({"error": error}, status=400)
                 if not command:
                     if body.get("expected_model") != selected:
@@ -1356,7 +1356,7 @@ class WebAdapter:
 
             await check_model()
             message = await self._prepare_message(request, body, before_accept=check_model,
-                                                  native_images=agy_trial.is_native_model(trial_model))
+                                                  native_images="codex" if codex_marker else agy_trial.is_native_model(trial_model))
             if isinstance(message, web.Response):
                 return message
             await check_model()
@@ -1382,7 +1382,7 @@ class WebAdapter:
         return web.json_response({"ok": True})
 
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
-                               native_images: bool = False) -> Incoming | web.Response:
+                               native_images: bool | str = False) -> Incoming | web.Response:
         """共用附件解析；聊天建流成功后才确认消费上传缓存。"""
         for field, pending in (("files", self._pending_files), ("audios", self._pending_audio),
                                ("videos", self._pending_videos)):
@@ -1427,7 +1427,7 @@ class WebAdapter:
                 await asyncio.to_thread(prepare_images, images)
             except ValueError:
                 return web.json_response({"error": "图片无效、过大或数量超限，消息未发送。"}, status=400)
-            if not await image_input_available():
+            if native_images != "codex" and not await image_input_available():
                 return web.json_response({"error": "当前 Antigravity 图片能力不可用，消息未发送；可稍后重试或切换模型。"}, status=409)
         if ref_links:
             text += "\n\n" + "\n".join(ref_links)
@@ -1622,9 +1622,12 @@ class WebAdapter:
             return web.json_response({"error": "会话正在回复或有消息待发送，请等本轮结束再切换。"}, status=409)
         crossing = was_agy != native or was_codex != codex
         handoff = body.get("handoff") if crossing else ""
+        portable = crossing and bool(codex or was_codex or old_context.get("portable"))
         agy_model, sdk_model = (model, current) if native else (current, model)
-        if crossing and engine_replay.is_gemini(agy_model) and providers.accepts_codex_history(sdk_model):
-            handoff = "full"
+        if portable and (codex or native or providers.accepts_portable_history(model)):
+            handoff = "fresh" if handoff == "fresh" else "full"
+        elif crossing and engine_replay.is_gemini(agy_model) and providers.accepts_codex_history(sdk_model):
+            portable, handoff = False, "full"
         elif crossing and handoff not in ("recent", "fresh"):
             if session_store.session_summary(session_key)["turns"]:
                 return web.json_response({"code": "handoff_required", "error": "请先选择是否带上最近对话。"}, status=409)
@@ -1632,7 +1635,7 @@ class WebAdapter:
         if self.session_closing(session_key):
             return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         session_store.backfill_chosen_models()  # 冻结老会话
-        session_store.set_chosen_model(session_key, model, handoff=handoff)
+        session_store.set_chosen_model(session_key, model, handoff=handoff, portable=portable)
         if not (trial or codex or crossing or old_context or session_store.agy_native_session(session_key)):
             settings_store.set_web_default_model(model)
         # 同步更新 GatewayRunner 的内存缓存,否则下一条消息还会用旧模型
@@ -2497,7 +2500,8 @@ class WebAdapter:
         active_native = [(chosen, "", "agy-native")] if chosen in native_models and chosen not in native_choices else []
         for model, _, group in [*choices, *active_native]:
             if group == "codex-native":
-                efforts[model] = {"levels": [], "value": codex_native.EFFORT}
+                efforts[model] = {"levels": [(level, level) for level in codex_native.effort_levels(model)],
+                                  "value": codex_native.effort_for(key, model)}
                 continue
             if group == "agy-native":
                 entry = native_models.get(model) or {}
@@ -2543,7 +2547,11 @@ class WebAdapter:
             # 兼容更新前缓存住的 Web 页面：旧客户端没传 model 时按当前默认模型落库。
             model = settings_store.get_web_default_model() \
                 or config.MODEL
-        if agy_trial.is_native_model(model):
+        if codex_native.is_native_model(model):
+            levels = codex_native.effort_levels(model)
+            if not levels:
+                return web.json_response({"error": "模型不可用"}, status=400)
+        elif agy_trial.is_native_model(model):
             spec = await agy_trial.native_spec()
             hit = agy_trial.find_native_model(spec, model)
             if not hit:

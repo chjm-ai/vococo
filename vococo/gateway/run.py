@@ -287,7 +287,7 @@ class GatewayRunner:
         if codex_native.is_native_model(inc.agy_trial_model or model) and (
             row is not None or job_model is not None or not codex_native.accepts_session(key)
         ):
-            await adapter.send(inc.chat_id, "Codex 原生仅支持在网页会话手动发送文字。", notify=False)
+            await adapter.send(inc.chat_id, "Codex 原生仅支持在普通网页会话手动发送。", notify=False)
             return
         if (row is not None or job_model is not None) and agy_trial.is_trial_model(inc.agy_trial_model or model):
             await adapter.send(inc.chat_id, "Antigravity 试用不支持任务会话，请先切换模型。", notify=False)

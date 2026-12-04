@@ -203,7 +203,7 @@ async def act(notice_id: str, label: str) -> dict:
         if session_store.is_deleted_web_session(n["session_key"]):
             return {"ok": False, "error": "原会话已删除"}
         if session_store.get_chosen_model(n["session_key"]).startswith("codex-native:"):
-            return {"ok": False, "error": "Codex 原生不执行工具，请切回原模型后再补批。本次未发放授权。"}
+            return {"ok": False, "error": "Codex 原生不从通知中自动重跑。请回原会话手动重试，本次未发放授权。"}
         task, access, restricted = _approval_scope(n)
         if restricted:
             if not task or access is None:

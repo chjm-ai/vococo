@@ -233,7 +233,7 @@ def resolve(chosen_model: str | None, default_model: str) -> tuple[str, dict[str
     """
     selection = chosen_model or default_model
     if selection.startswith("codex-native:"):
-        raise ValueError("Codex 原生仅支持在网页手动发送文字")
+        raise ValueError("Codex 原生仅支持在网页手动发送")
     if selection.startswith(("agy-trial:", "agy-native:")):
         raise ValueError("Antigravity 试用仅支持网页手动发送文字")
     found = _provider_for_model(selection)
@@ -271,6 +271,28 @@ def accepts_codex_history(selection: str, *, endpoint: str | None = None) -> boo
                 and ("codex" in name.lower() or bool(_entry_field(entry, "mgmt_key")))
                 and bool(_entry_field(entry, "api_key", "apiKey"))
                 and (endpoint is None or endpoint == url))
+    except ValueError:
+        return False
+
+
+def accepts_portable_history(selection: str, *, endpoint: str | None = None) -> bool:
+    """只向用户可选择的已配置通道交接；允许 HTTPS 与本机中转。"""
+    from urllib.parse import urlsplit
+    from .gateway.core import MODEL_CHOICES
+
+    if not any(mid == selection for mid, _, _ in available_models(MODEL_CHOICES, include_disabled=True)):
+        return False
+    try:
+        _, env = resolve(selection, selection)
+        url = env.get("ANTHROPIC_BASE_URL", "")
+        if endpoint is not None and endpoint != url:
+            return False
+        if not url:
+            return selection.startswith("claude-") and "/" not in selection
+        parsed = urlsplit(url)
+        return bool(parsed.hostname and not (parsed.username or parsed.password)
+                    and (parsed.scheme == "https" or parsed.scheme == "http"
+                         and parsed.hostname in {"localhost", "127.0.0.1", "::1"}))
     except ValueError:
         return False
 
