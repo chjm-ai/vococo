@@ -26,7 +26,7 @@ class SharedTurn:
         self.resume = None if fresh else session_store.get_sdk_session_id(session_key)
         context = {} if fresh else session_store.engine_context(session_key)
         self.replay = (engine_replay.Replay.for_context(session_key, context, turn_id)
-                       if engine_replay.is_gpt(self.chosen_model) else None)
+                       if context.get("portable") or engine_replay.is_gpt(self.chosen_model) else None)
         if self.replay:
             self.history = []  # 只在 SDK 无法续接时读取完整历史，正常对话不重复读取附件。
         elif context:

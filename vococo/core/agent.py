@@ -1447,9 +1447,10 @@ async def stream_turn(
         prompt_history = [] if (warm is not None or use_resume) else history
         replay_blocks = []
         if replay is not None and not (warm is not None or use_resume or compact_only):
+            authorized = providers.accepts_portable_history if replay.portable else providers.accepts_codex_history
             if not (not source_access and session_store.get_chosen_model(replay.key) == selection_model
-                    and providers.accepts_codex_history(selection_model, endpoint=provider_env.get("ANTHROPIC_BASE_URL", ""))):
-                raise RuntimeError("当前没有可用的本机 GPT 交接通道，未发送历史。请检查模型设置后手动重试。")
+                    and authorized(selection_model, endpoint=provider_env.get("ANTHROPIC_BASE_URL", ""))):
+                raise RuntimeError("当前没有可用的已授权交接通道，未发送历史。请检查模型设置后手动重试。")
             can_read = not engine_replay.read_denied(disallowed_tools)
             replay_blocks = await asyncio.to_thread(
                 replay.blocks, gemini=False, vision=vision.is_vision_capable(provider_env), can_read=can_read,

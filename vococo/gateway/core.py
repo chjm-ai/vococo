@@ -332,8 +332,8 @@ async def _converse(
         root = task["cwd"]
     agy_model = model if agy_trial.is_trial_model(model) else None
     codex_path = codex_native.is_native_model(model)
-    if agy_trial.is_native_model(agy_model) or codex_path:
-        cwd = None  # 原生纯文本会话在独立目录，不为这一轮准备项目副本
+    if agy_trial.is_native_model(agy_model):
+        cwd = None  # AGY 的 ACP 独立启动目录由原生路由决定。
     elif cwd_override is not None:
         cwd = cwd_override
     else:
@@ -356,8 +356,9 @@ async def _converse(
     await sink.turn_saved()
     manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
                      and not source_access and store_user is None and not compact)
+    manual_codex = codex_path and allow_agy_trial and not source_access and store_user is None and not compact
     prompt_files = []
-    if (not agy_path and not codex_path) or manual_native:
+    if (not agy_path and not codex_path) or manual_native or manual_codex:
         user_text, prompt_files = prepare_turn_attachments(
             turn_id, user_text, images=images, audios=audios, files=files, videos=videos,
         )
@@ -394,13 +395,17 @@ async def _converse(
             execution_options = {"token_budget": budget, "usage_callback": track_automatic_usage,
                                  "max_turns": config.TASK_MAX_TURNS, "require_resume": True}
         if codex_path:
-            refusal = codex_native.validate_message(user_text, dict(
-                images=images, audios=audios, files=files, videos=videos,
-            ))
-            if not allow_agy_trial or source_access or store_user is not None or compact:
-                refusal = "Codex 原生仅支持在网页手动发送文字。"
-            async for ev in codex_native.stream_native(session_key, turn_id, model, user_text, refusal):
-                await shared.observe(ev)
+            from contextlib import aclosing
+
+            refusal = codex_native.validate_message(stored_user, {}) if manual_codex else "Codex 原生仅支持网页手动发送。"
+            if danger.redact_secrets(stored_user) != stored_user or codex_native.contains_credentials(user_text):
+                refusal = "这段文字可能含凭据，未发送。"
+            async with aclosing(codex_native.stream_native(
+                session_key, turn_id, model, user_text, refusal, cwd=cwd, images=images,
+                turn_files=[*prompt_files, *(audios or ()), *(videos or ())],
+            )) as events:
+                async for ev in events:
+                    await shared.observe(ev)
         elif agy_path:
             from contextlib import aclosing
 
@@ -469,13 +474,15 @@ async def _converse(
         from ..core.agent import AgentReply as _AR  # 懒加载,避免循环引用
         from ..core.agent import describe_llm_error
 
-        reply = _AR(
-            text=describe_llm_error(
-                None, _err_msg, model or shared.chosen_model or config.MODEL,
-                preserving_history=bool(shared.replay),
-            ), tool_calls=[], cost_usd=None,
-            is_error=True, error=_err_msg,
+        note = describe_llm_error(
+            None, _err_msg, model or shared.chosen_model or config.MODEL,
+            preserving_history=bool(shared.replay),
         )
+        if codex_path and shared.draft:
+            agy_error_footer = danger.redact_secrets(f"\n\n{note} 已执行的工具不会自动撤销，请核对工具回执。")
+            timeline.text(agy_error_footer)
+            note = shared.draft.rstrip() + agy_error_footer
+        reply = _AR(text=note, tool_calls=[], cost_usd=None, is_error=True, error=_err_msg)
     elif reply is not None and reply.is_error:
         # ResultMessage 报了模型层报错(如 429/529/撞 max_turns)。之前只在 reply.text
         # 完全空的时候才补提示——但撞 max_turns 时往往已经流出一大段正文,text 非空,
@@ -604,8 +611,10 @@ def is_command(text: str) -> bool:
 
 
 def blocked_model_commands(model: str | None) -> tuple[str, ...]:
-    if (model or "").startswith(("agy-native:", "codex-native:")):
+    if (model or "").startswith("agy-native:"):
         return ("/model", "/new", "/clear", "/reset", "/compact")
+    if (model or "").startswith("codex-native:"):
+        return ("/model", "/compact")
     return ()
 
 

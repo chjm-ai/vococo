@@ -1042,7 +1042,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             context = session_store.engine_context(key)
             segment = context.get("segment")
             replay = (engine_replay.Replay.for_context(key, context, turn_id)
-                      if engine_replay.is_gemini(entry_id) else None)
+                      if context.get("portable") or engine_replay.is_gemini(entry_id) else None)
             saved_bound = session_store.agy_native_session(key)
             same_segment = saved_bound if saved_bound and saved_bound.get("segment") == segment else None
             bound, recovered = same_segment, False
