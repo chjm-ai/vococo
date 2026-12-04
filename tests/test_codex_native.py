@@ -1,6 +1,8 @@
 import asyncio
 import json
 import sys
+from contextlib import aclosing
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -13,7 +15,8 @@ from vococo.gateway.run import GatewayRunner
 from vococo.memory import agents, session_store
 
 
-MODEL = codex_native.MODEL_ID
+UPSTREAM_MODELS = ("gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra")
+MODEL = "codex-native:gpt-6-luna"
 TOKEN = "native-web-test"
 CONV = "session:2dca668448614304af3d9c6c078a3376"
 
@@ -44,9 +47,12 @@ def history_from(prompt):
 async def test_model_switch_and_real_web_route_replay_existing_and_native_text(native_web, monkeypatch):
     adapter, app = native_web
     runner = GatewayRunner([adapter])
+    adapter.set_model_switch_callback(runner.update_model_cache)
     prompts = []
+    upstream_calls = []
 
-    async def execute(binary, prompt):
+    async def execute(binary, upstream_model, prompt):
+        upstream_calls.append(upstream_model)
         prompts.append(prompt)
         return f"原生回执{len(prompts)}"
 
@@ -54,30 +60,41 @@ async def test_model_switch_and_real_web_route_replay_existing_and_native_text(n
     monkeypatch.setattr(codex_native, "_context", lambda _: {"AGENT.md": "Agent 范围内的规则"})
     key = CONV
     session_store.append(key, "旧中转消息", "旧中转回执")
-    async with TestClient(TestServer(app)) as client:
+    monkeypatch.setattr(adapter, "_start_server", AsyncMock())  # TestServer 已监听，不再另开端口。
+    async with TestClient(TestServer(app)) as client, aclosing(adapter.receive()) as inbox:
         assert (await client.get("/models", params={"conv": CONV})).status == 401
         client.session.headers.update({"X-Auth-Token": TOKEN})
         models = await (await client.get("/models", params={"conv": CONV})).json()
-        assert [MODEL, "GPT-6 Luna", "codex-native"] in models["choices"]
+        assert {mid for mid, _, group in models["choices"] if group == "codex-native"} == {
+            f"codex-native:{mid}" for mid in UPSTREAM_MODELS
+        }
         change = await client.post("/model", json={"conv": CONV, "model": MODEL})
         assert (await change.json())["code"] == "handoff_required"
         change = await client.post("/model", json={"conv": CONV, "model": MODEL, "handoff": "recent"})
         assert change.status == 200, await change.text()
-        for index in (1, 2):
-            response = await client.post("/send", json={"conv": CONV, "text": f"本轮问题{index}", "expected_model": MODEL})
+        segment = (await change.json())["engine_segment"]
+        for index, upstream in enumerate(UPSTREAM_MODELS, start=1):
+            model = f"codex-native:{upstream}"
+            change = await client.post("/model", json={"conv": CONV, "model": model})
+            assert change.status == 200, await change.text()
+            assert (await change.json())["engine_segment"] == segment
+            response = await client.post("/send", json={"conv": CONV, "text": f"本轮问题{index}", "expected_model": model})
             assert response.status == 200, await response.text()
-            await runner._handle(adapter, adapter._inbox.get_nowait())
+            await runner._handle(adapter, await anext(inbox))
         assert settings_store.get_web_default_model() == "gpt-6-luna"
+    assert tuple(upstream_calls) == UPSTREAM_MODELS
     assert history_from(prompts[0]) == [{"user": "旧中转消息", "assistant": "旧中转回执"}]
-    assert history_from(prompts[1])[-1] == {"user": "本轮问题1", "assistant": "原生回执1"}
+    assert history_from(prompts[-1])[-1] == {"user": "本轮问题3", "assistant": "原生回执3"}
     assert "Agent 范围内的规则" in prompts[0]
-    assert session_store.load_recent(key)[-1].assistant == "原生回执2"
+    assert session_store.load_recent(key)[-1].assistant == "原生回执4"
 
 
 @pytest.mark.anyio
 async def test_web_only_rejects_stale_route_attachments_and_sensitive_text(native_web):
     adapter, app = native_web
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        unknown = await client.post("/model", json={"conv": CONV, "model": "codex-native:unknown"})
+        assert unknown.status == 400
         assert (await client.post("/model", json={"conv": CONV, "model": MODEL})).status == 200
         assert (await client.post("/send", json={"conv": CONV, "text": "未标记的请求"})).status == 409
         body = {"conv": CONV, "expected_model": MODEL}
@@ -128,9 +145,9 @@ def test_agent_context_carries_goal_plan_notes_without_secrets(native_web):
 @pytest.mark.anyio
 async def test_invalid_cli_output_cannot_hold_session_open(monkeypatch):
     code = "import sys; sys.stdin.read(); sys.stdout.buffer.write(b'not-json\\n' + b'x' * 4000000)"
-    monkeypatch.setattr(codex_native, "_command", lambda _: [sys.executable, "-c", code])
+    monkeypatch.setattr(codex_native, "_command", lambda *_: [sys.executable, "-c", code])
     with pytest.raises(ValueError):
-        await asyncio.wait_for(codex_native._execute("unused", "测试"), timeout=5)
+        await asyncio.wait_for(codex_native._execute("unused", "gpt-6-luna", "测试"), timeout=5)
 
 
 def test_cli_does_not_inherit_credentials_and_disables_local_tools(monkeypatch):
@@ -140,6 +157,7 @@ def test_cli_does_not_inherit_credentials_and_disables_local_tools(monkeypatch):
     env = codex_native._env()
     assert "OPENAI_API_KEY" not in env and "ANTHROPIC_API_KEY" not in env
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
-    command = codex_native._command("codex")
+    command = codex_native._command("codex", "gpt-6.2-astra")
     assert command[1:4] == ["-a", "never", "exec"]
+    assert command[command.index("--model") + 1] == "gpt-6.2-astra"
     assert {"--ignore-user-config", "read-only", "shell_tool", "unified_exec", 'web_search="disabled"'} <= set(command)

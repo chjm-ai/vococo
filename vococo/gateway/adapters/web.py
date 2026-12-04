@@ -1299,7 +1299,7 @@ class WebAdapter:
                 if not command:
                     if body.get("expected_model") != selected:
                         raise ModelChangedError
-                    if not (selected == codex_native.MODEL_ID and codex_native.accepts_session(key)
+                    if not (selected in codex_native.MODELS and codex_native.accepts_session(key)
                             and codex_native.cli_binary()):
                         return web.json_response({"error": "这个会话的 Codex 原生不可用"}, status=400)
                     codex_marker = selected
@@ -1589,7 +1589,7 @@ class WebAdapter:
         trial = agy_trial.is_trial_model(model)
         native = agy_trial.is_native_model(model)
         codex = codex_native.is_native_model(model)
-        if codex and not (model == codex_native.MODEL_ID and codex_native.accepts_session(session_key)
+        if codex and not (model in codex_native.MODELS and codex_native.accepts_session(session_key)
                           and codex_native.cli_binary()):
             return web.json_response({"error": "该 Codex 原生模型或会话不可用"}, status=400)
         if native:
@@ -1633,7 +1633,7 @@ class WebAdapter:
             return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         session_store.backfill_chosen_models()  # 冻结老会话
         session_store.set_chosen_model(session_key, model, handoff=handoff)
-        if not trial and not crossing and not old_context and not session_store.agy_native_session(session_key):
+        if not (trial or codex or crossing or old_context or session_store.agy_native_session(session_key)):
             settings_store.set_web_default_model(model)
         # 同步更新 GatewayRunner 的内存缓存,否则下一条消息还会用旧模型
         if self._model_switch_callback:
@@ -2474,7 +2474,7 @@ class WebAdapter:
         native_choices = {mid: meta for mid, meta in native_models.items() if mid not in hidden}
         choices.extend((mid, meta["label"], "agy-native") for mid, meta in native_choices.items())
         if key and codex_native.accepts_session(key) and codex_native.cli_binary():
-            choices.append((codex_native.MODEL_ID, codex_native.LABEL, "codex-native"))
+            choices.extend((mid, label, "codex-native") for mid, label in codex_native.MODELS.items())
         chosen = session_store.get_chosen_model(key) if key else ""
         if key and not chosen:
             chosen = active_model
