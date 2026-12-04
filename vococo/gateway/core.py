@@ -260,6 +260,7 @@ async def converse(
     compact: bool = False,
     source_access: dict | None = None,
     allow_agy_trial: bool = False,
+    codex_session_refs: frozenset[str] = frozenset(),
 ) -> AgentReply | None:
     from ..core import task_runner, tasks
 
@@ -275,6 +276,7 @@ async def converse(
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
+                codex_session_refs,
             )
 
 
@@ -293,6 +295,7 @@ async def _converse(
     compact: bool = False,
     source_access: dict | None = None,
     allow_agy_trial: bool = False,
+    codex_session_refs: frozenset[str] = frozenset(),
 ) -> AgentReply | None:
     """跑一轮:载入历史 → 流式 → 喂 sink → 落库。
 
@@ -401,7 +404,7 @@ async def _converse(
             if danger.redact_secrets(stored_user) != stored_user or codex_native.contains_credentials(user_text):
                 refusal = "这段文字可能含凭据，未发送。"
             async with aclosing(codex_native.stream_native(
-                session_key, turn_id, model, user_text, refusal, cwd=cwd, images=images,
+                session_key, turn_id, model, user_text, refusal, cwd=cwd, session_refs=codex_session_refs, images=images,
                 turn_files=[*prompt_files, *(audios or ()), *(videos or ())],
             )) as events:
                 async for ev in events:

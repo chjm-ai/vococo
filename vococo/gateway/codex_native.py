@@ -155,6 +155,36 @@ async def _tool_result(tools, model, params):
         return False, "无法安全读取或修改该文件，未报告成功。"
 
 
+def _builtin_empty_discovery(item, *, completed):
+    # Codex 自身会探测 MCP；只放过无参数、无资源的内置枚举，不能放行真实 MCP 操作。
+    tool = item.get("tool")
+    if item.get("server") != "codex" or item.get("arguments") not in (None, {}):
+        return False
+    if tool == "list_mcp_resources":
+        empty = {"resources": []}
+    elif tool == "list_mcp_resource_templates":
+        empty = {"resourceTemplates": []}
+    else:
+        return False
+    if not completed:
+        return True
+    result = item.get("result")
+    if not isinstance(result, dict) or result.get("isError") or result.get("_meta"):
+        return False
+    if result.get("structuredContent") not in (None, empty):
+        return False
+    content = result.get("content")
+    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+        return False
+    text = content[0].get("text")
+    if content[0].get("type") != "text" or not isinstance(text, str) or len(text) > 200:
+        return False
+    try:
+        return json.loads(text) == empty
+    except ValueError:
+        return False
+
+
 async def _events(client, tools, model):
     from ..core.engine_replay import payload_limit
 
@@ -171,6 +201,8 @@ async def _events(client, tools, model):
             await client.tool_result(request_id, text, ok)
         elif method in {"item/started", "item/completed"}:
             item = params.get("item") or {}
+            if item.get("type") == "mcpToolCall" and _builtin_empty_discovery(item, completed=method == "item/completed"):
+                continue
             if item.get("type") in {"commandExecution", "fileChange", "mcpToolCall", "webSearch", "collabAgentToolCall"}:
                 raise CodexError("Codex 回报了未由 vococo 控制的工具，本轮已停止。")
             if method == "item/completed" and item.get("type") == "agentMessage" and (text := redact_secrets(item.get("text", ""))):
@@ -248,7 +280,7 @@ def _current_files(files, paths):
 
 
 async def stream_native(key: str, turn_id: int, model: str, text: str, refusal: str = "", *,
-                        cwd: str, images=None, turn_files=()):
+                        cwd: str, session_refs=(), images=None, turn_files=()):
     from ..core import worktree
     from ..core.engine_replay import ReplayLimitError
 
@@ -259,7 +291,8 @@ async def stream_native(key: str, turn_id: int, model: str, text: str, refusal: 
         raise CodexError("这个会话不能使用 Codex 原生，或服务器未安装官方 Codex CLI。")
     bound = session_store.codex_native_session(key)
     segment = session_store.engine_context(key).get("segment")
-    identity = {"segment": segment, "cwd": cwd, "agent": session_store.session_binding(key).get("agent_id")}
+    identity = {"segment": segment, "cwd": cwd, "agent": session_store.session_binding(key).get("agent_id"),
+                "toolset": codex_tools.TOOLSET_VERSION}
     previous = bound.get("id") if bound and all(bound.get(k) == v for k, v in identity.items()) else None
     try:
         async with asyncio.timeout(_TIMEOUT), codex_app.connect(binary, _env()) as (client, isolated):
@@ -273,7 +306,7 @@ async def stream_native(key: str, turn_id: int, model: str, text: str, refusal: 
             inputs, paths = await asyncio.wait_for(asyncio.to_thread(
                 _inputs, key, turn_id, text, not previous, images=images, turn_files=turn_files,
             ), timeout=25)
-            tools = codex_tools.CodeTools(key, cwd, paths)
+            tools = codex_tools.CodeTools(key, cwd, paths, session_refs=session_refs)
             await client.start_turn(upstream, effort_for(key, model), inputs, isolated)
             async for event in _events(client, tools, model):
                 if isinstance(event, Done):
