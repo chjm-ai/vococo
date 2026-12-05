@@ -39,11 +39,21 @@ function avatarSvg(av){
 
 // ── 数据 ────────────────────────────────────────────────────────────────
 S.agents = [];
+S.agentListState = "loading";
 S.agentPanelTab = localStorage.getItem("vococo_agent_tab") || "feed";
 S.agentPanelOn = localStorage.getItem("vococo_agent_panel") === "1";   // 面板开关记住上次选择(跨会话)
 async function loadAgents(){
-  try{ const r=await api("/agents"); S.agents=(await r.json()).agents||[]; }
-  catch(e){}   // 失败保留上次成功列表
+  const token=S.token;
+  try{
+    const r=await api("/agents"), d=await r.json();
+    if(token!==S.token) return;
+    if(!r.ok || !Array.isArray(d.agents)) throw new Error("Agent 列表读取失败");
+    S.agents=d.agents;
+    S.agentListState="ready";
+  }catch(e){
+    if(token!==S.token) return;
+    S.agentListState="error";  // 保留上次成功列表
+  }
   patchAgentTitles(S.convs);
   renderConvs(); syncAgentHeader(); renderProjSelChip();   // 选择胶囊可能先按项目名画了
   if(typeof updateEmpty==="function" && $("#empty").style.display==="flex") updateEmpty();   // 欢迎屏可能先按默认样子画了

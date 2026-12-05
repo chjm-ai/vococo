@@ -753,25 +753,23 @@ const CONV_SHOW_MAX = 7;   // 每个项目分组默认最多展示的会话数,�
                           //  终态任务只在语音界面顶部状态条满 10 分钟自动隐藏(见 taskBarDoneHidden),
                           //  侧边栏/最近列表全量可见;老任务时间久了自然沉底,不霸占首屏)
 const TAB_PAGE_SIZE = 20;   // 「置顶」「最近」Tab 分页粒度:默认 20 条,点「更多」每次再加 20 条
-// 2026-10-03「定时」Tab 隐藏(主人:基本没用了):定时任务已在各 Agent 面板「定时」页管理。
-// 只是不出 Tab,renderCronTab 等代码留着,恢复只需把 {key:"cron",label:"定时"} 加回来。
-const SIDE_TABS = [{key:"agents",label:"Agent"},{key:"pinned",label:"稍后"},{key:"recent",label:"最近"}];
+const SIDE_TABS = [{key:"agents",label:"Agent"},{key:"cron",label:"定时"},{key:"pinned",label:"稍后"},{key:"recent",label:"最近"}];
 // SSE 已经在有数据变更时主动 push 刷新(见 stream.js loadConvs/loadCronSidebar 调用点),
 // 这里的点击刷新只是断线/后台挂起期间(移动端切后台网络被系统冻结)的兜底,不需要很灵敏,
 // 30s 内重复点击/来回切 Tab 不重新拉取,避免抖动请求。
 const SIDE_TAB_REFRESH_MS = 30000;
-// 「稍后」汇总普通会话、语音和定时任务,刷新时同步三份列表;
-// 「最近」还混了语音任务,一并刷 loadVoiceSidebar();「定时」是 vococo 任务 + 本机系统任务两块。
+// 「稍后」「最近」还混了语音任务；「定时」只同步任务列表和 Agent 归属。
 const SIDE_TAB_REFRESHERS = {
   pinned: () => Promise.all([loadConvs(), loadVoiceSidebar(), loadCronSidebar()]),
   recent: () => Promise.all([loadConvs(), loadVoiceSidebar()]),
-  cron: () => Promise.all([loadCronSidebar(), loadSystemTasks()]),
+  cron: () => Promise.all([loadCronSidebar(), loadAgents()]),
   agents: () => Promise.all([loadConvs(), loadAgents(), loadCronSidebar(), loadVoiceSidebar()]),
 };
 function refreshSideTabIfStale(key){
   const now=Date.now();
   const last=S.tabLastFetch[key]||0;
-  if(now-last < SIDE_TAB_REFRESH_MS) return;
+  const retryCron=key==="cron" && (S.cronListState==="error" || S.agentListState==="error");
+  if(!retryCron && now-last < SIDE_TAB_REFRESH_MS) return;
   S.tabLastFetch[key]=now;
   SIDE_TAB_REFRESHERS[key]?.();
 }
@@ -839,57 +837,51 @@ function renderRecentTab(box, inCall){
     box.append(more);
   }
 }
-// 「定时」Tab:两类任务各自一个可折叠分组:
-// 1) VOCOCO 定时任务:在 vococo 内创建/编辑/启停,有专属会话和运行记录;
-// 2) 本机系统任务:Mac 的 launchd/crontab,只读展示脚本与状态。
-// 默认展开 VOCOCO、收起本机任务;折叠状态记在 localStorage,刷新后保持。
-function buildCronGroupHeader(key, title){
-  const open=!!S.cronGroups[key];
+function buildCronGroupHeader(key, title, count, agent){
+  const storageKey=`vococo_cron_group_${key}`;
+  const open=S.cronGroups.get(key) ?? (localStorage.getItem(storageKey)==="1");
   const h=el("div","projgrp crongrp");
-  h.setAttribute("role","button");
-  h.tabIndex=0;
+  h.dataset.cronGroup=key;
   h.setAttribute("aria-expanded",String(open));
-  const nm=el("span","pgname"); nm.textContent=title; h.append(nm);
-  const caret=el("span","pgcaret chev"+(open?" down":"")); h.append(caret);
-  const toggle=()=>{
-    S.cronGroups[key]=!S.cronGroups[key];
-    localStorage.setItem(`vococo_cron_group_${key}`,S.cronGroups[key]?"1":"0");
+  h.setAttribute("aria-label",`${title}，${count} 项任务`);
+  if(agent){
+    const av=el("span","cron-avatar"); av.innerHTML=avatarSvg(agent.avatar); h.append(av);
+  }
+  const nm=el("span","pgname"); nm.textContent=title; nm.title=title; h.append(nm);
+  const total=el("span","cron-count"); total.textContent=count; h.append(total);
+  h.append(el("span","pgcaret chev"+(open?" down":"")));
+  h.onclick=()=>{
+    S.cronGroups.set(key,!open);
+    try{ localStorage.setItem(storageKey,open?"0":"1"); }catch(e){}
     renderConvs();
   };
-  h.onclick=toggle;
-  h.onkeydown=ev=>{ if(ev.key==="Enter"||ev.key===" "){ ev.preventDefault(); toggle(); } };
+  h.onkeydown=ev=>{ if(ev.key===" " && !ev.repeat){ ev.preventDefault(); h.click(); } };
   return h;
 }
-function renderCronGroupRows(box, rows, key){
-  const shown=S.moreShown.has(key)?rows:rows.slice(0,CONV_SHOW_MAX);
-  for(const r of shown) box.append(r);
-  if(rows.length>shown.length){
-    const more=el("div","conv ingroup convmore");
-    const mct=el("div","ct"); mct.textContent="展开更多"; more.append(mct);
-    more.onclick=()=>{ S.moreShown.add(key); renderConvs(); };
-    box.append(more);
+function renderCronGroup(box, key, title, jobs, agent, awayFromChat){
+  if(!jobs?.length) return;
+  const header=buildCronGroupHeader(key,title,jobs.length,agent);
+  box.append(header);
+  if(header.getAttribute("aria-expanded")==="true"){
+    for(const job of jobs) box.append(buildCronJobRow(job,awayFromChat,true));
   }
 }
-function renderCronTab(box, inCall){
-  const jobs=S.cronJobs||[];
-  const systemTasks=S.systemTasks||[];
-
-  // vococo 自己管理的任务:可编辑、可启停、可进入专属会话查看历史。
-  box.append(buildCronGroupHeader("managed","定时任务"));
-  if(S.cronGroups.managed){
-    if(jobs.length) renderCronGroupRows(box,jobs.map(j=>buildCronJobRow(j, inCall)),"__cron_managed__");
-    else box.append(sideTabEmpty("暂无定时任务"));
-    const add=el("div","projgrp projadd"); add.textContent="＋ 新建定时任务…";
-    add.onclick=()=>openCronModal(null); box.append(add);
+function renderCronTab(box, awayFromChat){
+  if(S.cronListState==="error") box.append(sideTabEmpty("定时任务加载失败，再点「定时」重试"));
+  if(!S.cronJobs.length){
+    if(S.cronListState!=="error") box.append(sideTabEmpty(S.cronListState==="ready"?"暂无定时任务":"加载中…"));
+    return;
   }
-
-  // Mac launchd/crontab 任务:只读查看,增删改仍在系统配置里完成。
-  if(systemTasks.length){
-    box.append(buildCronGroupHeader("system","本机系统任务"));
-    if(S.cronGroups.system){
-      for(const t of systemTasks) box.append(buildSystemTaskRow(t));
-    }
+  const byOwner=new Map(S.agents.map(a=>[a.id,[]])), unassigned=[], unknown=[];
+  for(const job of S.cronJobs){
+    const group=job.agent_id ? byOwner.get(job.agent_id) || unknown : unassigned;
+    group.push(job);
   }
+  for(const a of S.agents) renderCronGroup(box,`agent:${a.id}`,a.name,byOwner.get(a.id),a,awayFromChat);
+  renderCronGroup(box,"unassigned","未归属 Agent",unassigned,null,awayFromChat);
+  const unknownTitle={ready:"找不到 Agent",error:"归属暂不可用",loading:"归属加载中…"}[S.agentListState];
+  renderCronGroup(box,"unknown",unknownTitle,unknown,null,awayFromChat);
+  if(S.agentListState==="error") box.append(sideTabEmpty("Agent 加载失败，再点「定时」重试"));
 }
 // 状态数据立即写入，只将同一帧内的重复列表重绘合并；点击与加载仍可同步渲染。
 let convRenderPending=false;
@@ -920,6 +912,7 @@ function renderConvs(){
   const box=$("#convBody"); box.innerHTML="";
   if(S.sideTab==="pinned") renderPinnedTab(box, awayFromChat);
   else if(S.sideTab==="recent") renderRecentTab(box, awayFromChat);
+  else if(S.sideTab==="cron") renderCronTab(box, awayFromChat);
   else renderAgentsTab(box, awayFromChat);   // 「项目」Tab 2026-09-30 下架,项目都成了 Agent
   window.vococoKeyboard?.restoreSidebar(keyboardFocus);
   // 同步标题栏:loadConvs/loadVoiceSidebar/loadCronSidebar 刷新各自列表后都会调 renderConvs,
@@ -1042,8 +1035,15 @@ async function readCronSidebar(){
   const token=S.token;
   try{
     const r=await api("/cron/sidebar?summary=1"), d=await r.json();
-    if(token===S.token && r.ok && Array.isArray(d.jobs)) S.cronJobs=d.jobs;
-  }catch(e){}  // 请求失败时保留上次成功列表，并由“服务不可达”状态说明
+    if(token!==S.token) return;
+    if(!r.ok || !Array.isArray(d.jobs)) throw new Error("定时任务列表读取失败");
+    S.cronJobs=d.jobs;
+    S.cronListState="ready";
+  }catch(e){
+    if(token!==S.token) return;
+    S.cronListState="error";  // 保留上次列表，下次点 Tab 可立即重试
+    if(S.tabLastFetch) delete S.tabLastFetch.cron;
+  }
   renderConvs();
   syncCronHeader();   // 正开着某条任务会话时,启停开关的状态要跟上最新数据
   syncMoreHeader();   // 搜索先打开任务、列表后到时,收起普通会话的旧菜单
@@ -1083,8 +1083,16 @@ function syncMoreHeader(){
 }
 // 单条定时任务行:点进去看该任务的历次运行记录(它就是一条普通会话);「⋯」跟普通
 // 会话行同一套 openConvMenu,点开是编辑/启停/删除(见 openConvMenu 里的 isCron 分支)
-function buildCronJobRow(j, awayFromChat){
-  const row=el("div","conv ingroup"+(!awayFromChat && j.conv===S.conv?" active":""));
+function compactCronSchedule(desc){
+  const raw=(desc||"").trim();
+  const parts=raw.match(/^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+(\*|[0-7])$/);
+  if(!parts || Number(parts[1])>59 || Number(parts[2])>23) return scheduleText(raw);
+  const [,minute,hour,day]=parts;
+  const frequency=day==="*" ? "每日" : "周"+"日一二三四五六日"[day];
+  return `${frequency} ${hour.padStart(2,"0")}:${minute.padStart(2,"0")}`;
+}
+function buildCronJobRow(j, awayFromChat, showSchedule=false){
+  const row=el("div","conv ingroup"+(showSchedule?" cron-row":"")+(!awayFromChat && j.conv===S.conv?" active":""));
   row.dataset.conv=j.conv;
   const body=el("div","cvbody");
   // 跟普通会话/语音任务行同一套判断:S.live 有值(SSE 收到 start~done 之间的事件)
@@ -1094,12 +1102,19 @@ function buildCronJobRow(j, awayFromChat){
   const ct=el("div","ct"); ct.textContent=j.title||"定时任务";
   if(!j.enabled) ct.style.opacity="0.5";
   body.append(ct);
-  const tm=fmtTime(j.last_ts); if(tm){ const tmEl=el("span","ctime"); tmEl.textContent=tm; body.append(tmEl); }  // 最近一次运行时刻,与普通会话行统一
+  if(showSchedule){
+    ct.title=ct.textContent;
+    if(!j.enabled){ const paused=el("span","cron-paused"); paused.textContent="停用"; body.append(paused); }
+    const plan=el("span","cron-schedule"); plan.textContent=compactCronSchedule(j.schedule_desc);
+    plan.title=plan.textContent; if(plan.textContent) body.append(plan);
+  }else{
+    const tm=fmtTime(j.last_ts); if(tm){ const tmEl=el("span","ctime"); tmEl.textContent=tm; body.append(tmEl); }
+    bindCronDrag(row,j.job_id);
+  }
   const more=el("button","more"); more.textContent="⋯"; more.title="更多";
   more.onclick=ev=>{ev.stopPropagation();openConvMenu(more,j.conv);}; body.append(more);
   row.append(body);
   row.onclick=()=>openConv(j.conv);
-  bindCronDrag(row, j.job_id);
   return row;
 }
 // 定时任务拖拽排序(复用项目拖拽模式:HTML5 DnD,拖起半透明,落地蓝线提示)
@@ -1568,7 +1583,7 @@ function closeConvMenu(){
   const keyboardFocus=convMenuEl?.contains(document.activeElement) ? convMenuBtn?.closest("[data-keyboard-key]")?.dataset.keyboardKey : null;
   if(convMenuBtn){ convMenuBtn.classList.remove("on"); convMenuBtn=null; }
   if(convMenuEl){ convMenuEl.remove(); convMenuEl=null; }
-  if(keyboardFocus) window.vococoKeyboard?.restoreSidebar(keyboardFocus);
+  if(keyboardFocus) window.vococoKeyboard?.restoreSidebar({key:keyboardFocus});
 }
 // 触屏左滑会话行露出归档/删除(iOS 邮件同款手势,比长按更符合触屏习惯)
 const SWIPE_W=108;   // 需与 CSS .cvact 宽度一致(归档+置顶+删除,3个按钮)

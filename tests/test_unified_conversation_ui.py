@@ -329,14 +329,64 @@ def test_agent_row_working_is_avatar_bounce_and_unread_is_static_badge():
     assert ".projgrp.agrow .reviewdot" not in styles
 
 
-def test_cron_tab_hidden_and_recent_rows_carry_agent_avatar():
-    """2026-10-03:侧栏不再出「定时」Tab(存过的选择回落 Agent);「最近」每行挂所属 Agent 头像,
-    在跑时头像动效代替橙色闪点。"""
+def test_cron_tab_groups_all_jobs_by_agent_id_and_remembers_expansion():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时侧栏分组")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
-    tabs = re.search(r"const SIDE_TABS = \[(.*?)\];", sidebar).group(1)
-    assert '"cron"' not in tabs
-    assert 'cron:"agents"' in STATIC_APP_CORE.read_text(encoding="utf-8")
+    assert '{key:"cron",label:"定时"}' in sidebar
+    assert 'else if(S.sideTab==="cron") renderCronTab(' in sidebar
+    assert 'cron:"agents"' not in STATIC_APP_CORE.read_text(encoding="utf-8")
+    script = sidebar[sidebar.index("function buildCronGroupHeader"):sidebar.index("let convRenderPending=")] + """
+const assert=require('node:assert/strict');
+const memo=new Map(), localStorage={getItem:key=>memo.get(key),setItem:(key,value)=>memo.set(key,value)};
+const el=()=>({children:[],attrs:{},dataset:{},append(...items){this.children.push(...items)},
+  setAttribute(key,value){this.attrs[key]=value},getAttribute(key){return this.attrs[key]}});
+const S={agents:[{id:'a',name:'同名'},{id:'b',name:'同名'},{id:'empty',name:'空'}],agentListState:'ready',cronGroups:new Map(),cronListState:'ready',
+  cronJobs:[{id:1,agent_id:'b'},{id:2,agent_id:'a',pinned:true,enabled:false},{id:3},{id:4,agent_id:'gone'}]};
+const avatarSvg=()=>'', buildCronJobRow=(job,away,showSchedule)=>{assert.ok(away && showSchedule);return job;};
+const sideTabEmpty=text=>({text});
+let box; const renderConvs=()=>{box=el();renderCronTab(box,true)};
+renderConvs();
+assert.deepEqual(box.children.map(h=>h.dataset.cronGroup),['agent:a','agent:b','unassigned','unknown']);
+assert.equal(box.children[0].getAttribute('aria-expanded'),'false');
+box.children[0].onclick();
+assert.equal(box.children[1],S.cronJobs[1]);
+assert.equal(box.children[2].getAttribute('aria-expanded'),'false');
+S.cronGroups=new Map(); renderConvs();
+assert.equal(box.children[1],S.cronJobs[1]);
+box.children[0].onclick(); assert.equal(box.children.length,4);
+assert.match(box.children[3].getAttribute('aria-label'),/找不到 Agent/);
+S.agentListState='error'; renderConvs();
+assert.match(box.children[3].getAttribute('aria-label'),/归属暂不可用/);
+assert.match(box.children[4].text,/重试/);
+S.cronJobs=[]; renderConvs(); assert.equal(box.children[0].text,'暂无定时任务');
+S.cronListState='error'; renderConvs(); assert.match(box.children[0].text,/加载失败/);
+"""
+    subprocess.run([node, "-e", script], check=True)
 
+
+def test_cron_tab_compact_schedule_keeps_weekdays_and_special_plans():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时频率格式化")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = sidebar[sidebar.index("function compactCronSchedule"):sidebar.index("function buildCronJobRow")] + """
+const assert=require('node:assert/strict');
+const scheduleText=desc=>desc==='0 * * * *'?'每小时':desc;
+assert.equal(compactCronSchedule('0 8 * * *'),'每日 08:00');
+assert.equal(compactCronSchedule('35 21 * * 5'),'周五 21:35');
+assert.equal(compactCronSchedule('0 9 * * 7'),'周日 09:00');
+assert.equal(compactCronSchedule('0 * * * *'),'每小时');
+assert.equal(compactCronSchedule('每15分钟'),'每15分钟');
+assert.equal(compactCronSchedule('0 9 * * 1-5'),'0 9 * * 1-5');
+assert.equal(compactCronSchedule('0 25 * * *'),'0 25 * * *');
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_recent_rows_carry_agent_avatar():
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     recent = sidebar[sidebar.index("function renderRecentTab"):sidebar.index("function buildCronGroupHeader")]
     assert "buildVoiceTaskRow(t, inCall, true)" in recent and "buildConvRow(c, inCall, true)" in recent
     assert "function convAgentAvatar" in STATIC_AGENTS.read_text(encoding="utf-8")
