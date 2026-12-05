@@ -1469,7 +1469,7 @@ window.vococoKeyboard = (()=>{
   const modal=()=>[...document.querySelectorAll(modalSelector)].filter(visible)
     .sort((a,b)=>(parseInt(getComputedStyle(a).zIndex)||0)-(parseInt(getComputedStyle(b).zIndex)||0)).at(-1);
   const chat=()=>!$("#app").hidden && visible($("#chatMain")) && S.surface==="chat";
-  const rowSelector='.sidetab,.agrow,.conv,.projadd';
+  const rowSelector='.sidetab,.agrow,.crongrp,.conv,.projadd';
   const conversationSteps={ArrowUp:-1,ArrowDown:1,KeyK:-1,KeyJ:1};
   let sidebarKey=null, focusRevision=0, voiceHeld=false;
 
@@ -1478,7 +1478,8 @@ window.vococoKeyboard = (()=>{
   }
   function prepareSidebar(){
     $("#sidebar").querySelectorAll(rowSelector).forEach((node,index)=>{
-      node.dataset.keyboardKey=node.dataset.conv || (node.classList.contains("agrow") ? "agent:"+node.querySelector(".pgname")?.textContent : "item:"+index);
+      node.dataset.keyboardKey=node.dataset.conv || (node.dataset.cronGroup ? "cron:"+node.dataset.cronGroup :
+        node.classList.contains("agrow") ? "agent:"+node.querySelector(".pgname")?.textContent : "item:"+index);
       node.tabIndex=-1;
       if(!node.hasAttribute("role")) node.setAttribute("role","button");
     });
@@ -1494,11 +1495,17 @@ window.vococoKeyboard = (()=>{
   }
   function captureSidebar(){
     const active=document.activeElement;
-    return active.closest?.("#sidebar") ? active.dataset.keyboardKey : null;
+    if(!active.closest?.("#sidebar")) return null;
+    const actionRow=active.matches(".cron-row .more") ? active.closest(".cron-row") : null;
+    return {key:(actionRow||active).dataset.keyboardKey,more:!!actionRow};
   }
-  function restoreSidebar(key){
+  function restoreSidebar(focus){
     prepareSidebar();
-    if(key) focusItem(sidebarItems().find(node=>node.dataset.keyboardKey===key));
+    if(!focus?.key) return;
+    const row=sidebarItems().find(node=>node.dataset.keyboardKey===focus.key);
+    focusItem(row);
+    const more=focus.more && row?.querySelector(".more");
+    if(visible(more)) more.focus({preventScroll:true});
   }
   function focusList(){
     expandSidebarResponsive();

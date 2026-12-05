@@ -379,11 +379,20 @@
   .projgrp .pgmore.on{opacity:1;color:var(--text);background:var(--card)}
   @media(hover:none){ .projgrp .pgadd,.projgrp .pgmore{opacity:.6} }   /* 触屏没 hover:按钮常显,免得点到透明的＋误开新会话 */
   .projgrp.projadd{color:var(--dim2);font-weight:600;margin-top:4px}   /* 黑灰、无分割线、与分组同款行 */
-  /* 「定时」Tab 两类任务的手风琴标题:VOCOCO 可管理任务 + 本机只读任务。 */
-  .crongrp{cursor:pointer;margin-top:8px}
-  .crongrp:first-child{margin-top:2px}
-  .crongrp .pgcaret{margin-right:0;flex-shrink:0}
-  .crongrp:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+  /* 「定时」沿用 Agent 头像和会话行，计划在右侧对齐。 */
+  .crongrp{gap:var(--sp-3);cursor:pointer;font-size:var(--fs-base)}
+  .crongrp .pgname{color:inherit}
+  .crongrp .pgcaret,.cron-avatar{margin-right:0;flex-shrink:0}
+  .cron-avatar{display:flex}
+  .cron-count{margin-left:auto;color:var(--dim2);font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+  .cron-row .cvbody{gap:var(--sp-2)}
+  .cron-paused,.cron-schedule{color:var(--dim2);font-size:var(--fs-sm);white-space:nowrap}
+  .cron-paused{flex-shrink:0}
+  .cron-schedule{flex:0 0 auto;max-width:45%;overflow:hidden;text-overflow:ellipsis;
+    text-align:right;font-variant-numeric:tabular-nums}
+  .conv.cron-row .more{position:static;flex-shrink:0;transform:none}
+  .conv.cron-row .more:focus-visible{opacity:1;pointer-events:auto}
+  @media(hover:none){ .conv.cron-row .more{display:none} }
   /* 项目拖拽排序:可拖起手型,拖起半透明,悬停目标高亮上边框示意插入位置 */
   .projgrp[draggable="true"]{cursor:grab}
   .projgrp.dragging,.conv.dragging{opacity:.4}

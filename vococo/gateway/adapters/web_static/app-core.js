@@ -21,8 +21,8 @@ const S = {
   project: null,        // 「活跃」项目 hash(顶部 ＋新对话 建在此;随打开的会话联动);null=默认项目
   expanded: new Set(),  // 已展开的分组:默认项目用 "__default__",项目用其 hash
   moreShown: new Set(), // 点过「展开更多」的分组(键同 expanded):折叠该组或刷新页面即清空,回到默认 5 条
-  // 侧栏「Agent/定时/置顶/最近」Tab,记住上次选择;「项目」Tab 已下架,存过的旧值落到 Agent
-  sideTab: ({projects:"agents", cron:"agents"})[localStorage.getItem("vococo_sidetab")] || localStorage.getItem("vococo_sidetab") || "agents",
+  // 侧栏 Tab 记住上次选择;已下架的「项目」落到 Agent
+  sideTab: ({projects:"agents"})[localStorage.getItem("vococo_sidetab")] || localStorage.getItem("vococo_sidetab") || "agents",
   recentShowMain: localStorage.getItem("vococo_recent_show_main")==="1",
   tabShown: {pinned: 20, recent: 20},  // 「置顶」「最近」两个 Tab 各自已展示的条数,点「更多」每次 +20
   tabLastFetch: {},     // 侧栏 Tab 各自上次发起刷新请求的时间戳(ms),点击 Tab 时按此节流(见 sidebar.js refreshSideTabIfStale)
@@ -78,10 +78,8 @@ const S = {
   voiceSidebarLoaded: false, // /voice/sidebar 是否已拉过(未拉时侧边栏「语音通话」行显示骨架占位,见 buildVoiceMainRow)
   cronJobs: [],         // /cron/sidebar 拉到的定时任务列表 [{conv,job_id,title,schedule_desc,enabled,last_status,...}]
   cronEditId: null,     // 定时任务表单当前在编辑哪个 job_id;null=新建模式
-  cronGroups: {         // 「定时」Tab 两类任务分组的折叠状态,默认展开 VOCOCO、收起本机任务
-    managed: localStorage.getItem("vococo_cron_group_managed") !== "0",
-    system: localStorage.getItem("vococo_cron_group_system") === "1"
-  },
+  cronListState: "loading", // loading | ready | error
+  cronGroups: new Map(),    // Agent 分组默认收起，各组独立记住展开状态
   systemTasks: [],      // /system/tasks 拉到的本机系统任务列表(launchd/crontab,只读,见 cron/system_tasks.py)
   systemHostname: "",   // /system/tasks 返回的当前机器名,标在「本机系统任务」区块标题上
   swipedConv: null,     // 当前左滑展开的会话 id;renderConvs 重建 DOM 时靠它补回 swiped 状态,
