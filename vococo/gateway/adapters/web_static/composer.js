@@ -1478,7 +1478,7 @@ window.vococoKeyboard = (()=>{
   }
   function prepareSidebar(){
     $("#sidebar").querySelectorAll(rowSelector).forEach((node,index)=>{
-      node.dataset.keyboardKey=node.dataset.conv || (node.dataset.cronGroup ? "cron:"+node.dataset.cronGroup :
+      node.dataset.keyboardKey=node.dataset.conv || node.dataset.sidebarKey || (node.dataset.cronGroup ? "cron:"+node.dataset.cronGroup :
         node.classList.contains("agrow") ? "agent:"+node.querySelector(".pgname")?.textContent : "item:"+index);
       node.tabIndex=-1;
       if(!node.hasAttribute("role")) node.setAttribute("role","button");

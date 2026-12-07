@@ -45,7 +45,7 @@ async function openLibrary(){
   if(S.surface!=="library"){
     saveComposerState(); LIB.returnConv=S.conv; closeCallView();
   }
-  closeWorkbench(); S.surface="library";
+  closeWorkbench(); closeAutomationWorkbench(); S.surface="library";
   $("#chatMain").hidden=true; $("#libraryView").hidden=false;
   navRecord({kind:"library"}); closeSidebar(); renderConvs();
   await loadLibrary();

@@ -2507,9 +2507,15 @@
   #workbenchView .wb-session-link:hover{background:var(--panel2)}
   #workbenchView .wb-new-child{margin:4px 0 0}
 
-  /* Agent 工作台：复用原工作台壳、Agent 控件与现有设计令牌。 */
-  #workbenchView.automation-workbench #wbContent{width:100%;max-width:calc(var(--sp-5)*80);padding:var(--sp-5) calc(var(--sp-5)*2) calc(var(--sp-5)*4)}
-  #workbenchView.automation-workbench .wb-toolbar{padding-top:0;gap:var(--sp-4)}
+  /* 定时总览独立滚动，复用原工作台的标题、Agent 控件和密度。 */
+  #automationView{flex:1;min-width:0;overflow-x:hidden;overflow-y:scroll;scrollbar-gutter:stable;background:var(--bg2)}
+  #automationView[hidden]{display:none}
+  #awbContent{width:100%;max-width:calc(var(--sp-5)*80);margin:0 auto;padding:var(--sp-5) calc(var(--sp-5)*2) calc(var(--sp-5)*4)}
+  #automationView .wb-toolbar{position:sticky;top:0;z-index:8;display:flex;flex-direction:column;align-items:stretch;
+    gap:var(--sp-4);padding:0 0 var(--sp-4);background:var(--bg2);border:0}
+  #automationView .wb-title-row{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-4)}
+  #automationView .wb-title{display:flex;align-items:center;gap:var(--sp-3)}
+  #automationView .wb-title h1{font-size:20px;line-height:1.3;font-weight:700}
   .awb-link{color:var(--dim);font-size:var(--fs-md);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm);white-space:nowrap}
   .awb-link:hover{background:var(--panel2);color:var(--text)}
   .awb-controls{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-4);flex-wrap:wrap}
@@ -2576,7 +2582,7 @@
   .awb-run-tokens,.awb-run-duration{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .awb-run-action{justify-self:end}.awb-token-unit{display:none}
   .awb-empty,.awb-error{font-size:var(--fs-base);color:var(--dim);padding:var(--sp-4) 0;margin:0;overflow-wrap:anywhere}.awb-error{color:var(--err-fg)}
-  .automation-workbench #wbMultiBar,.automation-workbench #wbDock{display:none!important}
+  .awb-job.is-located{background:var(--panel2)}
   .automation-workbench button:focus-visible,.automation-workbench summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   @media(max-width:1040px){
     .automation-workbench{--awb-columns:minmax(0,1fr) calc(var(--sp-5)*6) calc(var(--sp-5)*4) calc(var(--sp-5)*2)}
@@ -2589,8 +2595,9 @@
   }
   @media(max-width:760px){
     /* 安全区放在吸顶栏内部，滚动后仍能避开 PWA 状态栏；内容不重复留白。 */
-    #workbenchView.automation-workbench #wbContent{padding:0 var(--sp-5) calc(var(--sp-5)*4)}
-    #workbenchView.automation-workbench .wb-toolbar{padding-top:calc(var(--sp-4) + env(safe-area-inset-top,0px))}
+    #awbContent{padding:0 var(--sp-5) calc(var(--sp-5)*4)}
+    #automationView .wb-toolbar{padding-top:calc(var(--sp-4) + env(safe-area-inset-top,0px))}
+    #automationView .wb-title h1{font-size:var(--fs-xl)}
     .awb-controls{gap:var(--sp-3)}.awb-search{flex-basis:100%}
     .awb-owner-row{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:var(--sp-2)}.awb-owner-toggle{grid-column:1/-1}
     .awb-recent small{white-space:normal}
