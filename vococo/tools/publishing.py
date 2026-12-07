@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 import fcntl
+from html.parser import HTMLParser
 import os
 import hashlib
 import json
@@ -27,6 +28,10 @@ class ActivationNotStartedError(ValueError):
 
 class ActivationNotStartedCancelledError(asyncio.CancelledError):
     """取消仍需向上传播，只额外标记尚未触碰在线站点。"""
+
+
+class EntryChangedError(ValueError):
+    """审批快照已失效且尚未修改线上站点；可以另起一次审批。"""
 
 
 def _private_path(name: str) -> Path:
@@ -205,8 +210,8 @@ _PUBLIC_EXTENSIONS = {".html", ".css", ".js", ".mjs", ".json", ".svg", ".png", "
                       ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".pdf"}
 
 
-def _public_file(path: Path, remaining: int) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _public_file(path: Path, remaining: int, *, dir_fd: int | None = None) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -247,6 +252,107 @@ def _source_dir(raw: str) -> Path:
     if not path.is_dir() or not (path / "index.html").is_file():
         raise ValueError("静态发布目录必须包含 index.html")
     return path
+
+
+def _read_repository_entry(raw: str) -> bytes:
+    from . import repository_gate
+
+    path = Path(raw)
+    if not path.is_absolute() or path.suffix.lower() not in {'.html', '.htm'}:
+        raise ValueError('entry_file 必须是当前会话工作树内的 HTML 绝对路径')
+    if path.resolve(strict=True) != path:
+        raise ValueError('入口文件不能经过软链接或上级路径')
+    root_name = repository_gate.repository_for_location(raw, '/')
+    if not root_name:
+        raise ValueError('入口文件不在当前会话已准备的工作树内')
+    root = Path(root_name)
+    relative = path.relative_to(root)
+    if any(part.startswith('.') or part.lower() in _DENIED_NAMES for part in relative.parts):
+        raise ValueError('不能从仓库私有路径打包发布')
+    # 先打开工作树并保留目录描述符；校验和读取之间不重新解析入口路径。
+    with ExitStack() as stack:
+        checkout = _open_publish_directory(stack, root.parts)
+        if not repository_gate.is_prepared_write(danger.repository_session_key(), raw, None):
+            raise ValueError('入口文件不在当前会话已准备的工作树内')
+        parent = _open_publish_directory(stack, relative.parts[:-1], checkout)
+        content = _public_file(Path(path.name), _MAX_BYTES, dir_fd=parent)
+        if not os.path.samestat(os.fstat(checkout), root.stat(follow_symlinks=False)):
+            raise ValueError('工作树在打包期间发生变化，请重新检查')
+        return content
+
+
+def _open_publish_directory(stack: ExitStack, parts: tuple[str, ...], parent: int | None = None) -> int | None:
+    for part in parts:
+        parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, parent)
+    return parent
+
+
+class _StandaloneHTML(HTMLParser):
+    _ASSET_LINKS = {'stylesheet', 'icon', 'apple-touch-icon', 'manifest', 'preload', 'modulepreload', 'prefetch'}
+    _CSS_ASSETS = re.compile(r'''@import\s+['"]([^'"]+)|url\(\s*['"]?([^)'"\s]+)''', re.I)
+    _ERROR = '单文件 HTML 引用了外部资源；请内联资源或使用 source_dir 发布完整产物'
+
+    def __init__(self):
+        super().__init__()
+        self.style = False
+
+    def _check(self, value):
+        if (address := (value or '').strip()) and not address.lower().startswith(('data:', '#')):
+            raise ValueError(self._ERROR)
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        for name in ('src', 'poster', 'background'):
+            self._check(data.get(name))
+        if data.get('srcset') or (tag == 'base' and data.get('href')):
+            raise ValueError(self._ERROR)
+        if tag in {'image', 'use'} or (tag == 'link' and self._ASSET_LINKS.intersection((data.get('rel') or '').lower().split())):
+            self._check(data.get('href') or data.get('xlink:href'))
+        if tag == 'object':
+            self._check(data.get('data'))
+        self._check_css(data.get('style') or '')
+        self.style |= tag == 'style'
+
+    def handle_endtag(self, tag):
+        if tag == 'style':
+            self.style = False
+
+    def handle_data(self, data):
+        if self.style:
+            self._check_css(data)
+
+    def _check_css(self, css):
+        for imported, url in self._CSS_ASSETS.findall(css):
+            self._check(imported or url)
+
+
+def _validate_single_html(content: bytes):
+    if _SECRET_CONTENT.search(content):
+        raise ValueError('入口文件包含疑似凭据')
+    parser = _StandaloneHTML()
+    parser.feed(content.decode('utf-8-sig'))
+    parser.close()
+
+
+@asynccontextmanager
+async def _publication_input(args: dict):
+    if ('entry_file' in args) == ('source_dir' in args):
+        raise ValueError('必须且只能指定 entry_file 或 source_dir')
+    if 'source_dir' in args:
+        source = _source_dir(args['source_dir'])
+        yield source, str(source)
+        return
+    entry = args['entry_file']
+    try:
+        content = await asyncio.to_thread(_read_repository_entry, entry)
+        _validate_single_html(content)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'发布打包失败：{exc}') from exc
+    with tempfile.TemporaryDirectory(prefix='entry-', dir=_private_path('publish_inputs')) as work:
+        source = Path(work)
+        (source / 'index.html').write_bytes(content)
+        yield source, f'{entry} → index.html'
 
 
 def _check_existing(destination: Path, manifest_file: Path) -> None:
@@ -351,7 +457,11 @@ async def publish(args: dict) -> dict:
         raise ValueError("当前仅可靠支持 static；Node/Python 的端口和激活契约尚未接入")
     if target == "site":
         raise ValueError("未支持 site：现有脚本会清理旧 release，且缺少在线目录未登记改动保护；不会切换部署系统")
-    source = _source_dir(args.get("source_dir", ""))
+    async with _publication_input(args) as (source, origin):
+        return await _publish_snapshot(args, target, slug, source, origin)
+
+
+async def _publish_snapshot(args: dict, target: str, slug: str, source: Path, origin: str) -> dict:
     approved_manifest = _manifest(source)
     if source == config.PUBLISHED_DIR.resolve() or source.is_relative_to(config.PUBLISHED_DIR.resolve()):
         raise ValueError("source_dir 不能位于发布目录内")
@@ -363,13 +473,17 @@ async def publish(args: dict) -> dict:
                             config.DATA_DIR / 'publish_manifests' / f'{slug}.json')
     channel = (f"{deployment['ssh_host']} SSH + rsync 上传 + {deployment['deploy_root']}/deploy.sh；公开地址 {deployment['public_origin']}/"
                if target == "kimmy" else "本机 /pub/（不要求登录，绑定外网或隧道时可公开访问）")
-    detail = f"目标 {target}；站点 {slug}；来源 {source}；{channel}；先备份，拒绝覆盖未登记/未提交改动"
-    scope = [target, slug, str(source), approved_manifest, deployment, args.get('title')]
+    detail = f"目标 {target}；站点 {slug}；来源 {origin}；{channel}；先备份，拒绝覆盖未登记/未提交改动"
+    scope = [target, slug, origin, approved_manifest, deployment, args.get('title')]
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     detail += f"；发布快照 {digest}"
     if not await danger.require_approval(danger.PUBLISH_REASON, detail):
         return {"activation": "denied", "error": "发布未获批准，未改动站点"}
     async with _site_lock(target, slug):
+        if entry := args.get('entry_file'):
+            current = await asyncio.to_thread(_read_repository_entry, entry)
+            if hashlib.sha256(current).hexdigest() != approved_manifest['index.html']:
+                raise EntryChangedError('入口文件在审批期间发生改动，请按新版重新发起发布审批')
         previous = publication_state(f'publish:{target}:{slug}')
         if previous and previous.get('status') == 'publishing':
             previous = previous.get('previous')

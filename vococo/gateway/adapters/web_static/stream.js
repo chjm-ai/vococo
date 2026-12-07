@@ -967,7 +967,9 @@ function handleEvent(e){
   if(e.type==="done"||e.type==="message"){
     // 未读标记要在 delete S.live 触发的这次重绘【之前】就位,否则会先渲一帧"没有点"
     // 再渲一帧"灰点冒出来",看着像跳动;这里把橙点摘掉和灰点挂上做成同一次渲染。
-    if(e.conv===S.conv){
+    const cronJobId=e.job_id || findConv(e.conv)?.job_id;
+    // 定时总览保留上一条 S.conv，但没有显示它的消息，不能自动标为已读。
+    if(e.conv===S.conv && (S.surface==="chat" || !cronJobId)){
       setSidebarReview(e.conv,false);
       delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
       // 这一轮可能改了代码:顶栏 Git 状态原先只在切会话时拉一次,任务跑完不会自动
@@ -984,6 +986,8 @@ function handleEvent(e){
       // 后台任务行来自 /voice/sidebar(非 /conversations),done 后刷新 task_status
       refreshEventSidebar(e);
     }
+    // 脚本只推送结果时没有 start，实时运行状态没变也要更新角标。
+    if(cronJobId) scheduleConvsRender();
   }
 
   if(e.conv!==S.conv){ // 别的会话在后台的事件 → 不打断当前视图(已缓冲,圆点已更新)

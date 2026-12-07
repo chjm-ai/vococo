@@ -123,6 +123,95 @@ async def test_publish_only_accepts_turn_workspace_and_keeps_actual_approval(iso
 
 
 @pytest.mark.anyio
+async def test_two_releases_read_current_session_checkout_without_shell_packaging(isolated, monkeypatch):
+    import subprocess
+    from vococo import config
+    from vococo.core import business_repositories
+    from vococo.gateway import settings_store
+    from vococo.gateway.adapters.web import WebAdapter
+    from vococo.memory import session_store
+    from vococo.tools import website_preview
+
+    source = isolated / 'repo'
+    source.mkdir()
+    for args in (('init', '-b', 'main'), ('-c', 'user.name=Tests', '-c', 'user.email=test@example.invalid',
+                                         'commit', '--allow-empty', '-m', '初始')):
+        subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True)
+    owner = agents.create('发布测试')
+    key, other = config.new_session_key(), config.new_session_key()
+    for session in (key, other):
+        session_store.bind_session(session, agent_id=owner['id'])
+    binding = business_repositories.prepare_for_session(key, str(source), 'approved')
+    entry = binding.checkout / 'demo.html'
+    work = isolated / 'handoff'
+    work.mkdir()
+    approvals = []
+
+    async def approve(reason, detail):
+        assert reason == danger.PUBLISH_REASON
+        approvals.append(detail)
+        if len(approvals) == 3:
+            entry.write_text('<h1>审批期间改成新版</h1>')
+        return True
+
+    async def cover(*args):
+        return {'cover_status': 'pending'}
+
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    monkeypatch.setattr(settings_store, 'vococo_enabled', lambda: True)
+    monkeypatch.setattr(website_preview, 'generate_cover', cover)
+    monkeypatch.setattr(config, 'PUBLISHED_DIR', isolated / 'published')
+    app = web.Application()
+    app.router.add_route('*', agy_tools.PATH, agy_tools.handle)
+    app.router.add_get('/pub/{path:.*}', WebAdapter()._handle_publish)
+    args = {'target': 'local', 'slug': 'test-demo', 'type': 'static', 'title': '示例', 'entry_file': str(entry)}
+
+    async def run_turn(client, session, turn, params, *, retry=False):
+        context = clarify.set_current(session, SimpleNamespace(platform='web'), session, turn)
+        try:
+            async with agy_tools.mount(session, turn, str(work)) as server:
+                headers = {item['name']: item['value'] for item in server['headers']}
+
+                async def publish():
+                    response = await client.post(agy_tools.PATH, headers=headers, json={
+                        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                            'name': 'publish_website', 'arguments': params,
+                        },
+                    })
+                    return (await response.json())['result']
+
+                result = await publish()
+                if retry:
+                    assert result['isError'] and '审批期间发生改动' in result['content'][0]['text']
+                    assert await (await client.get('/pub/test-demo/')).text() == '<h1>第二版</h1>'
+                    return await publish()
+                return result
+        finally:
+            clarify.reset_current(context)
+
+    async with TestClient(TestServer(app)) as client:
+        for turn, body in enumerate(('<h1>第一版</h1>', '<h1>第二版</h1>'), 1):
+            entry.write_text(body)
+            assert not (result := await run_turn(client, key, turn, args))['isError'], result
+            response = await client.get('/pub/test-demo/')
+            assert response.status == 200 and await response.text() == body
+        entry.write_text('<h1>待审批</h1>')
+        assert not (await run_turn(client, key, 3, args, retry=True))['isError']
+        assert await (await client.get('/pub/test-demo/')).text() == '<h1>审批期间改成新版</h1>'
+        assert (await run_turn(client, other, 4, args))['isError']
+        linked = binding.checkout / 'linked.html'
+        linked.symlink_to(entry)
+        assert (await run_turn(client, key, 5, {**args, 'entry_file': str(linked)}))['isError']
+        assert (await run_turn(client, key, 6, {**args, 'source_dir': ''}))['isError']
+        entry.write_text('<script src="app.js"></script>')
+        missing = await run_turn(client, key, 7, args)
+        assert missing['isError'] and '外部资源' in missing['content'][0]['text']
+    assert len(approvals) == len(set(approvals)) == 4
+    assert all(f'{entry} → index.html' in detail for detail in approvals)
+    assert not list(work.iterdir())
+
+
+@pytest.mark.anyio
 async def test_library_search_declares_only_nonempty_kinds_and_allows_omission(isolated, monkeypatch):
     monkeypatch.setattr(agents, "runtime_for_session", lambda _: {})
     app = web.Application()

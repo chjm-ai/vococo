@@ -2138,23 +2138,28 @@ async def collect_library_item(args: dict) -> dict:
     "业务仓库既有部署脚本、CI/CD 不受本工具限制，沿用仓库流程及原有审批。"
     "只有本工具管理的临时作品禁止手写 rsync/SSH 绕过发布审批及登记。"
     "target 白名单 local/kimmy/site；支持 local/kimmy static，site及后端类型明确未支持。"
-    "source_dir 是含 index.html 的干净静态目录绝对路径。先在本地完成构建和验收；用户明确要求发布且范围清楚时，"
-    "直接调用本工具完成唯一一次发布审批，不先用 ask_user/request_decision 重问。已登录网页在唯一发布选项待答时可直接回复「发布」，"
+    "单文件 Demo 优先传 entry_file：当前会话已准备工作树中自包含 HTML 的绝对路径，工具自动打包为 index.html，不要手动复制。"
+    "多文件静态产物传 source_dir：含 index.html 的干净静态目录绝对路径。两者只传一个。"
+    "先完成本地构建和验收；用户明确要求发布且范围清楚时，直接调用本工具走正式审批，不先用 ask_user/request_decision 重问。"
+    "已登录网页在唯一发布选项待答时可直接回复「发布」，"
     "也可在该轮超时后30分钟内补答一次，无需再点卡。补答只批准原站点和原文件；拒绝覆盖未登记改动。"
     "local不是私密空间：/pub/无需登录，绑定外网或有隧道时可能公开访问。"
     "Kimmy复用原deploy.sh，检查远端git/内容变更并备份后发布；回执区分激活与HTTP验活。"
     "收录失败用 collect_library_item 补记账，激活unknown不能盲目重新发布。",
     {"type": "object", "properties": {
         "target": {"type": "string", "enum": ["local", "kimmy", "site"]},
-        "slug": {"type": "string"}, "source_dir": {"type": "string"}, "title": {"type": "string"},
-        "type": {"type": "string", "enum": ["static", "node", "python"]}},
-     "required": ["target", "slug", "source_dir", "title", "type"]},
+        "slug": {"type": "string"}, "source_dir": {"type": "string"}, "entry_file": {"type": "string"},
+        "title": {"type": "string"}, "type": {"type": "string", "enum": ["static", "node", "python"]}},
+     "required": ["target", "slug", "title", "type"]},
 )
 async def publish_website(args: dict) -> dict:
     from . import publishing
 
     try:
         published = await publishing.publish(args)
+    except publishing.EntryChangedError as exc:
+        return {**_ok(f"发布未完成：{exc}"), "isError": True,
+                "structuredContent": {"publication_snapshot_changed": True}}
     except Exception as exc:
         return _ok(f"发布未完成：{exc}") | {"isError": True}
     if published["activation"] != "succeeded":
@@ -2185,7 +2190,9 @@ async def publish_website(args: dict) -> dict:
             cover = {"cover_status": "pending", "cover_error": str(exc),
                      "cover_retry": {"id": receipt["library_id"]}}
     verification = published["metadata"]["http_verification"]
-    status = "HTTP 验活通过。" if verification == "verified" else "访问待验证；激活成功不等于公网可访问。"
+    status = "HTTP 验活通过，线上入口内容与发布快照一致。" if verification == "verified" else "访问待验证；激活成功不等于公网可访问。"
+    if published["metadata"].get("http_content_matches") is False:
+        status = "公网入口返回的内容与本版发布快照不一致，更新待验证；不要直接重发。"
     cover_text = "封面已更新。" if cover["cover_status"] == "ready" else "封面待生成；不会重新发布。"
     return _library_result(f"站点已激活；{status}{cover_text}", {**published, **receipt, **cover})
 

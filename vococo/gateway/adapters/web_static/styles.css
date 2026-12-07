@@ -382,9 +382,8 @@
   /* 「定时」沿用 Agent 头像和会话行，计划在右侧对齐。 */
   .crongrp{gap:var(--sp-3);cursor:pointer;font-size:var(--fs-base)}
   .crongrp .pgname{color:inherit}
-  .crongrp .pgcaret,.cron-avatar{margin-right:0;flex-shrink:0}
-  .cron-avatar{display:flex}
-  .cron-count{margin-left:auto;color:var(--dim2);font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+  .crongrp .pgcaret{margin:0 0 0 auto;flex-shrink:0}
+  .cron-avatar{position:relative;display:flex;flex:0 0 auto;min-width:var(--sp-5);min-height:var(--sp-5)}
   .cron-row .cvbody{gap:var(--sp-2)}
   .cron-paused,.cron-schedule{color:var(--dim2);font-size:var(--fs-sm);white-space:nowrap}
   .cron-paused{flex-shrink:0}
@@ -1937,9 +1936,10 @@
   :is(.projgrp.agrow,.conv) .agbub i:nth-child(3){animation-delay:.3s}
   @keyframes agdot{0%,60%,100%{opacity:.45}30%{opacity:1}}
   .projgrp.agrow .agavwrap:has(.agbadge) .agbub{display:none}
-  .projgrp.agrow .agbadge{position:absolute;top:-7px;right:-9px;min-width:14px;height:14px;padding:0 var(--sp-1);border-radius:var(--r-pill);
+  .projgrp:is(.agrow,.crongrp) .agbadge{position:absolute;top:-7px;right:-9px;min-width:14px;height:14px;padding:0 var(--sp-1);border-radius:var(--r-pill);
     background:var(--err);color:var(--on-accent);font-size:var(--fs-sm);font-weight:700;line-height:14px;text-align:center;
     box-shadow:0 0 0 2px var(--bg2);pointer-events:none}   /* 描一圈侧栏底色,和头像边缘分开 */
+  .projgrp.crongrp .agbadge{right:calc(100% - var(--sp-2))}
   .projgrp.agrow{gap:var(--sp-3);font-size:var(--fs-base);font-weight:500;color:var(--dim);margin-top:1px}
   .projgrp.agrow.active{background:var(--panel2);color:var(--text)}
   .projgrp.agrow .pgname{color:inherit}

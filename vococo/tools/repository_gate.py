@@ -126,7 +126,14 @@ def _shell_targets(words: list[str], base: Path):
             yield from (str(dest / Path(src).name) for src in args[:-1])
 
 
-def _command_reason(words: list[str], base: Path, key: str, *, native: bool = False) -> str | None:
+def _native_publish_entry(target: Path, workspace: str | None) -> bool:
+    if not workspace or not target.is_relative_to(root := Path(workspace).resolve()):
+        return False
+    parts = target.relative_to(root).parts
+    return len(parts) > 1 and parts[0].startswith('publish-') and target.name == 'index.html'
+
+
+def _command_reason(words: list[str], base: Path, key: str, *, native_workspace: str | None = None) -> str | None:
     name = os.path.basename(words[0])
     args = _operands(words)
     if name == 'git' and 'clone' in args:
@@ -150,12 +157,14 @@ def _command_reason(words: list[str], base: Path, key: str, *, native: bool = Fa
         app_html = target.suffix.lower() in ('.html', '.htm') and (
             _application_html(target, {}) or any('<script' in w.lower() for w in words))
         if (_source(Path(raw)) or _source(target) or app_html
-                or (native and _git_root(target) is not None)) and not _prepared(key, target):
+                or (native_workspace and _git_root(target) is not None)) and not _prepared(key, target):
+            if _native_publish_entry(target, native_workspace):
+                return '发布打包失败：不要手动覆盖发布入口；请将已准备工作树里的单文件 HTML 作为 publish_website 的 entry_file。'
             return f'仓库写入门槛：{target}。' + _GUIDANCE
     return None
 
 
-def _shell_reason(command: str, cwd: str | None, key: str, *, native: bool = False) -> str | None:
+def _shell_reason(command: str, cwd: str | None, key: str, *, native_workspace: str | None = None) -> str | None:
     from .danger import _strip_inert_text, _unwrap_command
 
     if not (_SHELL_WRITERS.search(command) or _INLINE_WRITES.search(command)):
@@ -170,7 +179,7 @@ def _shell_reason(command: str, cwd: str | None, key: str, *, native: bool = Fal
             words = _unwrap_command(stage) or stage
             if os.path.basename(words[0]) == 'cd' and len(words) >= 2:
                 base = _literal(base, words[-1])
-            elif blocked := _command_reason(words, base, key, native=native):
+            elif blocked := _command_reason(words, base, key, native_workspace=native_workspace):
                 return blocked
     except ValueError:
         # 无法解释的引号不能作为已核实写入目标；普通只读 heredoc 仍可运行。
@@ -221,7 +230,7 @@ def _native_html_delivery(raw: str, target: Path, cwd: str | None, workspace: st
 def reason(tool: str, args: dict, cwd: str | None, key: str,
            *, native_workspace: str | None = None) -> str | None:
     if tool == 'Bash':
-        return _shell_reason(args.get('command') or '', cwd, key, native=bool(native_workspace))
+        return _shell_reason(args.get('command') or '', cwd, key, native_workspace=native_workspace)
     raw = args.get('file_path') or args.get('notebook_path')
     if not raw:
         return None

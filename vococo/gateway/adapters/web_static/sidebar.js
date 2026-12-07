@@ -355,7 +355,8 @@ function sidebarListRow(conv){
 function setSidebarReview(conv,value){
   const row=findConv(conv), changes=S.sidebarReviews||=new Map();
   const before=!!row?.pending_review;
-  changes.set(conv,{at:nextSidebarRevision(),value});
+  const change={at:nextSidebarRevision(),value};
+  changes.set(conv,change);
   S.pendingReview[conv]=value;
   if(row){
     // 搜索结果没有快照计数字段；保留第一次点击前的基线供即时扣减。
@@ -363,20 +364,27 @@ function setSidebarReview(conv,value){
     row.badge_unread ??= before && !row.archived;
     row.pending_review=value;
   }
+  return change;
 }
 function markOpenedSidebarRead(conv){
   // 先用打开前的行扣掉未读，页外搜索命中再按实际来源校准，不把它塞进可见分页。
   const row=findConv(conv), outside=!!row && !sidebarListRow(conv);
-  setSidebarReview(conv,false);
+  const change=setSidebarReview(conv,false);
+  change.awaitingRead=!!row?.job_id;
   api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv})})
-    .then(()=>{ if(outside) return refreshEventSidebar(row); }).catch(()=>{});
+    .then(r=>{
+      // 写成功前发出的定时快照可能还带旧角标，即使在写成功后才返回也不能覆盖。
+      if(r.ok && change.awaitingRead) change.at=nextSidebarRevision();
+      change.awaitingRead=false;
+      if(outside) return refreshEventSidebar(row);
+    }).catch(()=>{}).finally(()=>{ change.awaitingRead=false; });
 }
 function applySidebarReviews(rows,startedAt){
   for(const row of rows){
     const change=S.sidebarReviews?.get(row.conv);
     if(!change) continue;
     row.sidebarPending ??= !!row.pending_review;
-    row.pending_review=change.at>startedAt ? change.value : row.sidebarPending;
+    row.pending_review=change.awaitingRead || change.at>startedAt ? change.value : row.sidebarPending;
     S.pendingReview[row.conv]=row.pending_review;
   }
 }
@@ -845,18 +853,22 @@ function renderRecentTab(box, inCall){
     box.append(more);
   }
 }
-function buildCronGroupHeader(key, title, count, agent){
+function cronJobUnread(job){ return S.pendingReview[job.conv] ?? !!job.pending_review; }
+function buildCronGroupHeader(key, title, unread, agent){
   const storageKey=`vococo_cron_group_${key}`;
   const open=S.cronGroups.get(key) ?? (localStorage.getItem(storageKey)==="1");
   const h=el("div","projgrp crongrp");
   h.dataset.cronGroup=key;
   h.setAttribute("aria-expanded",String(open));
-  h.setAttribute("aria-label",`${title}，${count} 项任务`);
-  if(agent){
-    const av=el("span","cron-avatar"); av.innerHTML=avatarSvg(agent.avatar); h.append(av);
+  h.setAttribute("aria-label",unread ? `${title}，${unread} 项任务有未读结果` : title);
+  const av=el("span","cron-avatar");
+  if(agent) av.innerHTML=avatarSvg(agent.avatar);
+  if(unread){
+    const badge=el("span","agbadge"); badge.textContent=unread>9 ? "9+" : String(unread);
+    badge.title=`${unread} 项任务有未读结果`; badge.setAttribute("aria-hidden","true"); av.append(badge);
   }
+  h.append(av);
   const nm=el("span","pgname"); nm.textContent=title; nm.title=title; h.append(nm);
-  const total=el("span","cron-count"); total.textContent=count; h.append(total);
   h.append(el("span","pgcaret chev"+(open?" down":"")));
   h.onclick=()=>{
     S.cronGroups.set(key,!open);
@@ -868,7 +880,7 @@ function buildCronGroupHeader(key, title, count, agent){
 }
 function renderCronGroup(box, key, title, jobs, agent, awayFromChat){
   if(!jobs?.length) return;
-  const header=buildCronGroupHeader(key,title,jobs.length,agent);
+  const header=buildCronGroupHeader(key,title,jobs.filter(cronJobUnread).length,agent);
   box.append(header);
   if(header.getAttribute("aria-expanded")==="true"){
     for(const job of jobs) box.append(buildCronJobRow(job,awayFromChat,true));
@@ -1041,11 +1053,12 @@ async function loadCronSidebar(dirty=false){
   return read;
 }
 async function readCronSidebar(){
-  const token=S.token;
+  const token=S.token, startedAt=S.sidebarRevision||0;
   try{
     const r=await api("/cron/sidebar?summary=1"), d=await r.json();
     if(token!==S.token) return;
     if(!r.ok || !Array.isArray(d.jobs)) throw new Error("定时任务列表读取失败");
+    applySidebarReviews(d.jobs,startedAt);
     S.cronJobs=d.jobs;
     S.cronListState="ready";
   }catch(e){
@@ -1107,7 +1120,7 @@ function buildCronJobRow(j, awayFromChat, showSchedule=false){
   // 跟普通会话/语音任务行同一套判断:S.live 有值(SSE 收到 start~done 之间的事件)
   // 才闪烁,没有则退回未读灰点——之前这里漏了这个分支,定时任务运行中永远不闪。
   if(S.live[j.conv]){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
-  else if(j.pending_review || S.pendingReview[j.conv]) { const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
+  else if(cronJobUnread(j)) { const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
   const ct=el("div","ct"); ct.textContent=j.title||"定时任务";
   if(!j.enabled) ct.style.opacity="0.5";
   body.append(ct);
