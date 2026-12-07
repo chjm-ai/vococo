@@ -423,6 +423,27 @@ const oldRows=()=>[{conv:'job',job_id:'j',pending_review:true}];
     subprocess.run([node, "-e", script], check=True)
 
 
+def test_cron_row_shows_muted_bell_before_title_instead_of_status_dots():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时任务行渲染")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = sidebar[sidebar.index("function buildCronJobRow("):sidebar.index("function bindCronDrag(")] + """
+const assert=require('node:assert/strict');
+const S={live:{job:true}}, ic=key=>key, cronJobUnread=()=>true, compactCronSchedule=()=>'';
+const el=(_tag,cls)=>({cls,dataset:{},style:{},children:[],append(n){this.children.push(n);},setAttribute(k,v){this[k]=v;}});
+const render=(reminders_enabled)=>buildCronJobRow({conv:'job',title:'巡检',enabled:true,reminders_enabled},true,true).children[0].children;
+const muted=render(false);
+assert.deepEqual(muted.map(n=>n.cls),['cron-muted-icon','ct','more']);
+assert.equal(muted[0].innerHTML,'bellOff');
+assert.equal(muted[0]['aria-label'],'已关闭提醒');
+assert.equal(render(true)[0].cls,'livedot');
+S.live={};
+assert.equal(render(undefined)[0].cls,'reviewdot');
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
 def test_cron_tab_compact_schedule_keeps_weekdays_and_special_plans():
     node = shutil.which("node")
     if not node:
