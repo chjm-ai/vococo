@@ -21,8 +21,8 @@ description: >-
 
 ## 操作顺序
 
-1. 先完成页面，准备只包含公开静态产物的目录，根目录须有 `index.html`。
-   不要传整个仓库、家目录、软链接、`.git`、`.env`、依赖目录或任何私密文件。
+1. 已在当前会话工作树中完成的自包含单文件 HTML：把该文件的绝对路径作为 `entry_file`，由发布工具生成 `index.html`。复用已确认的仓库，不要手动复制发布目录或重复询问路径。
+   其他静态产物用 `source_dir` 指定带 `index.html` 的干净目录。只传一个来源；不要传整个仓库、家目录、软链接、`.git`、`.env`、依赖目录或任何私密文件。
 2. 用户明确发布目标；不要把“公网发布”擅自降为本地发布。
 3. 调用 `mcp__vococo__publish_website`，示例参数：
 
@@ -37,8 +37,8 @@ description: >-
 ```
 
 4. 工具会先走内置危险审批，再激活站点并自动登记作品库。不需要再调用独立收藏步骤。
-5. 按回执回复：`activation=succeeded` 表示部署激活，`http_verification=verified` 才表示 HTTP 200 验活。
-   `kimmy` 发布到实例配置 `publishing.kimmy.public_origin` 下的 `/<slug>/`，验活超时/非200表示“已部署、访问待验证”，不要重新部署。
+5. 按回执回复：`activation=succeeded` 表示部署激活，`http_verification=verified` 表示 HTTP 200 且公网入口与本版 `index.html` 一致。
+   `kimmy` 发布到实例配置 `publishing.kimmy.public_origin` 下的 `/<slug>/`，超时、非 200 或入口不一致都表示“已部署、线上版本待验证”，不要直接重发。
    `local` 返回回环 URL，仅表示本机文件激活、未验活；`/pub/` 本身不要求登录，若绑定外网或有公网隧道，
    站点可能已对外公开。`local` 不是私密空间，也不可擅自用来替代用户要求的公网发布。
 
