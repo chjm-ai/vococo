@@ -62,7 +62,7 @@ def _conn():
         c.executescript(_SCHEMA)
         cols = {r[1] for r in c.execute("PRAGMA table_info(notices)")}
         for name, kind in (("source_turn_id", "INTEGER"), ("operation_key", "TEXT"),
-                           ("resume_model", "TEXT"), ("resume_sdk", "TEXT")):
+                           ("resume_model", "TEXT"), ("resume_sdk", "TEXT"), ("source_session_key", "TEXT")):
             if name not in cols:
                 c.execute(f"ALTER TABLE notices ADD COLUMN {name} {kind}")
         _ready_for = c
@@ -102,6 +102,7 @@ def add(
     detail: str = "", tool: str = "", rule: tuple[str, str, str] | None = None,
     source_turn_id: int | None = None, operation_key: str | None = None,
     resume_model: str | None = None, resume_sdk: str | None = None,
+    source_session_key: str | None = None,
 ) -> str:
     """登记一条通知。直接以 expired 登记的(后台免打扰/无通道)按 会话+原因+详情 去重。"""
     c = _conn()
@@ -118,12 +119,12 @@ def add(
     nid = uuid.uuid4().hex[:10]
     now = time.time()
     c.execute(
-        f"INSERT INTO notices({_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        f"INSERT INTO notices({_COLS},source_session_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             nid, now, now, session_key, kind, prompt[:2000], encoded_options,
             clarify_id, status, None, reason, detail[:500], tool,
             rule[0] if rule else None, rule[1] if rule else None, rule[2] if rule else None,
-            source_turn_id, operation_key, resume_model, resume_sdk,
+            source_turn_id, operation_key, resume_model, resume_sdk, source_session_key,
         ),
     )
     c.commit()
@@ -145,7 +146,8 @@ def _adopt_legacy_decision(c, session_key: str, reason: str, prompt: str, option
     return item if cur.rowcount else None
 
 
-def put_decision(session_key: str, topic: str, prompt: str, options: list[str], *, change: str = "") -> tuple[str, str]:
+def put_decision(session_key: str, topic: str, prompt: str, options: list[str], *,
+                 change: str = "", source_session_key: str | None = None) -> tuple[str, str]:
     """同一 Agent 的同一议题只保留一张待答卡；不改旧卡的选项含义。"""
     c = _conn()
     reason = "decision:" + topic
@@ -172,7 +174,7 @@ def put_decision(session_key: str, topic: str, prompt: str, options: list[str], 
             if not set_status(nid, "dismissed", "选项已过时，由同议题的新卡替代", expected="expired"):
                 return nid, "busy"
     return add(session_key=session_key, kind="decision", prompt=prompt, options=options,
-               status="expired", reason=reason, detail=prompt), "notify"
+               status="expired", reason=reason, detail=prompt, source_session_key=source_session_key), "notify"
 
 
 def get(nid: str) -> dict | None:
@@ -232,10 +234,12 @@ def list_open(limit: int = 100) -> list[dict]:
     return [_row(r) for r in rows]
 
 
-def count_open_since(ts: float) -> int:
-    return _conn().execute(
-        f"SELECT COUNT(*) FROM notices WHERE status IN ({_OPEN_SQL}) AND ts >= ?", (ts,)
-    ).fetchone()[0]
+def count_open_since(ts: float, *, exclude_sessions: set[str] | None = None) -> int:
+    rows = _conn().execute(
+        f"SELECT COALESCE(source_session_key,session_key),COUNT(*) FROM notices "
+        f"WHERE status IN ({_OPEN_SQL}) AND ts >= ? GROUP BY 1", (ts,)
+    )
+    return sum(count for key, count in rows if not exclude_sessions or key not in exclude_sessions)
 
 
 def expire_all_pending() -> int:

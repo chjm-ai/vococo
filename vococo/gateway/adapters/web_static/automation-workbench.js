@@ -318,6 +318,7 @@ async function awbManage(btn,id){
       const conv=S.cronJobs?.find(r=>r.job_id===id)?.conv || job.conv || (await sidebarRow()).conv;
       if(awbVisible() && request===AWB.sourceRequest && conv) await openConv(conv);
     })},{label:"编辑 / 重命名",run:perform(async()=>{const row=await forEditor(); if(awbVisible()) await openCronModal(row);})},
+      ...(typeof job.reminders_enabled==="boolean" && $("#cronRemindersDialog") ? [{icon:"bell",label:"提醒设置",run:()=>openCronReminders({...j,reminders_enabled:job.reminders_enabled})}] : []),
       {label:j.enabled?"停用":"启用",run:perform(()=>toggleCronJob(id,!j.enabled))},
       {label:"试跑",run:perform(async()=>{if(confirm("立即运行「"+j.title+"」？会执行真实任务。")){await agentPost("/cron/jobs/run",{id}); refreshAutomationWorkbench();}})},
       {label:"复制到…",run:()=>pickAgentMenu(btn,S.agents,t=>perform(async()=>copyJobTo(await forEditor(),t))())},

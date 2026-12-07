@@ -40,6 +40,7 @@ def cron_web_app(isolated, monkeypatch):
             web.post("/cron/jobs/create", adapter._handle_cron_create),
             web.post("/cron/jobs/update", adapter._handle_cron_update),
             web.post("/cron/jobs/enable", adapter._handle_cron_set_enabled),
+            web.post("/cron/jobs/reminders", adapter._handle_cron_reminders),
             web.post("/cron/jobs/delete", adapter._handle_cron_delete),
         ]
     )
@@ -241,6 +242,36 @@ async def test_summary_omits_edit_config_but_detail_and_legacy_keep_it(cron_web_
         assert detail["job_id"] == job["id"] and detail["conv"] == job["conv"]
         assert {k: detail[k] for k in edit_keys} == {k: legacy[k] for k in edit_keys}
         assert detail["schedule"]["secret"] == job["schedule"]["secret"]
+
+
+@pytest.mark.anyio
+async def test_cron_reminders_updates_only_the_setting(cron_web_app, monkeypatch):
+    from vococo.cron import scheduler
+
+    async with TestClient(TestServer(cron_web_app)) as client:
+        job = scheduler.create_job(name="工作简报", prompt="整理日报",
+                                   schedule={"kind": "interval", "minutes": 60})
+        job.update(next_run_at=123, fail_streak=3)
+        scheduler.save_jobs([job])
+        async def summary():
+            return (await (await client.get("/cron/sidebar?summary=1")).json())["jobs"][0]
+
+        assert (await summary())["reminders_enabled"] is True
+        for option in ({}, {"id": job["id"], "reminders_enabled": "false"}, []):
+            response = await client.post("/cron/jobs/reminders", json=option)
+            assert response.status == 400
+        missing = await client.post("/cron/jobs/reminders", json={"id": "missing", "reminders_enabled": False})
+        assert missing.status == 404
+        session_store.set_pending_review(job["conv"], True)
+        for enabled in (False, True):
+            response = await client.post("/cron/jobs/reminders", json={"id": job["id"], "reminders_enabled": enabled})
+            assert response.status == 200
+            assert scheduler.load_jobs(migrate=False) == [{**job, "reminders_enabled": enabled}]
+            row = await summary()
+            assert row["reminders_enabled"] is enabled and row["pending_review"]
+        monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "required")
+        response = await client.post("/cron/jobs/reminders", json={"id": job["id"], "reminders_enabled": False})
+        assert response.status == 401
 
 
 @pytest.mark.anyio

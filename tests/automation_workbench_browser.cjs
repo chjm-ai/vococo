@@ -204,7 +204,7 @@ async function checkWorkbenchSafeArea(page,output){
     await page.locator(`[data-awb="menu"][data-id="${job}"]`).click();
     await page.waitForSelector('.convmenu');
     assert.equal(configReads(),beforeMenu,'只展开菜单不取任务配置');
-    assert.equal(await page.locator('.convmenu button').count(),7);
+    assert.equal(await page.locator('.convmenu button').count(),8);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.convmenu').count(),0);
     await page.locator(`[data-awb="menu"][data-id="${job}"]`).click();

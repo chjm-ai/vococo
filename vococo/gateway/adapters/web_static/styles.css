@@ -1626,6 +1626,14 @@
   #callHead .title{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .chat-history-dialog{width:min(90vw,30rem);max-height:70vh;padding:var(--sp-5);border:1px solid var(--line);border-radius:var(--r-lg);background:var(--panel);color:var(--text)}
   .chat-history-dialog::backdrop{background:var(--ov-3)}
+  #cronRemindersJob,#cronRemindersHint{color:var(--dim);margin:var(--sp-3) 0;overflow-wrap:anywhere}
+  #cronRemindersForm label{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) 0;cursor:pointer}
+  #cronRemindersEnabled{margin:0;accent-color:var(--accent)}
+  #cronRemindersError{color:var(--err-fg);margin:var(--sp-3) 0}
+  #cronRemindersDialog .pmfoot{display:flex;justify-content:flex-end;gap:var(--sp-3);margin-top:var(--sp-5)}
+  #cronRemindersDialog .pmfoot button{padding:var(--sp-3) var(--sp-5);border-radius:var(--r-md);background:var(--panel2);font-size:var(--fs-md)}
+  #cronRemindersDialog .pmfoot .pmok{background:var(--accent);color:var(--on-accent)}
+  #cronRemindersDialog .pmfoot button:disabled{opacity:.5}
   .chat-history-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-4);margin-bottom:var(--sp-4)}
   .chat-history-list{display:flex;flex-direction:column;gap:var(--sp-2);overflow:auto}
   .chat-history-list button{display:flex;align-items:center;gap:var(--sp-3);width:100%;text-align:left;padding:var(--sp-4);border-radius:var(--r-md);font-size:var(--fs-base)}

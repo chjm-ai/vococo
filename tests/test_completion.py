@@ -300,6 +300,99 @@ async def test_real_push_receipt_counts_only_gateway_acceptance(outbox, isolated
 
 
 @pytest.mark.anyio
+async def test_job_mute_keeps_unread_run_history_and_configured_copy(outbox, monkeypatch):
+    from vococo.memory import agents, automation
+
+    owner = agents.create("测试提醒")
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60},
+                               agent_id=owner["id"], target={"platform": "feishu", "chat_id": "reports"})
+    assert scheduler.set_job_reminders(job["id"], False)
+    copies = []
+
+    async def send_copy(*args):
+        copies.append(args)
+
+    monkeypatch.setattr(completion, "_platform_push", send_copy)
+    turn_id = session_store.start_turn(job["conv"], "巡检")
+    session_store.finish_turn(turn_id, "结果正常", session_key=job["conv"])
+    event = completion.Completion(job["conv"], "done", "结果正常", turn_id, job_id=job["id"])
+    assert await completion.publish(event)
+    assert outbox == [] and copies == [("feishu", "reports", "结果正常")]
+    assert session_store.list_sessions(job["conv"])[0]["pending_review"]
+    assert session_store.load_history(owner["main_conv"]) == []
+    runs = automation.runs(owner["id"], job["id"])["items"]
+    assert runs[0]["target"]["turn_id"] == turn_id
+    scheduler.set_job_reminders(job["id"], True)
+    assert await completion.publish(completion.Completion(job["conv"], "done", "结果", job_id=job["id"]))
+    assert len(outbox) == 1
+
+
+@pytest.mark.anyio
+async def test_phone_gate_also_covers_proactive_push_and_routed_decisions(outbox, monkeypatch):
+    from vococo.gateway.adapters.web_push import PushManager
+
+    manager = PushManager()
+    manager._subs = [{"endpoint": "test"}]
+    monkeypatch.setattr(manager, "is_configured", lambda: True)
+
+    def send_one(_sub, payload):
+        outbox.append(json.loads(payload))
+        return True, None
+
+    monkeypatch.setattr(manager, "_send_one", send_one)
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
+    scheduler.set_job_reminders(job["id"], False)
+    assert await manager.notify("脚本提醒", "正文", conv=job["conv"], kind="proactive") == 0
+    assert await manager.notify("待审批", "正文", conv="main", source_conv=job["conv"], kind="approval") == 0
+    assert await manager.notify("其他任务", "正文", conv="session:another") == 1
+    assert len(outbox) == 1
+    scheduler.set_job_reminders(job["id"], True)
+    assert await manager.notify("恢复通知", "正文", conv=job["conv"]) == 1
+
+
+@pytest.mark.anyio
+async def test_muted_job_can_send_web_message_elsewhere_without_phone_notification(outbox, monkeypatch):
+    from vococo.tools import danger
+
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
+    scheduler.set_job_reminders(job["id"], False)
+    shown, pushed = [], []
+    adapter = WebAdapter()
+    monkeypatch.setattr(adapter, "_emit", shown.append)
+    monkeypatch.setattr(adapter, "_push_notify", lambda **payload: pushed.append(payload))
+    token = danger.set_task_session(job["conv"])
+    try:
+        await adapter.send("main", "任务给主会话的正文")
+        assert shown[0]["text"] == "任务给主会话的正文"
+        assert pushed == []
+        scheduler.set_job_reminders(job["id"], True)
+        await adapter.send("main", "已重新开启")
+        assert pushed[0]["body"] == "已重新开启"
+    finally:
+        danger.reset_task_session(token)
+
+
+@pytest.mark.anyio
+async def test_opted_out_script_is_acknowledged_without_phone_delivery(outbox):
+    from vococo.memory import agents, automation
+
+    owner = agents.create("静音脚本")
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60},
+                               mode="script", command="printf '本机可查看'; exit 1", agent_id=owner["id"])
+    job.update(track_script_runs=True, reminders_enabled=False)
+    scheduler.save_jobs([job])
+    for _ in range(3):
+        session_store.set_pending_review(job["conv"], False)
+        await scheduler._run_script_job(job, None)
+        saved = scheduler.load_jobs()[0]
+        assert saved["last_run_id"] and not saved.get("pending_run_ids")
+        assert session_store.list_sessions(job["conv"])[0]["pending_review"]
+    assert not outbox
+    runs = automation.runs(owner["id"], job["id"])["items"]
+    assert len(runs) == 3 and all(run["target"]["conv"] == job["conv"] for run in runs)
+
+
+@pytest.mark.anyio
 async def test_muted_script_is_not_acknowledged_without_delivery(outbox, monkeypatch):
     monkeypatch.setattr(config, "PUSH_ON_DONE", False)
     job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
