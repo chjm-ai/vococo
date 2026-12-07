@@ -692,8 +692,7 @@ def test_cron_actions_use_detail_or_abort_without_writing():
         pytest.skip("需要 Node 执行定时任务操作")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     agents = STATIC_AGENTS.read_text(encoding="utf-8")
-    script = sidebar[sidebar.index("async function fetchCronJobDetail("):sidebar.index("let cronRemindersTarget=")]
-    script += sidebar[sidebar.index("let cronModalSeq="):sidebar.index("function syncCronMode(")]
+    script = sidebar[sidebar.index("async function fetchCronJobDetail("):sidebar.index("function syncCronMode(")]
     script += agents[agents.index("function jobBody("):agents.index("// 目标:GOAL.md")]
     script += """
 const assert=require('node:assert/strict');
@@ -742,6 +741,47 @@ const actions=async()=>{await openCronModal(row); await copyJobTo(row,dest); awa
   let finish; api=()=>new Promise(resolve=>finish=resolve);
   const pending=openCronModal(row); openCronModal(null); assert.equal(forms.at(-1),null);
   finish(ok(full)); await pending; assert.equal(forms.at(-1),null);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_cron_reminder_menu_directly_saves_and_keeps_menu_open_on_failure():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行菜单切换")
+    js = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = js[js.index("const cronReminderSaves="):js.index("let cronModalSeq=")] + """
+const assert=require('node:assert/strict');
+const job={job_id:'a',reminders_enabled:true};
+const S={token:'login',cronJobs:[job]}, calls=[];
+let finish, closes=0, refresh=0;
+const CSS={escape:String}, matching={querySelector:s=>s==='[data-cron-reminder-id="a"]'};
+let convMenuEl=matching, apMenuEl=null;
+const closeConvMenu=()=>{closes++;convMenuEl=null;}, closeApMenu=()=>{closes++;apMenuEl=null;};
+const agentPost=(url,body)=>{calls.push({url,body});return new Promise(r=>{finish=r;});};
+const summary={job_id:'a',reminders_enabled:false};
+const syncAutomationJobReminders=(id,on)=>{assert.equal(id,'a');summary.reminders_enabled=on;};
+const renderConvs=()=>{},loadCronSidebar=async dirty=>{assert.equal(dirty,true); refresh++;};
+const menu=()=>cronReminderMenuItems(job)[0];
+(async()=>{
+  const b={isConnected:true};
+  assert.deepEqual(cronReminderMenuItems({job_id:'old'}),[]);
+  assert.equal(menu().label,'关闭提醒');
+  assert.equal(cronReminderMenuItems(summary)[0].label,'开启提醒');
+  const first=menu().run(b); void menu().run(b);
+  assert.equal(calls.length,1); assert.equal(b.disabled,true);
+  finish({}); await first;
+  assert.equal(b.textContent,'未保存，点击重试'); assert.equal(closes,0); assert.equal(job.reminders_enabled,true);
+  const off=menu().run(b);
+  convMenuEl=null; apMenuEl=matching; b.isConnected=false;
+  finish({reminders_enabled:false}); await off;
+  assert.equal(calls[1].body.reminders_enabled,false); assert.equal(menu().label,'开启提醒');
+  assert.equal(apMenuEl,null); assert.equal(closes,1);
+  convMenuEl=matching;
+  const on=menu().run(b); finish({reminders_enabled:true}); await on;
+  assert.equal(calls[2].body.reminders_enabled,true); assert.equal(menu().label,'关闭提醒');
+  assert.equal(summary.reminders_enabled,true); assert.equal(refresh,2); assert.equal(closes,2);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)

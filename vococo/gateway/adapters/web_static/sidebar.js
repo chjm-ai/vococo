@@ -1394,39 +1394,37 @@ async function fetchCronJobDetail(id){
     throw new Error("定时任务详情不完整，请刷新后重试");
   return j;
 }
-let cronRemindersTarget=null;
-function openCronReminders(job){
-  const dialog=$("#cronRemindersDialog");
-  if(!dialog || dialog.open || typeof job.reminders_enabled!=="boolean") return;
-  cronRemindersTarget={id:job.job_id,token:S.token};
-  $("#cronRemindersJob").textContent=job.title;
-  $("#cronRemindersEnabled").checked=job.reminders_enabled;
-  $("#cronRemindersError").hidden=true;
-  dialog.showModal();
+const cronReminderSaves=new Set();
+function cronReminderMenuItems(job){
+  const {job_id:id,reminders_enabled:current}=job;
+  if(typeof current!=="boolean") return [];
+  return [{icon:"bell",label:current?"关闭提醒":"开启提醒",keepOpen:true,cronReminderId:id,
+    run:button=>saveCronReminders(id,!current,button)}];
 }
-$("#cronRemindersCancel")?.addEventListener("click",()=>$("#cronRemindersDialog").close());
-$("#cronRemindersDialog")?.addEventListener("cancel",e=>{ if($("#cronRemindersSave").disabled) e.preventDefault(); });
-$("#cronRemindersForm")?.addEventListener("submit",async event=>{
-  event.preventDefault();
-  const {id,token}=cronRemindersTarget, dialog=$("#cronRemindersDialog");
-  const input=$("#cronRemindersEnabled"), save=$("#cronRemindersSave"), cancel=$("#cronRemindersCancel");
-  const error=$("#cronRemindersError");
-  if(save.disabled) return;
-  if(token!==S.token){ dialog.close(); return; }
-  const enabled=input.checked;
-  save.disabled=cancel.disabled=input.disabled=true; error.hidden=true;
+function closeCronReminderMenus(id){
+  const item=`[data-cron-reminder-id="${CSS.escape(id)}"]`;
+  if(convMenuEl?.querySelector(item)) closeConvMenu();
+  if(typeof apMenuEl!=="undefined" && apMenuEl?.querySelector(item)) closeApMenu();
+}
+async function saveCronReminders(id, enabled, button){
+  if(cronReminderSaves.has(id)) return;
+  const token=S.token;
+  cronReminderSaves.add(id);
+  if(button){ button.disabled=true; button.textContent="保存中…"; button.title=""; }
   try{
     const result=await agentPost("/cron/jobs/reminders",{id,reminders_enabled:enabled});
-    if(result.reminders_enabled!==enabled) throw new Error("服务未确认提醒设置，请重试");
-    dialog.close();
+    if(result.reminders_enabled!==enabled) throw new Error("服务未确认提醒状态");
     if(token!==S.token) return;
     const job=S.cronJobs.find(j=>j.job_id===id);
-    if(job){ job.reminders_enabled=enabled; renderConvs(); }
-    void loadCronSidebar(true);
+    if(job) job.reminders_enabled=enabled;
+    if(typeof syncAutomationJobReminders==="function") syncAutomationJobReminders(id,enabled);
+    closeCronReminderMenus(id);
+    renderConvs();
+    await loadCronSidebar(true);
   }catch(e){
-    error.textContent=e.message; error.hidden=false;
-  }finally{ save.disabled=cancel.disabled=input.disabled=false; }
-});
+    if(token===S.token && button){ button.textContent="未保存，点击重试"; button.title=e.message; }
+  }finally{ cronReminderSaves.delete(id); if(button) button.disabled=false; }
+}
 
 let cronModalSeq=0;
 async function openCronModal(job){
@@ -1695,9 +1693,10 @@ function openConvMenu(btn, conv, slim){
     const overview=el("button","cmitem"); overview.innerHTML=ic("grid")+" 在总览中查看";
     overview.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); openAutomationWorkbench(job.job_id); };
     m.append(overview);
-    if(typeof job.reminders_enabled==="boolean" && $("#cronRemindersDialog")){
-      const reminders=el("button","cmitem"); reminders.innerHTML=ic("bell")+" 提醒设置";
-      reminders.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); openCronReminders(job); };
+    for(const item of cronReminderMenuItems(job)){
+      const reminders=el("button","cmitem"); reminders.innerHTML=ic(item.icon)+" "+item.label;
+      reminders.dataset.cronReminderId=item.cronReminderId;
+      reminders.onclick=ev=>{ ev.stopPropagation(); item.run(reminders); };
       m.append(reminders);
     }
     const pin=el("button","cmitem"); pin.innerHTML=ic("pin")+(job.pinned?" 取消稍后处理":" 稍后处理");
