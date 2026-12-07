@@ -193,12 +193,16 @@ def register(session_key: str, choices: list[str], notice: Optional[dict] = None
         try:
             from ..memory import notices
 
+            ctx = current()
+            turn_id = notice.get("source_turn_id")
+            if turn_id is None and ctx and ctx.session_key == session_key:
+                turn_id = ctx.turn_id
             p.notice_id = notices.add(
                 session_key=session_key, kind=notice.get("kind", "ask"),
                 prompt=notice.get("prompt", ""), options=list(choices or []),
                 clarify_id=p.clarify_id, reason=notice.get("reason", ""),
                 detail=notice.get("detail", ""), tool=notice.get("tool", ""),
-                rule=notice.get("rule"), source_turn_id=notice.get("source_turn_id"),
+                rule=notice.get("rule"), source_turn_id=turn_id,
                 operation_key=notice.get("operation_key"),
                 resume_model=notice.get("resume_model"), resume_sdk=notice.get("resume_sdk"),
             )

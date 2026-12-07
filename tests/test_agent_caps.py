@@ -164,7 +164,7 @@ async def test_task_isolation_rule_only_requires_copies_for_git(clients, env, pe
     await _turn(key, denied=[])
     options = clients[-1].options
     prompt = options.system_prompt["append"]
-    assert "仅当目标属于 Git 仓库时" in prompt
+    assert "持久代码先定仓再写" in prompt
     assert "Git 副本准备失败不得回退原仓库修改" in prompt
     assert "非 Git 目录（如 Obsidian 笔记库）不要求准备仓库副本" in prompt
     assert "不得为此初始化 Git" in prompt
@@ -269,13 +269,59 @@ async def test_return_caps_apply_at_execution_after_target_changes(clients, env,
     key = "web:return-caps"
     agent.session_store.start_turn(key, "回传", source_access={
         "session": "task:source", "denied": ["Bash"], "mode": "standard",
+        "cross_session_delivery": True,
         "capabilities": {"skills": ["pdf"], "mcp": ["lemlist"]},
     })
     await _turn(key)
     opts = clients[0].options
+    assert opts.strict_mcp_config is True
     assert opts.skills == (["pdf"] if target_skills else [])
     assert set(opts.mcp_servers) == {"lemlist"}
     assert set(opts.disallowed_tools) == {"Bash", "Write", "Edit"}
+
+
+@pytest.mark.anyio
+async def test_scoped_delivery_preserves_local_settings_and_limits_skill_tool(clients, env, monkeypatch):
+    monkeypatch.setattr(agent.settings_store, "effective_skills", lambda *a, **kw: None)
+    key = "web:scoped-skill"
+    agent.session_store.start_turn(key, "续接", source_access={
+        "cross_session_delivery": True, "capabilities": {"skills": ["pdf"], "mcp": []},
+    })
+    await _turn(key)
+    opts = clients[-1].options
+    assert opts.setting_sources == ["user", "project", "local"]
+    assert opts.skills == ["pdf"]
+    hook = next(rule for rule in opts.hooks["PreToolUse"] if rule.matcher == "^Skill$").hooks[0]
+    assert await hook({"tool_input": {"skill": "pdf"}}, None, None) == {}
+    denied = await hook({"tool_input": {"skill": "unrelated"}}, None, None)
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.anyio
+async def test_continuation_uses_sdk_discovered_project_skills(clients, env, monkeypatch):
+    from claude_agent_sdk import SystemMessage
+    from vococo.tools import builtin, sessions
+
+    seen = []
+    original_receive = _Client.receive_messages
+
+    async def receive(client):
+        yield SystemMessage(subtype="init", data={"skills": ["project-common"]})
+        async for msg in original_receive(client):
+            yield msg
+
+    def capture(*args, session_skills):
+        seen.append(session_skills)
+        return []
+
+    monkeypatch.setattr(_Client, "receive_messages", receive)
+    monkeypatch.setattr(sessions, "build_tools", capture)
+    monkeypatch.setattr(agent.settings_store, "vococo_enabled", lambda: True)
+    monkeypatch.setattr(agent.settings_store, "effective_skills", lambda *a, **kw: None)
+    monkeypatch.setattr(builtin, "create_sdk_mcp_server", lambda name, tools: {})
+    monkeypatch.setattr(agent, "build_mcp_servers", builtin.build_mcp_servers)
+    await _turn("web:sdk-project-skills")
+    assert seen[0]() == ["project-common"]
 
 
 @pytest.mark.anyio
@@ -286,9 +332,9 @@ async def test_return_snapshot_freezes_all_skills_before_target_changes(clients,
     snapshots = []
     build = sessions.build_tools
 
-    def capture(key, denied, capabilities=None):
+    def capture(key, denied, capabilities=None, **kwargs):
         snapshots.append(capabilities)
-        return build(key, denied, capabilities)
+        return build(key, denied, capabilities, **kwargs)
 
     monkeypatch.setattr(sessions, "build_tools", capture)
     monkeypatch.setattr(agent.settings_store, "vococo_enabled", lambda: True)

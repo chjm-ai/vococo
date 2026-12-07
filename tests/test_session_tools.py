@@ -182,7 +182,7 @@ async def test_target_guards(chat, monkeypatch, method, kind):
     _, source, target = chat
     deliveries = []
     if kind == "archived":
-        monkeypatch.setattr(web_bridge, "_inject_key_fn", lambda key, text: deliveries.append(key))
+        monkeypatch.setattr(web_bridge, "_inject_key_fn", lambda key, text, **kw: deliveries.append(key))
     if kind == "unknown":
         target += "missing"
     elif kind == "archived":
@@ -281,7 +281,8 @@ async def test_task_session_can_be_searched_queried_and_continued(chat, monkeypa
         assert result["status"] == "queued" and result["session_id"] == key
         incoming = adapter._inbox.get_nowait()
         assert incoming.session_key == key and incoming.text.endswith("继续检查")
-        assert incoming.source_access is None
+        assert incoming.source_access["session"] == source
+        assert incoming.source_access["cross_session_delivery"] is True
     finally:
         if tasks._DB is not None:
             tasks._DB.close()
@@ -310,7 +311,7 @@ def bridge(chat):
     async def dispatch(conv, text):
         calls.append((conv, text))
 
-    with_key = lambda key, text, **kw: calls.append((key.removeprefix("web:"), text))
+    with_key = lambda key, text, **kw: calls.append((key.removeprefix("web:"), text, kw.get("source_access")))
     web_bridge.register(dispatch, lambda _: pytest.fail("不能取消会话"), with_key)
     return calls
 
@@ -433,9 +434,8 @@ async def test_injected_turn_cannot_send_another_cross_session_instruction(chat,
     assert (await call(source, "continue_session", {
         "session_id": target, "instruction": "继续",
     }))["status"] == "queued"
-    session_store.start_turn(target, bridge[0][1])
-    # bridge 不传 source_access，仍须防止收到指令的一方继续自动互发。
-    assert session_store.active_source_access(target) == {}
+    session_store.start_turn(target, bridge[0][1], source_access=bridge[0][2])
+    assert session_store.active_source_access(target)["cross_session_delivery"] is True
     result = await call(target, "continue_session", {"session_id": source, "instruction": "再次继续"})
     assert "error" in result and len(bridge) == 1
 
@@ -491,7 +491,11 @@ async def test_target_runtime_is_also_checked_each_time(chat, bridge, monkeypatc
 
     monkeypatch.setattr(agents, "runtime_for_session", runtime)
     result = json.loads((await tool.handler({"session_id": target, "instruction": "继续"}))["content"][0]["text"])
-    assert "error" in result and not bridge
+    if field == "disallowed_tools":
+        assert "error" in result and not bridge
+    else:
+        assert result["status"] == "queued"
+        assert bridge[0][2]["capabilities"] == {"skills": [], "mcp": []}
 
 
 @pytest.mark.anyio

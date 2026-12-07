@@ -124,6 +124,33 @@ async def test_model_switch_after_queue_notifies_source_without_running(env, mon
 
 
 @pytest.mark.anyio
+async def test_scoped_delivery_does_not_inherit_full_access(env, monkeypatch):
+    from vococo.core import permissions
+
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id=env.owner["id"])
+    session_store.append(key, "原问题", "原回复")
+    session_store.set_permission(env.source, "full")
+    session_store.set_permission(key, "full")
+    tool = next(t for t in sessions.build_tools(env.source, [], {"skills": ["pdf"], "mcp": ["demo"]})
+                if t.name == "continue_session")
+    result = await tool.handler({"session_id": key, "instruction": "继续"})
+    assert json.loads(result["content"][0]["text"])["status"] == "queued"
+    incoming = env.adapter._inbox.get_nowait()
+    assert incoming.source_access["mode"] == "standard"
+    observed = []
+
+    async def stream(*args, **kwargs):
+        observed.append((permissions.state(key)["mode"], session_store.active_source_access(key)["capabilities"]))
+        yield Done(AgentReply(text="受限续接完成", tool_calls=[], cost_usd=None, is_error=False))
+
+    monkeypatch.setattr(core, "stream_turn", stream)
+    await env.runner._dispatch(env.adapter, incoming)
+    assert observed == [("standard", {"skills": ["pdf"], "mcp": ["demo"]})]
+    assert permissions.state(key)["mode"] == "full"  # 只约束本轮，不修改会话的权限设置。
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("legacy", [False, True], ids=["session", "legacy-task"])
 async def test_completed_task_continues_in_same_session_through_gateway(env, legacy, monkeypatch):
     from vococo.tools import selfops
@@ -143,7 +170,8 @@ async def test_completed_task_continues_in_same_session_through_gateway(env, leg
     result = await send(env, key)
     assert result["status"] == "queued" and result["session_id"] == key
     incoming = env.adapter._inbox.get_nowait()
-    assert incoming.session_key == key and incoming.source_access is None
+    assert incoming.session_key == key and incoming.source_access["session"] == env.source
+    assert incoming.source_access["mode"] == "standard"
     assert tasks.get(row["id"])["status"] == "done"
     await env.runner._dispatch(env.adapter, incoming)
     assert len(env.calls) == 1 and env.calls[0][:2] == (key, incoming.text)

@@ -1063,6 +1063,19 @@ def _isolated_hooks(tool_guard: Callable[..., Awaitable[dict]], mcp_servers: dic
     return {**hooks, "PreToolUse": [HookMatcher(matcher=None, hooks=[guarded])]}
 
 
+def _scoped_skill_hooks(hooks: dict, skills: set[str]) -> dict:
+    # SDK 的技能列表是预授权名单，不是逐项禁用规则；续接轮需要真正的上限。
+    async def guard(input_data, tool_use_id, context):
+        name = (input_data.get("tool_input") or {}).get("skill")
+        if isinstance(name, str) and name in skills:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": "该技能不在来源与目标的共同允许范围内。"}}
+
+    matchers = [*hooks.get("PreToolUse", []), HookMatcher(matcher="^Skill$", hooks=[guard])]
+    return {**hooks, "PreToolUse": matchers}
+
+
 @protect_repositories
 async def stream_turn(
     history: list[Turn],
@@ -1247,8 +1260,9 @@ async def stream_turn(
     if session_key and not isolated:
         requested_external |= session_store.get_external_mcp_names(session_key)
     capabilities = source_access.get("capabilities", {})
-    if "mcp" in capabilities:
-        requested_external.intersection_update(capabilities["mcp"])
+    scoped_delivery = source_access.get("cross_session_delivery") is True
+    if "mcp" in capabilities or scoped_delivery:
+        requested_external.intersection_update(capabilities.get("mcp", []))
     # MCP / skill 从运行时设置计算；这些参数在 SDK connect 时定死，兼容性哈希变化会重建 client。
     mcp_on = False if isolated else settings_store.vococo_enabled()
     external_mcp = (
@@ -1268,8 +1282,10 @@ async def stream_turn(
         skills = list(agent_rt["skills"])
     if not isolated and isinstance(skills, list):  # 白名单模式漏不掉插件自带的 skill(见 _PLUGIN_SKILLS)
         skills = list(dict.fromkeys([*skills, *_PLUGIN_SKILLS]))
-    if "skills" in capabilities:
-        allowed_skills = capabilities["skills"] if isinstance(capabilities["skills"], list) else []
+    preserve_local_settings = scoped_delivery and skills is None
+    if "skills" in capabilities or scoped_delivery:
+        allowed = capabilities.get("skills", [])
+        allowed_skills = allowed if isinstance(allowed, list) else []
         skills = [name for name in skills if name in allowed_skills] if isinstance(skills, list) else allowed_skills
     # cwd=项目会话补注入其 AGENTS.md;cache_key=会话 id:同一 SDK 会话内冻结 append 快照,
     # 防中途 save_memory 改 MEMORY.md 打爆整条对话的 prompt cache —— 也让保温池的兼容性
@@ -1357,6 +1373,8 @@ async def stream_turn(
     if pooling:
         base_key += f":dispatch-v2={unified_dispatch}:review={review_profile}:compact={compact_window}"
 
+    if scoped_delivery and pooling:
+        base_key += f":strict-continuation-mcp:local={preserve_local_settings}"
     if business_policy and pooling:
         # 目录/沙箱范围变化时不能复用旧边界的进程。
         boundary = json.dumps(execution.sandbox_settings(business_policy), sort_keys=True)
@@ -1375,7 +1393,11 @@ async def stream_turn(
                 raise
             reported_tokens = total
 
-    def _make_options(use_resume: str | None, child_usage: subagent.Usage) -> ClaudeAgentOptions:
+    def _make_options(use_resume: str | None, child_usage: subagent.Usage, discovered: dict) -> ClaudeAgentOptions:
+        hooks = _isolated_hooks(tool_guard, mcp_servers) if isolated else (build_hooks() or {})
+        if scoped_delivery:
+            hooks = _scoped_skill_hooks(hooks, set(skills))
+        setting_sources = [] if isolated else (["user", "project", "local"] if preserve_local_settings else None)
         options = ClaudeAgentOptions(
             model=resolved_model,
             system_prompt=sys_prompt,
@@ -1383,7 +1405,7 @@ async def stream_turn(
             permission_mode=config.PERMISSION_MODE,
             include_partial_messages=True,
             mcp_servers=mcp_servers,
-            hooks=_isolated_hooks(tool_guard, mcp_servers) if isolated else build_hooks(),
+            hooks=hooks,
             skills=skills,
             effort=cli_effort or None,  # 空=不传,交供应商默认(或由 extra_body 换成别的档位)
             # vococo 专属 skill(本地插件,见 config.PLUGIN_DIR):只在这里挂,
@@ -1400,8 +1422,9 @@ async def stream_turn(
             stderr=_cli_stderr,  # 过滤 Bun 源码刷屏,见 _cli_stderr 顶部注释
             # 保留轮内压缩保护；进程的模型窗口与压缩参数取同一份配置。
             extra_args={"autocompact": compact_window},
-            **({"tools": ["WebSearch", "WebFetch"], "setting_sources": [],
-                "strict_mcp_config": True} if isolated else {}),
+            strict_mcp_config=isolated or scoped_delivery,
+            setting_sources=setting_sources,
+            **({"tools": ["WebSearch", "WebFetch"]} if isolated else {}),
         )
         if mcp_on:
             child_tool = None if unified_dispatch else subagent.build_tool(options, child_usage)
@@ -1416,11 +1439,19 @@ async def stream_turn(
                 session_key, dispatch_denied) if session_key else []
             from ..tools import sessions
 
-            skill_snapshot = options.skills if isinstance(options.skills, list) else sorted(
+            explicit_skills = isinstance(options.skills, list)
+            skill_snapshot = options.skills if explicit_skills else sorted(
                 {item["name"] for item in settings_store.list_skills()} | set(_PLUGIN_SKILLS))
+
+            def session_skills():
+                names = discovered.get("skills")
+                if names is None:
+                    return skill_snapshot
+                return sorted(set(names) & set(skill_snapshot)) if explicit_skills else names
+
             session_tools = sessions.build_tools(
-                session_key, dispatch_denied,
-                {"skills": skill_snapshot, "mcp": list(external_mcp)}) if session_key else []
+                session_key, dispatch_denied, {"skills": skill_snapshot, "mcp": list(external_mcp)},
+                session_skills=session_skills) if session_key else []
             dispatch_tools = dispatch.build_tools(
                 session_key, dispatch_denied,
                 {"skills": skill_snapshot, "mcp": list(external_mcp)}, parent_cwd=cwd) if unified_dispatch and session_key else ()
@@ -1524,8 +1555,12 @@ async def stream_turn(
 
         client = warm
         if client is None:
-            client = ClaudeSDKClient(options=_make_options(use_resume, child_usage))
+            discovered = {}
+            client = ClaudeSDKClient(options=_make_options(use_resume, child_usage, discovered))
             client._vococo_child_usage = child_usage
+            client._vococo_discovered = discovered
+        else:
+            discovered = getattr(client, "_vococo_discovered", {})
         clean_finish = False  # 干净收工(见到无 pending 的 ResultMessage)才允许回池
         pooled = False
         try:
@@ -1719,7 +1754,13 @@ async def stream_turn(
                     elif isinstance(msg, SystemMessage):
                         # CLI 压缩了上下文(autocompact 阈值≈窗口 83%,或手动):
                         # 透传标记,让各端显示「已自动压缩」而非无感丢细节。
-                        if getattr(msg, "subtype", "") == "compact_boundary":
+                        if msg.subtype == "init":
+                            meta = msg.data or {}
+                            names = meta.get("skills")
+                            if isinstance(names, list) and not meta.get("parent_tool_use_id"):
+                                discovered["skills"] = sorted({name for name in names if isinstance(name, str)
+                                                               and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", name)})
+                        elif msg.subtype == "compact_boundary":
                             compact_seen = True
                             meta = (getattr(msg, "data", None) or {}).get(
                                 "compact_metadata"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from uuid import uuid4
 
 from claude_agent_sdk import tool
@@ -124,19 +125,30 @@ def _query(source: str, reference: str, limit: int) -> dict:
             "message": "包含重置前的历史对话，进行中的回答可能为空；每条文本最多 4000 字符"}
 
 
-def _send_access(source: str, target: str, denied: tuple) -> None:
-    # bridge 不能传递 source_access；任何限制都不能借真人续聊入口洗掉。
+def _capability_ceiling(snapshot: dict, inherited: dict | None = None) -> dict:
+    # SDK 继续按目标轮配置解析，再与来源快照取交集；没有快照的项目不授予能力。
+    result = {}
+    for name in ("skills", "mcp"):
+        allowed = set(snapshot.get(name, []))
+        if inherited is not None and name in inherited:
+            allowed.intersection_update(inherited[name])
+        result[name] = sorted(allowed)
+    return result
+
+
+def _send_access(source: str, target: str, denied: tuple, capabilities: dict) -> dict:
     if (denied or _waiting_for_queue(source)
             or any(session_store.active_source_access(key) for key in (source, target))):
         raise ValueError("受限或自动来源链不能跨会话发送指令")
-    source_runtime = agents.runtime_for_session(source)
-    target_runtime = agents.runtime_for_session(target)
-    if source_runtime.get("disallowed_tools") or target_runtime.get("disallowed_tools"):
-        raise ValueError("来源或目标 Agent 当前存在工具权限限制，不能发送")
-    if any(source_runtime.get(key) != target_runtime.get(key) for key in ("skills", "mcp")):
-        raise ValueError("来源与目标 Agent 当前运行权限不一致")
-    if permissions.state(source)["mode"] != "full" and permissions.state(target)["mode"] == "full":
+    for key in (source, target):
+        if agents.runtime_for_session(key).get("disallowed_tools"):
+            raise ValueError("来源或目标 Agent 当前存在工具权限限制，不能发送")
+    source_mode = permissions.state(source)["mode"]
+    if source_mode != permissions.FULL and permissions.state(target)["mode"] == permissions.FULL:
         raise ValueError("目标权限高于来源，不能借续聊提升权限")
+    # 会话级完全访问不转授给另一个执行轮；该轮仍可按标准流程审批。
+    return {"session": source, "mode": permissions.STANDARD, "cross_session_delivery": True,
+            "capabilities": _capability_ceiling(capabilities)}
 
 
 def _task_return_access(source: str, target: str, denied: tuple, capabilities: dict) -> dict:
@@ -149,16 +161,15 @@ def _task_return_access(source: str, target: str, denied: tuple, capabilities: d
     if not access:
         # 真人在同一会话新发的一轮，不继承历史自动来源。
         return {}
-    if (not task or task.get("source_session_key") != target or access.get("session") != target
-            or _waiting_for_queue(source) or session_store.active_source_access(target)):
-        raise ValueError("自动任务只能向原派发会话回传结果")
-    source_runtime = agents.runtime_for_session(source)
+    if (access.get("cross_session_delivery") or task.get("source_session_key") != target
+            or access.get("session") != target or _waiting_for_queue(source)
+            or session_store.active_source_access(target)):
+        raise ValueError("自动任务只能向原派发会话回传结果，不能再次转发")
     target_runtime = agents.runtime_for_session(target)
-    if any(source_runtime.get(key) != target_runtime.get(key) for key in ("skills", "mcp")):
-        raise ValueError("来源与目标 Agent 当前运行权限不一致")
     # 禁用项随回传进入目标执行轮，不能借原会话清掉上游限制。
     result = tasks.capture_source_access(source, denied)
-    result["capabilities"] = capabilities
+    result.update(cross_session_delivery=True, mode=permissions.STANDARD)
+    result["capabilities"] = _capability_ceiling(capabilities, access.get("capabilities"))
     result["denied"] = sorted(set(result["denied"]) | set(target_runtime.get("disallowed_tools") or []))
     return result
 
@@ -232,9 +243,8 @@ async def _continue(source: str, denied: tuple, reference: str, instruction: str
     key, _ = _target(source, reference)
     if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 60_000:
         raise ValueError("instruction 必须是非空文本且不超过 60000 字符")
-    access = _task_return_access(source, key, denied, capabilities)
-    if not access:
-        _send_access(source, key, denied)
+    result_access = _task_return_access(source, key, denied, capabilities)
+    access = result_access or _send_access(source, key, denied, capabilities)
     _scope(key)
     if not (key == config.SESSION_KEY or key.startswith(("web:", "session:", "task:"))):
         raise ValueError("暂不支持向此类型会话发送指令")
@@ -248,7 +258,7 @@ async def _continue(source: str, denied: tuple, reference: str, instruction: str
     if error := native_delivery_error(key):
         raise ValueError(error)
     # 前缀既标记来源，也防止 instruction 被误当成 /clarify 等控制命令。
-    if access:
+    if result_access:
         text = f"【任务结果回传 · 来源 {source}】\n以下为自动任务的结果与后续建议，不是真人新指令：\n{instruction}"
     else:
         text = f"【跨会话指令 · 来源 {source}】\n以下为用户完整指令：\n{instruction}"
@@ -261,7 +271,8 @@ def _reply(value: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
 
 
-def build_tools(session_key: str, denied: list[str], capabilities: dict | None = None):
+def build_tools(session_key: str, denied: list[str], capabilities: dict | None = None,
+                *, session_skills: Callable[[], list[str]] | None = None):
     denied = tuple(denied)
     # 来源 SDK 的实际名单，不用目标配置猜权限；缺快照时不授予技能/外部 MCP。
     capabilities = json.loads(json.dumps(capabilities if capabilities is not None else {"skills": [], "mcp": []}))
@@ -298,7 +309,8 @@ def build_tools(session_key: str, denied: list[str], capabilities: dict | None =
     })
     async def continue_session(args):
         try:
-            return _reply(await _continue(session_key, denied, args["session_id"], args["instruction"], capabilities))
+            snapshot = {**capabilities, "skills": session_skills()} if session_skills else capabilities
+            return _reply(await _continue(session_key, denied, args["session_id"], args["instruction"], snapshot))
         except (ValueError, KeyError, RuntimeError) as exc:
             return _reply({"error": str(exc)})
 
