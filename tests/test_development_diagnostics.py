@@ -138,7 +138,7 @@ def test_database_failures_produce_sanitized_actionable_anomaly(environment, kin
     assert "工作树检查失败" in output
     assert "PRIVATE_SECRET" not in output
     assert output.endswith("##CRON_SIGNAL:1##")
-    assert "请人工" in output
+    assert "已自动完成只读检查" in output
 
 
 def test_notifications_are_a_single_summary_without_repairs(isolated):
@@ -149,9 +149,9 @@ def test_notifications_are_a_single_summary_without_repairs(isolated):
     opened = notices.list_open()
     assert len(opened) == 1
     assert opened[0]["kind"] == "decision"
-    assert "安排只读排查" in opened[0]["options"]
+    assert opened[0]["options"] == ["评估恢复方案", "暂时观察"]
     assert "未修改、删除或重启" in opened[0]["prompt"]
-    assert "磁盘" in opened[0]["reason"] and "负载" in opened[0]["reason"]
+    assert "磁盘" in opened[0]["reason"] and "负载" not in opened[0]["reason"]
 
 
 def test_same_class_does_not_duplicate_and_class_change_leaves_one(isolated):
@@ -173,22 +173,72 @@ def test_quiet_day_does_not_reopen_a_dismissed_notice(isolated):
     root = Path(__file__).resolve().parents[1]
     issues = ["工作树占用较大：14 GiB"]
     diag.reconcile(issues, "general", root, isolated)
+    assert notices.list_open() == []  # 常规异常只汇报，连首轮也不要求用户拍板
+
+
+def test_dismissed_diagnosis_returns_only_when_severity_changes(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    issues = diag.Issues()
+    issues.append("运行心跳异常：距当前 20 分钟")
+    now = time.time()
+    diag._notify(issues, root, isolated, "general", now)
     notices.set_status(notices.list_open()[0]["id"], "dismissed")
-    diag.reconcile(issues, "general", root, isolated, announce=False)
+    assert diag._notify(issues, root, isolated, "general", now + 86400) == "##CRON_SIGNAL:0##"
+    assert "周汇总" in diag._notify(issues, root, isolated, "general", now + 7 * 86400)
     assert notices.list_open() == []
+    issues[0] = "运行心跳异常：距当前 90 分钟"
+    assert "90 分钟" in diag._notify(issues, root, isolated, "general", now + 8 * 86400)
+    [notice] = notices.list_open()
+    assert "90 分钟" in notice["prompt"]
 
 
 def test_quiet_day_removes_resolved_disk_issue_from_existing_notice(isolated):
     from vococo.memory import notices
 
     root = Path(__file__).resolve().parents[1]
-    capacity = "工作树占用较大：14 GiB"
-    diag.reconcile([capacity, "磁盘空间不足：剩余 2 GiB"], "general", root, isolated)
+    heartbeat = "运行心跳异常：距当前 20 分钟"
+    diag.reconcile([heartbeat, "磁盘空间不足：剩余 2 GiB"], "general", root, isolated)
     original = notices.list_open()[0]
-    diag.reconcile([capacity], "general", root, isolated, announce=False)
+    diag.reconcile([heartbeat], "general", root, isolated, announce=False)
     current, = notices.list_open()
+    assert current["id"] != original["id"]
+    assert notices.get(original["id"])["status"] == "dismissed"
+    assert "磁盘空间不足" not in current["prompt"] and heartbeat in current["prompt"]
+
+
+def test_failed_probe_does_not_close_existing_critical_notice(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    diag.reconcile(["磁盘空间不足：剩余 2 GiB"], "general", root, isolated)
+    [original] = notices.list_open()
+    diag.reconcile(["机器状态检查失败：TimeoutExpired"], "general", root, isolated)
+    [current] = notices.list_open()
     assert current["id"] == original["id"]
-    assert "磁盘空间不足" not in current["prompt"] and capacity in current["prompt"]
+
+
+def test_healthy_probe_can_raise_and_upgrade_alert_while_other_probe_fails(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    issues = ["运行心跳检查失败：TimeoutExpired", "磁盘空间不足：剩余 9 GiB"]
+    diag.reconcile(issues, "general", root, isolated)
+    [original] = notices.list_open()
+    issues[1] = "磁盘空间不足：剩余 2 GiB"
+    diag.reconcile(issues, "general", root, isolated)
+    [critical] = notices.list_open()
+    assert critical["id"] != original["id"] and "2 GiB" in critical["prompt"]
+    assert notices.get(original["id"])["status"] == "dismissed"
+
+
+def test_each_distinct_worktree_stock_increase_is_reported():
+    issues, record = diag.Issues(), {}
+    issues.append("开发工作树存量增加：50 → 60")
+    assert diag._notification_lines(issues, record, 100)[0] == issues
+    issues[0] = "开发工作树存量增加：60 → 70"
+    assert diag._notification_lines(issues, record, 200)[0] == issues
 
 
 def test_resolved_issue_closes_old_notice(isolated):
@@ -468,8 +518,8 @@ def test_rapid_worktree_growth_uses_real_daily_samples(environment, monkeypatch,
     assert any("单日净增" in line for line in lines) is expected
     assert not any("单日净增" in line for line in diag._notification_lines(issues, record, now + 1)[0])
     issues.extend(["磁盘空间不足：剩余 2 GiB", "运行心跳异常：距当前 40 分钟"])
-    for _ in range(2):
-        assert diag._notification_lines(issues, record, now + 2)[0][-2:] == list(issues[-2:])
+    assert diag._notification_lines(issues, record, now + 2)[0][-2:] == list(issues[-2:])
+    assert diag._notification_lines(issues, record, now + 3)[0] == []
 
 
 def test_cleanup_release_is_reported_once_without_opening_notice(environment, monkeypatch):

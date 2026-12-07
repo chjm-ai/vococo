@@ -1084,6 +1084,7 @@ async def stream_turn(
     usage_callback: Callable[[int], None] | None = None,
     require_resume: bool = False,
     replay: engine_replay.Replay | None = None,
+    task_context: str = "",
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
 
@@ -1469,6 +1470,13 @@ async def stream_turn(
                     "```json\n" + json.dumps(external_results, ensure_ascii=False) +
                     "\n```\n[当前真实用户请求]\n" + user_text
                 )
+
+        # 历史背景不参与上方按本轮请求发现工具的流程，也不产生任何操作授权。
+        if task_context and not isolated and not compact_only:
+            query_text = (
+                "[原任务背景：沿用适用范围与限制，不重做，无新增操作授权；以本轮明确变更为准]\n"
+                + json.dumps(task_context, ensure_ascii=False) + "\n[本轮输入]\n" + query_text
+            )
 
         text_parts: list[str] = []
         tool_calls: list[str] = []

@@ -105,11 +105,13 @@ def add(
 ) -> str:
     """登记一条通知。直接以 expired 登记的(后台免打扰/无通道)按 会话+原因+详情 去重。"""
     c = _conn()
+    encoded_options = json.dumps(options or [], ensure_ascii=False)
     if status == "expired":
         row = c.execute(
             "SELECT id FROM notices WHERE session_key=? AND kind=? AND reason=? AND detail=? "
-            "AND source_turn_id IS ? AND operation_key IS ? AND status IN ('pending','expired')",
-            (session_key, kind, reason, detail[:500], source_turn_id, operation_key),
+            "AND source_turn_id IS ? AND operation_key IS ? AND status IN ('pending','expired') "
+            "AND (? != 'decision' OR (prompt=? AND options=?))",
+            (session_key, kind, reason, detail[:500], source_turn_id, operation_key, kind, prompt[:2000], encoded_options),
         ).fetchone()
         if row:
             return row[0]
@@ -118,7 +120,7 @@ def add(
     c.execute(
         f"INSERT INTO notices({_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
-            nid, now, now, session_key, kind, prompt[:2000], json.dumps(options or [], ensure_ascii=False),
+            nid, now, now, session_key, kind, prompt[:2000], encoded_options,
             clarify_id, status, None, reason, detail[:500], tool,
             rule[0] if rule else None, rule[1] if rule else None, rule[2] if rule else None,
             source_turn_id, operation_key, resume_model, resume_sdk,
@@ -127,6 +129,50 @@ def add(
     c.commit()
     _changed()
     return nid
+
+
+def _adopt_legacy_decision(c, session_key: str, reason: str, prompt: str, options: list[str]) -> dict | None:
+    # 只有正文和所有选项都相同才能自动认领；不能凭近似标题合并不同决定。
+    row = c.execute(f"SELECT {_COLS} FROM notices WHERE session_key=? AND kind='decision' AND reason='decision' "
+                    "AND status='expired' AND prompt=? AND options=? ORDER BY ts DESC LIMIT 1",
+                    (session_key, prompt[:2000], json.dumps(options, ensure_ascii=False))).fetchone()
+    if not row:
+        return None
+    item = _row(row)
+    cur = c.execute("UPDATE notices SET reason=? WHERE id=? AND reason='decision' AND status='expired'",
+                    (reason, item["id"]))
+    c.commit()
+    return item if cur.rowcount else None
+
+
+def put_decision(session_key: str, topic: str, prompt: str, options: list[str], *, change: str = "") -> tuple[str, str]:
+    """同一 Agent 的同一议题只保留一张待答卡；不改旧卡的选项含义。"""
+    c = _conn()
+    reason = "decision:" + topic
+    row = c.execute(f"SELECT {_COLS} FROM notices WHERE session_key=? AND kind='decision' AND reason=? "
+                    "ORDER BY ts DESC, rowid DESC LIMIT 1", (session_key, reason)).fetchone()
+    current = _row(row) if row else _adopt_legacy_decision(c, session_key, reason, prompt, options)
+    if current:
+        nid = current["id"]
+        if current["status"] in {"pending", "replying"}:
+            return nid, "busy"
+        same_options = current["options"] == options
+        same_card = same_options and current["prompt"] == prompt[:2000]
+        if current["status"] != "expired" and (not change or same_card):
+            return nid, "closed"
+        if current["status"] == "expired" and same_card:
+            return nid, "unchanged"
+        same_heading = current["prompt"].partition("\n")[0] == prompt.partition("\n")[0]
+        if current["status"] == "expired" and same_options and same_heading and not change:
+            refresh_expired_decision(nid, reason=reason, detail=prompt, prompt=prompt)
+            return nid, "updated"
+        if current["status"] == "expired":
+            if not change:
+                return nid, "needs_change"
+            if not set_status(nid, "dismissed", "选项已过时，由同议题的新卡替代", expected="expired"):
+                return nid, "busy"
+    return add(session_key=session_key, kind="decision", prompt=prompt, options=options,
+               status="expired", reason=reason, detail=prompt), "notify"
 
 
 def get(nid: str) -> dict | None:
@@ -224,13 +270,37 @@ def recover_legacy_approvals() -> None:
     c.commit()
 
 
+_ASK_SUPERSEDED = "同会话收到新消息"
+
+
+def refresh_repository_choice(session_key: str, reason: str, turn_id: int, model: str) -> bool:
+    """仅复用近期同模型的自动关闭卡或未答卡，不复活主动忽略或已选的卡。"""
+    c = _conn()
+    now = time.time()
+    cur = c.execute("""
+        UPDATE notices SET id=CASE WHEN source_turn_id IS ? THEN id ELSE ? END,
+            clarify_id=CASE WHEN source_turn_id IS ? THEN clarify_id ELSE NULL END,
+            source_turn_id=?, updated_at=?, status='expired', answer=NULL WHERE id=(
+            SELECT id FROM notices WHERE session_key=? AND kind='ask' AND tool='prepare_repository' AND reason=?
+            ORDER BY ts DESC, rowid DESC LIMIT 1
+        ) AND resume_model=? AND ts>=?
+          AND (status='expired' OR (status='dismissed' AND answer=?))
+    """, (turn_id, uuid.uuid4().hex[:10], turn_id, turn_id, now, session_key, reason, model, now - 900,
+          _ASK_SUPERSEDED))
+    c.commit()
+    if cur.rowcount:
+        _changed()
+    return bool(cur.rowcount)
+
+
 def close_asks_for_session(session_key: str) -> int:
     """你在这个会话里又发了新消息 → 之前超时没答的提问视为已翻篇(审批不动)。"""
     c = _conn()
     cur = c.execute(
-        "UPDATE notices SET status='dismissed', updated_at=? "
+        "UPDATE notices SET status='dismissed', updated_at=?, "
+        "answer=CASE WHEN tool='prepare_repository' THEN ? ELSE answer END "
         "WHERE session_key=? AND kind='ask' AND status='expired'",
-        (time.time(), session_key),
+        (time.time(), _ASK_SUPERSEDED, session_key),
     )
     c.commit()
     if cur.rowcount:

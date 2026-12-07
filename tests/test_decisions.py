@@ -73,6 +73,55 @@ def test_decision_validation_and_dedup(env):
     assert len(notices.list_open()) == 1 and len(env["pushed"]) == 1  # 重复提:只留一条、不重复推
 
 
+def test_decision_topic_refreshes_without_reopening_or_reusing_obsolete_options(env):
+    key = agents.main_session_key(env["agent"])
+    args = {"topic": "weekly-traffic", "question": "是否降频？\n这周零变化。", "options": ["降频", "保持"]}
+    _call(args, key)
+    [first] = notices.list_open()
+    msg = _call({**args, "question": "是否降频？\n已连续两周零变化。"}, key)
+    assert "静默更新" in msg and len(env["pushed"]) == 1
+    [updated] = notices.list_open()
+    assert first["id"] == updated["id"] and "连续两周" in updated["prompt"]
+    changed = {**args, "options": ["停止", "保持"]}
+    assert "标题和选项未改" in _call(changed, key)
+    notices.set_status(first["id"], "dismissed")
+    assert "不自动重开" in _call(changed, key)
+    _call({**changed, "change": "项目经费已用完"}, key)
+    [reopened] = notices.list_open()
+    assert reopened["id"] != first["id"] and len(env["pushed"]) == 2
+    assert "项目经费已用完" in reopened["prompt"]
+    _call({**args, "change": "新增固定预算，可以继续运行"}, key)
+    [replacement] = notices.list_open()
+    assert replacement["id"] != reopened["id"] and replacement["options"] == args["options"]
+    assert not asyncio.run(notice_actions.act(reopened["id"], "保持"))["ok"]
+
+
+def test_topic_adopts_legacy_card_only_if_question_and_options_match(env):
+    key = agents.main_session_key(env["agent"])
+    args = {"question": "是否降频？", "options": ["保持", "降频"]}
+    _call({**args, "options": ["保持", "停用"]}, key)
+    _call(args, key)
+    legacy = next(row for row in notices.list_open() if row["options"] == args["options"])
+    _call({**args, "topic": "weekly-traffic"}, key)
+    assert len(notices.list_open()) == len(env["pushed"]) == 2
+    assert notices.get(legacy["id"])["reason"] == "decision:weekly-traffic"
+
+
+def test_material_change_invalidates_previous_button_even_with_same_options(env):
+    key = agents.main_session_key(env["agent"])
+    args = {"topic": "weekly-traffic", "question": "是否试点？", "options": ["继续", "保持"]}
+    _call(args, key)
+    [old] = notices.list_open()
+    update = {**args, "question": "是否扩大范围？", "change": "本周试点达标"}
+    _call(update, key)
+    [new] = notices.list_open()
+    assert new["id"] != old["id"]
+    assert not asyncio.run(notice_actions.act(old["id"], "继续"))["ok"]
+    notices.set_status(new["id"], "dismissed")
+    assert "不自动重开" in _call(update, key)
+    assert len(env["pushed"]) == 2
+
+
 def test_dismiss_all_clears_decisions_too(env):
     notices.add(session_key="web:x", kind="ask", prompt="q", options=["a"], status="expired")
     notices.add(session_key="web:y", kind="ask", prompt="q2", options=["a"])  # pending:还在等,不动

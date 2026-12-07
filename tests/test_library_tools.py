@@ -474,6 +474,7 @@ def test_publish_refuses_unrecorded_destination_changes(isolated, publish_dirs, 
     entry.write_text("手工更新")
     assert "未登记的改动" in run(builtin.publish_website, publish_dirs)
     assert entry.read_text() == "手工更新"
+    assert len(approved) == 1  # 只批准首次有效发布，不弹注定无法执行的覆盖请求
 
 
 @pytest.mark.parametrize("target", ["site"])

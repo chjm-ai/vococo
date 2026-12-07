@@ -130,6 +130,13 @@ def _watermark(c, session_key: str) -> int:
     return row[0] if row else 0
 
 
+def starts_with_user_prompt(session_key: str, prompt: str) -> bool:
+    c = _conn()
+    row = c.execute("SELECT user_text FROM turns WHERE session_key=? AND id>? ORDER BY id LIMIT 1",
+                    (session_key, _watermark(c, session_key))).fetchone()
+    return bool(row and row[0] == prompt)
+
+
 def _loads_list(raw: str | None) -> list:
     """turns 里 images/audios/files 三列都是 JSON 列表;坏数据当空列表,别让整轮炸掉。"""
     try:
