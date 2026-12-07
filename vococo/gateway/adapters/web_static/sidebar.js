@@ -930,6 +930,7 @@ function renderConvs(){
   $("#recentMainFilter").hidden=S.sideTab!=="recent";
   $("#recentShowMain").checked=S.recentShowMain;
   const box=$("#convBody"); box.innerHTML="";
+  box.classList.toggle("flat-list",S.sideTab==="pinned" || S.sideTab==="recent");
   if(S.sideTab==="cron") box.append(buildCronOverviewRow());
   if(S.sideTab==="pinned") renderPinnedTab(box, awayFromChat);
   else if(S.sideTab==="recent") renderRecentTab(box, awayFromChat);

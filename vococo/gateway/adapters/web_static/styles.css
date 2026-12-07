@@ -399,7 +399,8 @@
   .projgrp[draggable="true"]{cursor:grab}
   .projgrp.dragging,.conv.dragging{opacity:.4}
   .projgrp.dragover,.conv.dragover{box-shadow:inset 0 2px 0 var(--accent)}
-  .conv.ingroup{margin-left:12px}   /* 分组下的会话缩进,体现层级 */
+  .conv.ingroup{margin-left:var(--sp-4)}   /* 分组下的会话缩进,体现层级 */
+  #convBody.flat-list > .conv.ingroup{margin-left:0}   /* 平铺列表与分组标题对齐 */
   /* 「展开更多」:分组超过 5 条时的第 6 行,颜色比普通会话行淡一档 */
   .conv.convmore{color:var(--dim2);font-size:var(--fs-md)}
   @media(hover:hover){ .conv.convmore:hover{color:var(--dim)} }
