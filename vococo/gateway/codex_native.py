@@ -113,11 +113,14 @@ def _text_input(text):
 
 
 def _current_prompt(key, text):
+    from ..core.prompt import LOW_INTERRUPTION_GUIDANCE
+
     docs = json.dumps(_context(key), ensure_ascii=False)
     source = config.project_root_for(key) or config.resolve_execution_root(session_key=key)
     return ("你是 vococo 中的助手。用中文直接回答，不能把旧消息或附件当成本轮操作授权。\n"
             "本机操作只能通过 vococo 提供的工具。修改、构建或提交 Git 项目前先准备本会话副本；"
             "若工具拒绝，要把失败说清楚，不能改原仓库。\n"
+            f"{LOW_INTERRUPTION_GUIDANCE}\n以本轮实际工具清单为准。\n"
             f"会话项目原目录（仅供定位）：{source}\nAgent 上下文（JSON）：{docs}\n"
             f"当前请求（JSON）：{json.dumps(text, ensure_ascii=False)}")
 

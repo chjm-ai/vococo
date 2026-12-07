@@ -88,6 +88,25 @@ def test_expire_all_pending_and_close_asks(isolated):
     assert notices.get(b)["status"] == "expired"  # 审批不受影响
 
 
+def test_repository_choice_rebinds_same_card_after_automatic_close_not_manual_dismiss(isolated):
+    key = "session:no-repo"
+    reason = "需要确认代码仓库"
+    nid = notices.add(session_key=key, kind="ask", prompt="指定仓库？", options=["指定已有仓库"],
+                      status="expired", clarify_id="cid-repo", reason=reason, tool="prepare_repository",
+                      source_turn_id=1, resume_model="agy-native:test")
+    notices.close_asks_for_session(key)
+    assert not notices.refresh_repository_choice(key, reason, 2, "agy-native:other")
+    assert notices.refresh_repository_choice(key, reason, 2, "agy-native:test")
+    [current] = notices.list_open()
+    assert current["id"] != nid
+    assert (current["clarify_id"], current["source_turn_id"]) == (None, 2)
+    assert notices.by_clarify("cid-repo") is None
+    assert not anyio.run(notice_actions.act, nid, "指定已有仓库")["ok"]
+    notices.set_status(current["id"], "dismissed")
+    assert not notices.refresh_repository_choice(key, reason, 3, "agy-native:test")
+    assert notices.list_open() == []
+
+
 # ── 事后处理 ────────────────────────────────────────────────────────────
 def test_act_late_ask_resumes_session(resumed):
     nid = _expired_ask()
@@ -215,8 +234,8 @@ def test_morning_digest_once_per_day_and_skips_muted_cron_notices(isolated, monk
     job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
     scheduler.set_job_reminders(job["id"], False)
     notices.add(session_key=job["conv"], kind="approval", prompt="静音审批", status="expired")
-    notices.add(session_key=config.SESSION_KEY, source_session_key=job["conv"],
-                kind="decision", prompt="静音任务转到主会话的待决事项", status="expired")
+    notices.put_decision(config.SESSION_KEY, "cron-test", "静音任务转到主会话的待决事项", ["接受", "拒绝"],
+                         source_session_key=job["conv"])
     assert len(notices.list_open()) == 4  # 铃铛里仍可手动查看。
     at7 = datetime.datetime.now().replace(hour=7, minute=59)
     at8 = datetime.datetime.now().replace(hour=8, minute=1)

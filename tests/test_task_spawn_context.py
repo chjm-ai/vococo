@@ -64,6 +64,31 @@ async def test_dispatched_task_runs_under_its_own_session(env, monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_task_append_carries_original_limits_without_storing_duplicate_message(env, isolated, monkeypatch):
+    prompts = []
+
+    async def fake_stream_turn(history, prompt, **kw):
+        prompts.append((prompt, kw.get("task_context")))
+        yield Done(AgentReply(text="完成", tool_calls=[], cost_usd=None, is_error=False))
+
+    monkeypatch.setattr(task_runner, "stream_turn", fake_stream_turn)
+    monkeypatch.setattr(notify, "on_task_terminal", _noop)
+    original_prompt = "迁移背景\n" + "说明" * 1800 + "只离线，不装包。" + "资料" * 1800
+    task = task_runner.dispatch(title="迁移", prompt=original_prompt, origin="chat", cwd=str(isolated))
+    await task_runner._running[task["id"]]
+    await task_runner.append(task["id"], "继续下一批", fresh=True)
+    await task_runner._running[task["id"]]
+    prompt, original = prompts[-1]
+    assert "继续下一批" in prompt and "只离线，不装包" not in prompt
+    assert original == original_prompt
+    key = task["session_key"]
+    assert session_store.load_recent(key)[-1].user == "继续下一批"
+    assert task_runner.continuation_context({**task, "origin": "cron"}, key, "最新指令") == ""
+    session_store.clear(key)
+    assert task_runner.continuation_context(task, key, "全新请求") == ""
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("is_error", [False, True])
 @pytest.mark.parametrize("switch_early", [False, True])
 @pytest.mark.parametrize("target", ["claude-sonnet-5-5", "gpt-6.1-sol"])

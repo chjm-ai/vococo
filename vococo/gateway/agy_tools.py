@@ -407,6 +407,7 @@ def _publish_source_in_workspace(source_dir: str, cwd: str | None) -> bool:
 
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
     from ..tools import danger
+    from ..tools.lark_documents import READ_OPERATIONS
     from .agy_trial import VOCOCO_MCP_READ, VOCOCO_MCP_WRITE, _APPROVAL_SECRET, _AUTH_HEADER, _approve_vococo_tool
     from .settings_store import vococo_enabled
     from referencing import Registry
@@ -420,8 +421,11 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         schema = {**tool.input_schema, "additionalProperties": False}
         if not Draft202012Validator(schema, registry=Registry()).is_valid(args):
             return _result("参数不符合工具定义。", error=True)
-        if name == "publish_website" and not _publish_source_in_workspace(args["source_dir"], danger.current_cwd()):
-            return _result("请把静态成品单独放进本轮工作区的发布子目录；不能发布交接材料、链接或工作区外的目录。", error=True)
+        if name == "publish_website":
+            if ('entry_file' in args) == ('source_dir' in args):
+                return _result('必须且只能指定 entry_file 或 source_dir。', error=True)
+            if 'source_dir' in args and not _publish_source_in_workspace(args['source_dir'], danger.current_cwd()):
+                return _result('发布打包失败：静态目录须在本轮工作区；工作树里的单文件 Demo 请使用 entry_file。', error=True)
     # 外部 schema 只用于展示；正则和远程引用由工具自己的服务器处理，不在网关运行。
     detail = json.dumps(args, ensure_ascii=False, sort_keys=True)
     values = binding.external.values if binding.external else ()
@@ -435,7 +439,7 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         if not _brain_available(binding, name):
             return _result("后台进度会自动回传，或该工具已被禁用，本次未执行。", error=True)
         read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ)
-                                  or (name == "lark_document" and args.get("operation") == "fetch"))
+                                  or (name == "lark_document" and args.get("operation") in READ_OPERATIONS))
         if not read_only:
             fingerprint = _fingerprint(name, args)
             if fingerprint in binding.writes:
@@ -472,6 +476,10 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
             result = await tool.handler(args)
             if name == "prepare_repository" and binding.repository_setup is not None:
                 binding.repository_setup.preparation_result(result)
+            if (name == 'publish_website' and result.get('isError')
+                    and (result.get('structuredContent') or {}).get('publication_snapshot_changed')):
+                # 只有确定未触碰站点且旧审批失效，才允许按新快照重新请求审批。
+                binding.writes.discard(fingerprint)
         if (binding.dispatch is not None and name in {"vococo_create_task", "vococo_continue_task"}
                 and not result.get("isError")):
             binding.dispatch.accept(result["structuredContent"])

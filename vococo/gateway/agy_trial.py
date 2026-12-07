@@ -1003,7 +1003,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     from ..core.agent import (
         AgentReply, ContextUsage, Done, TextDelta, ThinkingDelta, ToolFinished, ToolInput, ToolStarted,
     )
-    from ..core.prompt import load_reply_preferences
+    from ..core.prompt import LOW_INTERRUPTION_GUIDANCE, load_reply_preferences
     from ..memory import agents, session_store
     from ..tools import danger, repository_gate
     from . import agy_acp, agy_handoff, agy_repository, agy_tools
@@ -1143,7 +1143,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                                 f"{history}")
             attachment_note, image_blocks = await asyncio.to_thread(_native_attachment_prompt, images, files)
             tools_note = ("\n本轮可通过 `vococo-web` 工具访问作品库、工作台、飞书和定时任务；"
-                          "`show_html` 只展示预览。用户明确要求公开发布时才调用 `publish_website`，"
+                          "`show_html` 只展示预览。用户明确要求公开发布时才调用 `publish_website`。"
+                          "更新已有仓库的单文件 Demo 时复用当前会话已知的工作树，把完整 HTML 路径传为 `entry_file`，不复制到临时目录、不重复问仓库。"
                           "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
                           "以工具实际清单及审批回执为准。" if builtin_server else "")
             if builtin_server and not agy_tools._denied("prepare_repository", denied):
@@ -1151,7 +1152,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"
                                "已挂载的工具按实际清单调用；已配置但启动或发现失败的不应解释为没有配置。")
-            turn_prompt = f"{_ACP_NOTE}{tools_note}{style_note}{handoff_note}{attachment_note}\n\n用户消息：\n{prompt}"
+            turn_prompt = (f"{_ACP_NOTE}{tools_note}\n\n{LOW_INTERRUPTION_GUIDANCE}"
+                           f"{style_note}{handoff_note}{attachment_note}\n\n用户消息：\n{prompt}")
             attachment_options = {"image_blocks": image_blocks} if image_blocks else {}
 
             context_usage = (0, 0)

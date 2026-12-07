@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import shlex
@@ -287,16 +288,27 @@ async def unpublish(slug: str, *, target: dict | None = None) -> dict:
         return {'deactivation': 'unknown', 'error': f'下线回执未知：{exc}；不要盲目重试，请核对远端备份'}
 
 
-async def _verify(url: str) -> dict:
+async def _verify(url: str, expected_index: str) -> dict:
     import aiohttp
+    from .publishing import _MAX_BYTES
 
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10)) as response:
-                return {"http_verification": "verified" if response.status == 200 else "pending",
-                        "http_status": response.status}
+                result = {'http_verification': 'pending', 'http_status': response.status}
+                if response.status != 200:
+                    return result
+                digest, size = hashlib.sha256(), 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > _MAX_BYTES:
+                        return {**result, 'http_content_matches': False}
+                    digest.update(chunk)
+                if digest.hexdigest() != expected_index:
+                    return {**result, 'http_content_matches': False}
+                return {**result, 'http_verification': 'verified', 'http_content_matches': True}
     except Exception as exc:
-        return {"http_verification": "pending", "http_error": str(exc)}
+        return {'http_verification': 'pending', 'http_error': str(exc)}
 
 
 async def publish(source: Path, slug: str, approved_manifest: dict, *, target: dict | None = None) -> dict:
@@ -344,7 +356,11 @@ async def publish(source: Path, slug: str, approved_manifest: dict, *, target: d
                     "deployment_fingerprint": target_fingerprint(target)}
         if activated.get("manifest_warning"):
             metadata["manifest_warning"] = activated["manifest_warning"]
-        metadata.update(await _verify(f"{target['public_origin']}/{slug}/"))
+        try:
+            metadata.update(await _verify(f"{target['public_origin']}/{slug}/", approved_manifest['index.html']))
+        except asyncio.CancelledError:
+            # 已确认激活，取消验活也要把激活回执交给调用方登记。
+            metadata.update(http_verification='pending', cancellation_requested=True)
         result = {"url": f"{target['public_origin']}/{slug}/", "source_key": f"publish:kimmy:{slug}",
                   "activation": "succeeded", "metadata": metadata, "event_key": f"publish:{version}"}
         return result

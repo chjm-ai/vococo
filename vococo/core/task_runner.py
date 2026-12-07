@@ -451,6 +451,19 @@ async def _run(task_id: str, turn_text: str | None = None, *, fresh: bool = Fals
             await _run_with_workspace(task_id, turn_text, fresh=fresh, **opts)
 
 
+def continuation_context(task: dict | None, session_key: str, instruction: str) -> str:
+    # cron 每次提供最新任务正文；/clear 后不恢复已丢弃的原任务。
+    if not task or task.get("origin") == "cron":
+        return ""
+    original = task.get("prompt") or ""
+    if not original or not session_store.starts_with_user_prompt(session_key, original):
+        return ""
+    original = danger.redact_secrets(original.strip())
+    if not original or original == instruction.strip():
+        return ""
+    return original
+
+
 def _approval_instruction(retry: ApprovalRetry, task: dict) -> str:
     if retry.resume:
         return ("主人补批了原轮等待的操作。只重试当时被拦截的那一步，先核对是否已经执行；"
@@ -586,6 +599,9 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         elif turn_text is not None and tasks.automatic_access(row).get("remote_brain") is True:
             execution["require_resume"] = True
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
+        if turn_text is not None and not approval_retry:
+            if original := continuation_context(row, session_key, instruction):
+                execution["task_context"] = original
         async for ev in stream_run(
             shared, instruction + _SUMMARY_TAG_INSTRUCTION, stream_fn=stream_turn, model=model, cwd=effective_cwd,
             allow_precompact=not approval_retry,

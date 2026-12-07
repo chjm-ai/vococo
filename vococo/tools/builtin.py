@@ -1250,12 +1250,17 @@ async def ask_user(args: dict) -> dict:
     "适合定时复盘、后台任务里攒下的待决事项(主人在线、要当场答案时用 ask_user)。"
     "question:要拍板的事,写清背景、各选项的后果和你的建议(markdown,600 字内);"
     "options:2-4 个互斥选项,每个 20 字内。主人选了之后,选择会作为新消息发回本 Agent 的主会话,"
-    "由它接着执行。一件事调一次,别把几件事塞进一条;只需主人本人动手(扫码、实名、付款)的事不用它。",
+    "由它接着执行。重复巡检或复盘必须沿用同一 topic（业务-议题的稳定短名，不含日期或轮次）；"
+    "question 首行是固定的决策标题，新证据写后面，只静默更新原卡；已处理的议题不自动重开。"
+    "只有结论、影响或硬截止日实质变化时填 change，说明具体变化。"
+    "只读排查、汇报和用户本人才能做的事（扫码、实名、付款）不用本工具；危险操作走正式审批，不另建决策卡。",
     {
         "type": "object",
         "properties": {
             "question": {"type": "string"},
             "options": {"type": "array", "items": {"type": "string"}},
+            "topic": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+            "change": {"type": "string", "maxLength": 200},
         },
         "required": ["question", "options"],
     },
@@ -1268,6 +1273,11 @@ async def request_decision(args: dict) -> dict:
     options = list(dict.fromkeys(str(o).strip()[:40] for o in (args.get("options") or []) if str(o).strip()))
     if not question or not 2 <= len(options) <= 4:
         return _ok("request_decision 需要非空 question 和 2-4 个选项。")
+    topic = args.get("topic", "")
+    change = (args.get("change") or "").strip()[:200]
+    if (not isinstance(topic, str) or (topic and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", topic))
+            or (change and not topic)):
+        return _ok("topic 只接受最多 64 位的小写字母、数字及连字符；重提必须给出稳定 topic。")
     sk = danger.current_session_key()
     try:
         agent = agents.agent_for_session(sk) if sk else None
@@ -1279,13 +1289,24 @@ async def request_decision(args: dict) -> dict:
     if notice_actions.conv_of(target) is None:  # 非网页会话选了也发不回去,改发主会话
         target, agent = config.SESSION_KEY, None
     where = f"「{agent['name']}」的主会话" if agent else "主会话"
-    before = {n["id"] for n in notices.list_open()}
-    nid = notices.add(
-        session_key=target, kind="decision", prompt=question[:2000], options=options,
-        status="expired", reason="decision", detail=question[:500], source_session_key=sk or None,
-    )
-    if nid in before:  # 同一件事已经在铃铛里等着了(add 按问题去重),不重复推送
-        return _ok("这件事已经在铃铛里等主人拍板了,不用重复提;接着做别的。")
+    if topic:
+        if change:
+            question = f"{question[:1760]}\n\n重提原因：{change}"
+        nid, result = notices.put_decision(target, topic, question, options, change=change, source_session_key=sk or None)
+        if result != "notify":
+            return _ok({
+                "updated": "已静默更新原卡，未再次推送；继续处理不受阻的事项。",
+                "unchanged": "这件事已经在铃铛里，不用重复提。",
+                "closed": "本议题已处理或忽略，不自动重开；无实质变化只记入汇报。",
+                "busy": "原卡正在处理，未再登记。",
+                "needs_change": "原卡标题和选项未改。只有实质变化才可说明 change 后更换决策内容。"
+            }[result])
+    else:
+        before = {n["id"] for n in notices.list_open()}
+        nid = notices.add(session_key=target, kind="decision", prompt=question, options=options,
+                          status="expired", reason="decision", detail=question, source_session_key=sk or None)
+        if nid in before:
+            return _ok("这件事已经在铃铛里等主人拍板了,不用重复提;接着做别的。")
     if not danger._in_quiet_hours():
         try:
             from ..gateway.adapters.web_push import PUSH
@@ -2117,22 +2138,28 @@ async def collect_library_item(args: dict) -> dict:
     "业务仓库既有部署脚本、CI/CD 不受本工具限制，沿用仓库流程及原有审批。"
     "只有本工具管理的临时作品禁止手写 rsync/SSH 绕过发布审批及登记。"
     "target 白名单 local/kimmy/site；支持 local/kimmy static，site及后端类型明确未支持。"
-    "source_dir 是含 index.html 的干净静态目录绝对路径。需要危险审批；已登录网页在唯一发布选项待答时可直接回复「发布」，"
+    "单文件 Demo 优先传 entry_file：当前会话已准备工作树中自包含 HTML 的绝对路径，工具自动打包为 index.html，不要手动复制。"
+    "多文件静态产物传 source_dir：含 index.html 的干净静态目录绝对路径。两者只传一个。"
+    "先完成本地构建和验收；用户明确要求发布且范围清楚时，直接调用本工具走正式审批，不先用 ask_user/request_decision 重问。"
+    "已登录网页在唯一发布选项待答时可直接回复「发布」，"
     "也可在该轮超时后30分钟内补答一次，无需再点卡。补答只批准原站点和原文件；拒绝覆盖未登记改动。"
     "local不是私密空间：/pub/无需登录，绑定外网或有隧道时可能公开访问。"
     "Kimmy复用原deploy.sh，检查远端git/内容变更并备份后发布；回执区分激活与HTTP验活。"
     "收录失败用 collect_library_item 补记账，激活unknown不能盲目重新发布。",
     {"type": "object", "properties": {
         "target": {"type": "string", "enum": ["local", "kimmy", "site"]},
-        "slug": {"type": "string"}, "source_dir": {"type": "string"}, "title": {"type": "string"},
-        "type": {"type": "string", "enum": ["static", "node", "python"]}},
-     "required": ["target", "slug", "source_dir", "title", "type"]},
+        "slug": {"type": "string"}, "source_dir": {"type": "string"}, "entry_file": {"type": "string"},
+        "title": {"type": "string"}, "type": {"type": "string", "enum": ["static", "node", "python"]}},
+     "required": ["target", "slug", "title", "type"]},
 )
 async def publish_website(args: dict) -> dict:
     from . import publishing
 
     try:
         published = await publishing.publish(args)
+    except publishing.EntryChangedError as exc:
+        return {**_ok(f"发布未完成：{exc}"), "isError": True,
+                "structuredContent": {"publication_snapshot_changed": True}}
     except Exception as exc:
         return _ok(f"发布未完成：{exc}") | {"isError": True}
     if published["activation"] != "succeeded":
@@ -2163,7 +2190,9 @@ async def publish_website(args: dict) -> dict:
             cover = {"cover_status": "pending", "cover_error": str(exc),
                      "cover_retry": {"id": receipt["library_id"]}}
     verification = published["metadata"]["http_verification"]
-    status = "HTTP 验活通过。" if verification == "verified" else "访问待验证；激活成功不等于公网可访问。"
+    status = "HTTP 验活通过，线上入口内容与发布快照一致。" if verification == "verified" else "访问待验证；激活成功不等于公网可访问。"
+    if published["metadata"].get("http_content_matches") is False:
+        status = "公网入口返回的内容与本版发布快照不一致，更新待验证；不要直接重发。"
     cover_text = "封面已更新。" if cover["cover_status"] == "ready" else "封面待生成；不会重新发布。"
     return _library_result(f"站点已激活；{status}{cover_text}", {**published, **receipt, **cover})
 

@@ -38,7 +38,8 @@ def params(source):
     return {"target": "kimmy", "slug": "sample", "source_dir": str(source), "title": "示例", "type": "static"}
 
 
-@pytest.mark.parametrize("http,cleanup_fails", [("verified", False), ("pending", False), ("verified", True)])
+@pytest.mark.parametrize('http,cleanup_fails', [('verified', False), ('pending', False),
+                                                ('verified', True), ('cancelled', False)])
 def test_kimmy_requires_approval_and_registers_even_when_http_pending(isolated, params, monkeypatch, http, cleanup_fails):
     from vococo.memory import library
     calls = []
@@ -60,9 +61,12 @@ def test_kimmy_requires_approval_and_registers_even_when_http_pending(isolated, 
         assert argv[0] == "rsync" and "--delete" not in argv
         assert argv[-1].startswith("fake-publisher:/srv/fake-deploy/vococo-staging/sample-")
         return ""
-    async def verify(url):
-        assert url == "https://pub.example.com/sample/"
-        return {"http_verification": http}
+    async def verify(url, expected_index):
+        assert url == 'https://pub.example.com/sample/'
+        assert expected_index == hashlib.sha256(b'new site').hexdigest()
+        if http == 'cancelled':
+            raise asyncio.CancelledError
+        return {'http_verification': http}
     monkeypatch.setattr(publishing.danger, "require_approval", approve)
     monkeypatch.setattr(kimmy, "_remote", remote)
     monkeypatch.setattr(kimmy, "_command", command)
@@ -77,7 +81,10 @@ def test_kimmy_requires_approval_and_registers_even_when_http_pending(isolated, 
     text, receipt = run_tool(params)
     assert calls == ["approval", "inspect", "prepare", "upload", "activate"]
     assert receipt["library_id"]
-    assert receipt["metadata"]["http_verification"] == http
+    assert receipt['metadata']['http_verification'] == ('pending' if http == 'cancelled' else http)
+    if http == 'cancelled':
+        assert receipt['metadata']['cancellation_requested']
+        assert publishing.publication_state('publish:kimmy:sample')['status'] == 'active'
     assert receipt["source_key"] == "publish:kimmy:sample"
     assert library.get_item(receipt["library_id"])["url"] == "https://pub.example.com/sample/"
     if http == "pending":
@@ -123,7 +130,7 @@ def test_kimmy_upload_with_system_rsync_preserves_public_modes_and_source(source
         result = subprocess.run(local, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
         return result.stdout
-    async def verify(url):
+    async def verify(url, expected_index):
         return {"http_verification": "verified"}
     monkeypatch.setattr(kimmy, "_remote", remote)
     monkeypatch.setattr(kimmy, "_command", command)
@@ -163,9 +170,14 @@ def test_kimmy_unknown_activation_does_not_register_or_claim_failure_safe_to_rep
     assert not library.list_items()
 
 
-@pytest.mark.parametrize("status", [200, 503])
-def test_http_verification_never_follows_redirects(monkeypatch, status):
+@pytest.mark.parametrize('status,body,verified', [(200, b'new', True), (200, b'old', False),
+                                                 (302, b'new', False), (503, b'new', False)])
+def test_http_verification_requires_published_content_and_no_redirect(monkeypatch, status, body, verified):
     import aiohttp
+
+    async def chunks(_):
+        yield body
+
     class Response:
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
@@ -175,17 +187,20 @@ def test_http_verification_never_follows_redirects(monkeypatch, status):
             assert kwargs["allow_redirects"] is False
             response = Response()
             response.status = status
+            response.content = SimpleNamespace(iter_chunked=chunks)
             return response
-    monkeypatch.setattr(aiohttp, "ClientSession", Session)
-    result = asyncio.run(kimmy._verify("https://pub.example.com/sample/"))
-    assert result["http_verification"] == ("verified" if status == 200 else "pending")
+    monkeypatch.setattr(aiohttp, 'ClientSession', Session)
+    result = asyncio.run(kimmy._verify('https://pub.example.com/sample/', hashlib.sha256(b'new').hexdigest()))
+    assert result['http_verification'] == ('verified' if verified else 'pending')
+    if status == 200:
+        assert result['http_content_matches'] is verified
 
 
 def test_http_timeout_is_pending_not_activation_failure(monkeypatch):
     import aiohttp
     def fail(): raise TimeoutError("timeout")
     monkeypatch.setattr(aiohttp, "ClientSession", fail)
-    assert asyncio.run(kimmy._verify("https://pub.example.com/sample/"))["http_verification"] == "pending"
+    assert asyncio.run(kimmy._verify('https://pub.example.com/sample/', 'expected'))['http_verification'] == 'pending'
 
 
 @pytest.fixture
