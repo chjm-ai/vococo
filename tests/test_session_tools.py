@@ -380,6 +380,8 @@ async def test_second_instruction_is_refused_until_queued_turn_finishes(chat, br
     turn = session_store.start_turn(target, bridge[0][1])
     assert "error" in await call(source, "continue_session", args)
     session_store.finish_turn(turn, "完成")
+    assert "error" in await call(source, "continue_session", args)
+    sessions.dispatch_finished(target, bridge[0][1])
     assert (await call(source, "continue_session", args))["status"] == "queued"
     assert len(bridge) == 2
 

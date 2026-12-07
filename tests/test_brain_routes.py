@@ -280,6 +280,7 @@ async def _deferred_lark_task(client, monkeypatch, *, local_task=False, inherite
     from vococo.memory import notices
     from vococo.tools import lark_documents as lark
 
+    monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", False)
     access = {"mode": "standard", "remote_brain": True, "denied": ["WebSearch"],
               "capabilities": {"mcp": [], "skills": []}}
     if local_task:
@@ -1009,6 +1010,24 @@ async def test_continue_history_session_in_place_once(client, monkeypatch, archi
     # 目标上一轮尚未收尾时拒绝叠加第二条,不打断、不排队
     await post(client, "continue_task", {**payload, "idempotency_key": "hist-session-02",
                                          "instruction": "再发一次"}, 409)
+    assert len(delivery) == 1
+
+
+async def test_history_continuation_replay_returns_gateway_refusal(client, monkeypatch):
+    from vococo.gateway.adapters.base import Incoming
+    from vococo.gateway.adapters.web import WebAdapter
+    from vococo.gateway.run import GatewayRunner
+
+    key, _ = history_session()
+    delivery = fake_web(monkeypatch)
+    payload = {"id": key, "instruction": "继续核对", "idempotency_key": "history-outcome-01"}
+    assert (await post(client, "continue_task", payload))["status"] == "queued"
+    session_store.set_chosen_model(key, "agy-trial:gemini-3-pro")
+    adapter = WebAdapter()
+    monkeypatch.setattr(adapter, "_emit", lambda event: None)
+    await GatewayRunner([adapter])._dispatch(adapter, Incoming("web", key.removeprefix("web:"), delivery[0][1]))
+    result = await post(client, "continue_task", payload)
+    assert result["status"] == "settled" and "网页手动发送" in result["message"]
     assert len(delivery) == 1
 
 

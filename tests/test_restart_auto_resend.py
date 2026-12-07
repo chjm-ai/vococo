@@ -1,6 +1,4 @@
-"""重启还魂:除了发起 restart_self 的会话,其他被连坐打断的会话也要自动重发原话
-(不用等用户手动回到那个会话页面),见 gateway/run.py _auto_resend_interrupted。
-"""
+"""自重启只运行发起会话的验证计划，不重放被中断的其他会话。"""
 from __future__ import annotations
 
 import json
@@ -9,7 +7,6 @@ import pytest
 
 from vococo import config
 from vococo.gateway import core as gateway_core
-from vococo.gateway.adapters.base import Incoming
 from vococo.gateway.run import GatewayRunner
 from vococo.memory import session_store
 from vococo.tools import selfops
@@ -41,7 +38,7 @@ def resume_env(isolated, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_other_interrupted_sessions_auto_resent_after_self_restart(resume_env, monkeypatch):
+async def test_interrupted_session_history_survives_self_restart(resume_env, monkeypatch):
     calls = []
 
     async def fake_converse(key, text, model, sink, **kw):
@@ -75,7 +72,6 @@ async def test_other_interrupted_sessions_auto_resent_after_self_restart(resume_
 
     adapter = StubAdapter()
     runner = GatewayRunner(adapters=[adapter])
-    runner._recovered_interrupted = recovered
 
     async def fast_sleep(_):
         return None
@@ -83,35 +79,8 @@ async def test_other_interrupted_sessions_auto_resent_after_self_restart(resume_
     monkeypatch.setattr("vococo.gateway.run.anyio.sleep", fast_sleep)
     await runner._resume_after_restart()
 
-    # other 会话:被删掉的中断占位轮 + 原话重新入队(fake_converse 记到了同一句话)
-    assert (other_key, "帮我查一下天气") in calls
-    # 发起会话只走了还魂验证那一条路径(调用一次,且不是被当成"其他会话"又重发了
-    # 原话"改代码并重启"——那样就是被 _auto_resend_interrupted 重复处理了)
-    initiator_calls = [c for c in calls if c[0] == initiator_key]
-    assert len(initiator_calls) == 1
-    assert initiator_calls[0][1] != "改代码并重启"
-
-
-@pytest.mark.anyio
-async def test_stale_turn_id_skipped_without_crash(resume_env, monkeypatch):
-    """重发前该轮已经不是"最新一轮"(比如用户已经手动处理过)—— 跳过,不炸。"""
-    async def fake_converse(key, text, model, sink, **kw):
-        pass
-
-    monkeypatch.setattr(gateway_core, "converse", fake_converse)
-
-    key = config.resolve_session_key("web", "race")
-    session_store.start_turn(key, "第一句")
-    recovered = session_store.recover_interrupted_turns()
-    assert len(recovered) == 1
-
-    # 模拟"重发前用户已经手动又发了一条,占了'最新一轮'的位置"
-    session_store.start_turn(key, "第二句(用户手动重发的)")
-
-    adapter = StubAdapter()
-    runner = GatewayRunner(adapters=[adapter])
-    runner._recovered_interrupted = recovered
-    # 直接调用内部方法,跳过还魂/遗书部分
-    await runner._auto_resend_interrupted(exclude_key=None)
-    # 不应该误删用户手动发的那一轮
-    assert len(session_store.load_history(key)) == 2
+    assert len(calls) == 1 and calls[0][0] == initiator_key
+    assert calls[0][1] != "改代码并重启"
+    other = session_store.load_history(other_key)
+    assert len(other) == 1 and other[0]["id"] == recovered[0]["turn_id"]
+    assert "重启" in other[0]["assistant"]

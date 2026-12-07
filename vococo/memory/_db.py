@@ -179,6 +179,8 @@ def conn() -> sqlite3.Connection:
         turn_cols = {r[1] for r in _DB.execute("PRAGMA table_info(turns)")}
         if "source_access" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN source_access TEXT")
+        if "retry_model" not in turn_cols:
+            _DB.execute("ALTER TABLE turns ADD COLUMN retry_model TEXT")
         if "failed" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN failed INTEGER NOT NULL DEFAULT 0")
         if "replay_excluded" not in turn_cols:

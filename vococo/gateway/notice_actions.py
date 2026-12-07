@@ -33,6 +33,7 @@ from ..memory import notices
 APPROVE_LABELS = ("允许一次", "本次会话都允许", "本轮任务都允许", "永远允许")
 DENY_LABEL = "拒绝"
 RERUN_LABEL = "用当前模型重新执行"
+MANUAL_APPROVAL = "审批已过期，未执行也未发放授权。请回网页手动继续；如是跨会话续接，可直接在目标会话发送。"
 
 
 def conv_of(session_key: str) -> str | None:
@@ -124,7 +125,7 @@ def _act_task_approval(n: dict, task: dict, access: dict, label: str, conv: str 
         resume = session_store.get_sdk_session_id(key)
         if (not resume or resume != n["resume_sdk"] or model != n["resume_model"]
                 or not n["operation_key"] or not n["source_turn_id"]
-                or session_store.latest_turn_id(key) != n["source_turn_id"]):
+                or session_store.latest_user_turn_id(key) != n["source_turn_id"]):
             if not notices.set_status(n["id"], "approved_unrun", label, expected=n["status"]):
                 return {"ok": False, "error": "这条审批状态已变化，请刷新"}
             return {"ok": True, "recovery": True, "conv": conv,
@@ -147,7 +148,7 @@ async def _resume_late_ask(n: dict, text: str, conv: str | None) -> str:
         raise RuntimeError("原生模型已切换，请在原会话直接回复仓库路径")
     if conv is None or not web_bridge.available() or session_store.is_deleted_web_session(key):
         raise RuntimeError("原会话没有可用的网页入口")
-    if n["source_turn_id"] != session_store.latest_turn_id(key):
+    if n["source_turn_id"] != session_store.latest_user_turn_id(key):
         raise RuntimeError("原会话已有新消息，请直接回复当前要用的仓库路径")
     text += "\n请先向我索取确认的绝对路径；此选择不是写入或建仓审批。"
     await web_bridge.continue_session(conv, text, agy_trial_model=model)
@@ -182,6 +183,8 @@ async def act(notice_id: str, label: str) -> dict:
         return _act_review(n, label)
     conv = conv_of(n["session_key"])
     if n["status"] in notices.RECOVERY_STATUSES:
+        if n["answer"] == MANUAL_APPROVAL:
+            return {"ok": False, "error": MANUAL_APPROVAL}
         if n["kind"] != "approval" or label != RERUN_LABEL:
             return {"ok": False, "error": "这条审批已处理，只能明确确认重跑"}
         task, access, restricted = _approval_scope(n)
@@ -202,8 +205,16 @@ async def act(notice_id: str, label: str) -> dict:
             return {"ok": False, "error": "选项不存在"}
         if session_store.is_deleted_web_session(n["session_key"]):
             return {"ok": False, "error": "原会话已删除"}
-        if session_store.get_chosen_model(n["session_key"]).startswith("codex-native:"):
+        model = session_store.get_chosen_model(n["session_key"])
+        if model.startswith("codex-native:"):
             return {"ok": False, "error": "Codex 原生不从通知中自动重跑。请回原会话手动重试，本次未发放授权。"}
+        from .agy_trial import WRITE_APPROVAL_REASON
+
+        if n["reason"] == WRITE_APPROVAL_REASON or model.startswith(("agy-native:", "agy-trial:")):
+            # 现场请求已结束，通知只存展示摘要，不能把它当获批的原始操作重放。
+            if not notices.set_status(notice_id, "approved_unrun", MANUAL_APPROVAL, expected=n["status"]):
+                return {"ok": False, "error": "审批状态已变化，请刷新"}
+            return {"ok": True, "recovery": True, "message": MANUAL_APPROVAL, "conv": conv}
         task, access, restricted = _approval_scope(n)
         if restricted:
             if not task or access is None:
@@ -257,7 +268,7 @@ def accept_publish_reply(session_key: str, reply_to: str) -> tuple[bool, str]:
     from ..tools import danger
     from . import clarify
 
-    turn = session_store.latest_turn_id(session_key)
+    turn = session_store.latest_user_turn_id(session_key)
     n = notices.single_turn_approval(session_key, turn) if turn else None
     if (not n or n['reason'] != danger.PUBLISH_REASON or not n['operation_key']
             or _approval_scope(n)[2]):

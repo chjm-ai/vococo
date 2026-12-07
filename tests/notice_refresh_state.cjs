@@ -30,6 +30,14 @@ test("等待中的提问可忽略，但审批仍须明确回应", ()=>{
   assert.doesNotMatch(page.noticeItemHtml({...pending, kind:"approval"}), /data-ntdismiss/);
 });
 
+test("过期原生审批卡显示未执行和手动入口", ()=>{
+  const {page} = setup();
+  const html = page.noticeItemHtml({...pending, kind:"approval", status:"approved_unrun", manual:true, options:[]});
+  assert.match(html, /未执行 · 需手动继续/);
+  assert.match(html, /data-ntgo/);
+  assert.doesNotMatch(html, /data-ntact/);
+});
+
 test("铃铛请求期间收到超时事件也会再取最新状态", async()=>{
   let finishFirst, calls = 0;
   const response = item=>({ok:true, json:async()=>({items:[item]})});
@@ -53,7 +61,8 @@ test("SSE 重连后重新核对，不能复用断线前的请求", async()=>{
     return Promise.resolve({ok:true, json:async()=>({items:[]})});
   });
   const stream = fs.readFileSync(path.join(__dirname, "../vococo/gateway/adapters/web_static/stream.js"), "utf8");
-  Object.assign(page, {FetchSSE:class{}, reloadHistory(){}, taskTree:{schedule(){}}, checkShellVersion(){}});
+  Object.assign(page, {FetchSSE:class{}, reloadHistory(){}, loadConvs(){}, loadVoiceSidebar(){},
+    loadCronSidebar(){}, taskTree:{schedule(){}}, checkShellVersion(){}});
   vm.runInContext(stream.slice(stream.indexOf("function connect(){"), stream.indexOf("// 手机救命稻草")), page);
   const loading = page.loadNotices();
   page.connect();

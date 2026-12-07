@@ -30,7 +30,6 @@ class GatewayRunner:
         self._tg: anyio.abc.TaskGroup | None = None  # nursery,用于并发派发
         self._cancel_scopes: dict[str, anyio.CancelScope] = {}  # 每会话当前轮 CancelScope
         self._turn_finished: dict[str, anyio.Event] = {}  # 当前轮收尾信号,删除会话时等待它退出
-        self._recovered_interrupted: list[dict] = []  # 本次启动收尾的中断轮次(还魂用)
 
     async def push(self, platform: str, chat_id, text: str) -> None:
         adapter = self.adapters.get(platform)
@@ -93,6 +92,7 @@ class GatewayRunner:
         self.models[session_key] = model
 
     async def _dispatch(self, adapter: Adapter, inc: Incoming) -> None:
+        from ..core import dispatch, task_runner
         from ..tools import sessions
 
         pending = self._pending_dispatch.get(inc.session_key, 0) - 1
@@ -100,13 +100,12 @@ class GatewayRunner:
             self._pending_dispatch[inc.session_key] = pending
         else:
             self._pending_dispatch.pop(inc.session_key, None)
+        key = inc.session_key
+        source, receipt, remote_key = sessions.delivery_receipt(key, inc.text)
+        outcome = "未确认执行结果，请在目标会话核对后再重试。"
+        restart = False
         try:
             # 入队后也可能出现待答问题，跨会话指令不能变成审批/提问的答案。
-            # 判定与释放都按本条文本取标记:同目标先后两条续接时,先到的不会把后到的当自己。
-            from ..core import task_runner
-
-            from ..core import dispatch
-
             automatic = bool((inc.source_access or {}).get("dispatch_resume"))
             if automatic and not dispatch.valid_resume(inc.session_key, inc.source_access):
                 return
@@ -118,24 +117,57 @@ class GatewayRunner:
                 if automatic:
                     dispatch.defer_resume(inc.session_key, inc.source_access)
                 else:
-                    await adapter.send(inc.chat_id, "跨会话指令未执行：目标忙碌或正在等待用户回答，请处理后重试。")
+                    outcome = "未执行：目标忙碌或正在等待用户回答，请处理后重试。"
+                    await adapter.send(inc.chat_id, f"跨会话指令{outcome}")
                 return
-            await self._dispatch_one(adapter, inc)
+            result = await self._dispatch_one(adapter, inc)
+            if result is not None:
+                text, restart = result
+                outcome = text or outcome
         finally:
-            sessions.dispatch_finished(inc.session_key, inc.text)
-            from ..core import dispatch
+            sessions.dispatch_finished(key, inc.text)
+            dispatch.fail_resume(key, inc.source_access)
+            if remote_key:
+                from .brain_routes import record_history_outcome
 
-            dispatch.fail_resume(inc.session_key, inc.source_access)
+                try:
+                    record_history_outcome(remote_key, key, outcome)
+                except Exception:
+                    print("[续接] 外部回执未能持久化", flush=True)
+            if source:
+                self._continuation_receipt(adapter, source, key, receipt, outcome)
+        # 来源回执和轮次均持久化之后，才能消费退出请求。
+        if restart:
+            await selfops.exit_for_restart(adapter, inc.chat_id, key)
 
-    async def _dispatch_one(self, adapter: Adapter, inc: Incoming) -> None:
+    def _continuation_receipt(self, adapter: Adapter, source: str, target: str,
+                              receipt: str, outcome: str) -> None:
+        if adapter.platform != "web" or session_store.is_deleted_web_session(source):
+            return
+        if not session_store.find_session(source):
+            return
+        text = f"续接回执（`{target}`）：{outcome}"
+        try:
+            session_store.append_external(source, text, f"continuation:{receipt}")
+            sync = getattr(adapter, "sync_external_result", None)
+            if sync is not None:
+                sync(source)
+        except Exception:
+            # 回执投递失败不能覆盖目标轮的执行结果。
+            print("[续接] 来源回执未完整送达", flush=True)
+
+    async def _dispatch_one(self, adapter: Adapter, inc: Incoming) -> tuple[str | None, bool] | None:
         wait_open = getattr(adapter, "wait_session_open", None)
         if wait_open is not None and not await wait_open(inc.session_key):
-            return
+            return "未执行：目标会话已关闭。", False
         # clarify 回复必须在【拿锁前】拦截:发起 ask_user 的那一轮还占着会话锁、
         # 阻塞等回答,若这里再去抢同一把锁就死锁。
+        from ..tools import sessions
+
         automatic = bool((inc.source_access or {}).get("dispatch_resume"))
-        if not automatic and await self._try_clarify(adapter, inc):
-            return
+        queued = sessions.is_queued_instruction(inc.session_key, inc.text)
+        if not (automatic or queued or inc.retry_turn) and await self._try_clarify(adapter, inc):
+            return None
         # 同一会话排队串行(防并发写库/串消息),不同会话并发互不阻塞。
         # 整体 try 兜底:start_soon 的子任务若抛异常会炸掉 nursery。
         while True:
@@ -150,20 +182,19 @@ class GatewayRunner:
                             dispatch.defer_resume(inc.session_key, inc.source_access)
                             return
                     try:
-                        await self._handle(adapter, inc)
+                        outcome = await self._handle(adapter, inc)
                     except Exception as e:
+                        from ..core.task_runner import ForegroundBusy
+
                         try:
                             await adapter.send(inc.chat_id, f"⚠️ 出错了:{e}")
                         except Exception:
                             pass
+                        outcome = str(e) if isinstance(e, ForegroundBusy) else "执行异常，请到目标会话核对结果后再重试。"
                     break
             if wait_open is None or not await wait_open(inc.session_key):
                 return
-        # 自我重启安排在【本轮完整结束、历史已落库】之后:不杀半条消息,
-        # 也不自己 spawn 新进程 —— 退出即可,拉起交给 run.sh 守护循环(单实例)
-        # 消费 pop 以确保只退出一次(即使有多条后续消息进来也不重复)
-        if selfops.pop_restart_pending(inc.session_key) is not None:
-            await selfops.exit_for_restart(adapter, inc.chat_id, inc.session_key)
+        return outcome, selfops.pop_restart_pending(inc.session_key) is not None
 
     async def _try_clarify(self, adapter: Adapter, inc: Incoming) -> bool:
         """把入站消息当作对某个待答 clarify 的回答来消费;消费了返回 True。"""
@@ -208,13 +239,22 @@ class GatewayRunner:
             return f"(没处理成:{res.get('error')})"
         return res["message"] if n["kind"] == "approval" else f"已按你选的「{label}」接着处理。"
 
-    async def _handle(self, adapter: Adapter, inc: Incoming) -> None:
+    async def _handle(self, adapter: Adapter, inc: Incoming) -> str | None:
         async with session_lease(inc.session_key):
-            if not session_store.is_deleted_web_session(inc.session_key):
-                await self._handle_with_workspace(adapter, inc)
+            if session_store.is_deleted_web_session(inc.session_key):
+                return "未执行：目标会话已删除。"
+            return await self._handle_with_workspace(adapter, inc)
 
-    async def _handle_with_workspace(self, adapter: Adapter, inc: Incoming) -> None:
+    async def _handle_with_workspace(self, adapter: Adapter, inc: Incoming) -> str | None:
+        from ..tools import sessions
+
         key = inc.session_key
+        if sessions.is_queued_instruction(key, inc.text):
+            error = ("目标正在等用户回答。" if clarify.has_pending(key)
+                     else sessions.native_delivery_error(key))
+            if error:
+                await adapter.send(inc.chat_id, f"跨会话续接未执行：{error}")
+                return f"未执行：{error}"
         # 人工续聊链路:用户手动给这个会话发消息 = 重新激活它(归档只该滤掉静默
         # 会话)——自动取消归档,任何会话(web: 普通对话 / task: 后台任务)一视同仁,
         # 否则归档中的会话在侧边栏「工作中」过滤下不可见,续聊完也找不到
@@ -252,6 +292,15 @@ class GatewayRunner:
             model = model or config.MODEL
             session_store.set_chosen_model(key, model)
             self.models[key] = model
+        if inc.retry_turn is not None:
+            from ..core import task_runner
+
+            turn_id, expected_model, segment = inc.retry_turn
+            if (model != expected_model or session_store.engine_context(key).get("segment") != segment
+                    or session_store.retry_text(key, turn_id, model) != inc.text
+                    or clarify.has_pending(key) or task_runner.session_busy(key)):
+                await adapter.send(inc.chat_id, "重新生成未执行：原轮、模型或会话状态已变化。原记录保留。")
+                return
         compact_flag = False  # /compact 命令:不短路,走下方 converse 的压缩轮
         if core.is_command(inc.text):
             outcome = core.handle_command(inc.text, key, model)
@@ -306,11 +355,12 @@ class GatewayRunner:
         finished = anyio.Event()
         self._cancel_scopes[key] = scope
         self._turn_finished[key] = finished
+        reply = None
         try:
             with scope:
                 try:
                     with anyio.fail_after(config.AGENT_TURN_TIMEOUT):  # 单轮硬超时(含等 clarify)
-                        await core.converse(
+                        reply = await core.converse(
                             key, inc.text, model, adapter.make_sink(inc.chat_id),
                             images=inc.images, audios=inc.audios, files=inc.files,
                             videos=inc.videos,
@@ -318,10 +368,11 @@ class GatewayRunner:
                             is_explicit_project_override=is_explicit_project_override,
                             compact=compact_flag, source_access=inc.source_access,
                             allow_agy_trial=allow_agy_trial,
-                            codex_session_refs=inc.codex_session_refs,
+                            codex_session_refs=inc.codex_session_refs, allow_interrupt=inc.retry_turn is None,
+                            manual_web=inc.manual_web,
                         )
                 except TimeoutError:
-                    pass  # 超时静默处理,不向用户发送错误消息
+                    return "目标执行超时，请先核对已有结果，不要直接重发。"
         finally:
             self._cancel_scopes.pop(key, None)
             if self._turn_finished.get(key) is finished:
@@ -330,6 +381,11 @@ class GatewayRunner:
             clarify.mark_inactive(key)
             clarify.reset_current(token)
             clarify.clear_session(key)  # 轮结束,取消任何还挂着的 clarify
+        if reply is None:
+            return "未生成完整回复，请到目标会话核对。"
+        if reply.is_error:
+            return "目标执行报错，请到目标会话核对详情。"
+        return "目标已生成回复，请到目标会话查看。"
 
     async def _serve(self, adapter: Adapter) -> None:
         # 监督:adapter 整体挂了也只重启它自己,不连累调度器/其它 adapter
@@ -347,23 +403,13 @@ class GatewayRunner:
                 await anyio.sleep(5)
 
     async def _resume_after_restart(self) -> None:
-        """自我重启后的「还魂」:读遗书(读完即删,至多一次)→ 回原对话注入验证指令,
-        并把重启前【连坐被打断的其他会话】自动重发一遍(见 _auto_resend_interrupted)。
-
-        agent 改完自身代码用 restart_self 重启后,新进程从这里接上:
-        往原对话派发一条系统消息,走和真实用户消息完全相同的 _dispatch 流水线
-        (锁/clarify 上下文/流式 sink/历史落库全都一致)。
-
-        只在【确实是 restart_self 触发的重启】(读到遗书)时才自动重发其他会话——
-        普通崩溃重启没有遗书,故意不做这个连带处理:一句会稳定触发崩溃的消息若
-        被无限自动重发,会把偶发崩溃放大成"重发→再崩→再重发"的消息风暴。
-        """
+        """自我重启后只向原会话回放明确保存的验证计划，不重放其他中断任务。"""
         task = selfops.consume_resume()
         rolled_back = selfops.consume_rollback_flag()  # 无遗书也消费,清掉陈旧标记
         if task is None:
             return
         await anyio.sleep(3)  # 等 adapter 起好(web 端口绑定 / TG 轮询就绪)
-        await self._auto_resend_interrupted(exclude_key=task.get("session_key"))
+        # 其他中断轮次保留历史，由用户核对执行结果后决定是否重试。
 
         # 语音模式:GatewayRunner 没有 voice adapter, 暂存给 _handle_send 消费
         if task.get("platform") == "voice":
@@ -382,32 +428,6 @@ class GatewayRunner:
             store_text=selfops.build_resume_store_text(task, rolled_back),  # 入库/显示的简短系统条
         )
         await self._dispatch(adapter, inc)
-
-    async def _auto_resend_interrupted(self, exclude_key: str | None) -> None:
-        """把重启前连坐打断的【其他会话】自动重发一遍原话,不用等用户回到那个
-        会话页面才触发(对齐 web 前端 stream.js maybeAutoResume 的效果,但主动推)。
-
-        全系统只有一个 web adapter,普通对话/后台任务/语音三种 session_key
-        (web:<conv>/task:<id>/voice-chat:<id>)都经它路由(见 config.resolve_session_key),
-        所以这里不用按平台分流,统一走 web adapter 的 _dispatch。
-        """
-        adapter = self.adapters.get("web")
-        if adapter is None:
-            return
-        from .adapters.web import _conv_id_for_key  # 惰性导入,避免 import 环
-
-        for item in self._recovered_interrupted:
-            key = item["session_key"]
-            if key == exclude_key:
-                continue
-            user_text = session_store.delete_last_turn(key, item["turn_id"])
-            if user_text is None:
-                continue  # 轮次已不是最新(比如用户已手动处理过)—— 跳过,保留中断提示
-            inc = Incoming(platform="web", chat_id=_conv_id_for_key(key), text=user_text)
-            if self._tg is not None:
-                self._tg.start_soon(self._dispatch, adapter, inc)
-            else:
-                await self._dispatch(adapter, inc)
 
     def _install_loop_exception_handler(self) -> None:
         """全局兜底:抓"我们进程自己到底抛了什么异常"的真实证据。
@@ -448,9 +468,9 @@ class GatewayRunner:
         # active_sessions 是上个进程留给外部重启脚本的尽力标记，新进程不存在那些任务。
         clarify.clear_active_sessions_after_restart()
         notice_actions.startup()
-        self._recovered_interrupted = session_store.recover_interrupted_turns()
-        if self._recovered_interrupted:
-            print(f"⚠️ 已收尾 {len(self._recovered_interrupted)} 条被重启中断的回复", flush=True)
+        interrupted = session_store.recover_interrupted_turns()
+        if interrupted:
+            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复", flush=True)
         try:
             n = await asyncio.wait_for(worktree.prune_orphans(), timeout=15)
         except TimeoutError:
