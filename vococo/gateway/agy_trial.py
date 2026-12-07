@@ -841,6 +841,9 @@ def _fence(text: str) -> str:
     return f"{fence}text\n{text}\n{fence}"
 
 
+WRITE_APPROVAL_REASON = "Antigravity 请求写操作"
+
+
 def _approval_text(tool: str, args: dict) -> str:
     def clip(value, limit):
         return str(value or "").strip()[:limit]
@@ -889,7 +892,7 @@ async def _approve_vococo_tool(tool: str, call: dict) -> tuple[str, str]:
     prompt = _approval_text(tool, args)
     pending = clarify.register(
         ctx.session_key, ["允许一次", "拒绝"],
-        notice={"kind": "approval", "prompt": prompt, "reason": "Antigravity 请求写操作",
+        notice={"kind": "approval", "prompt": prompt, "reason": WRITE_APPROVAL_REASON,
                 "detail": prompt[:2000], "tool": tool},
     )
     try:
@@ -905,6 +908,8 @@ async def _approve_vococo_tool(tool: str, call: dict) -> tuple[str, str]:
     answer = await clarify.wait(pending.clarify_id, min(config.CLARIFY_TIMEOUT, 90))
     if answer == "允许一次":
         return "allow", ""
+    if answer is None:
+        return "deny", "Antigravity 的现场审批已超时，未执行。请在网页手动发起新的操作。"
     return "deny", "已拒绝 Antigravity 的派发请求，本轮未执行。"
 
 

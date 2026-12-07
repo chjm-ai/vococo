@@ -282,11 +282,7 @@ function tagConvNode(node, conv, eph){
 function retagConvNodes(from, to){
   $("#wrap").querySelectorAll('[data-conv="'+String(from)+'"]').forEach(n=>{ n.dataset.conv=String(to); });
 }
-// AI 消息底部一行:回复时间(灰色小字)+ 复制 + 重新生成。turnId 为空(如命令回复/
-// cron 推送这类不走 Sink.done 的消息)时不挂重新生成按钮——没有 turn id 无法安全定位
-// 该删哪一行。isLast 由调用方按"是否本会话最新一轮"传入,只有它为真时才挂该按钮。
-// interrupted=true:这条是被服务重启打断的回复,按钮换成醒目的「继续生成」(同一套
-// /turn/regenerate 重发链路,视觉上给用户一个明确的恢复入口,而不是让他重打一遍)。
+// 只有可重试的最新模型回复才显示重试按钮；重启中断也需要用户确认。
 function buildTurnFoot(conv, turnId, text, ts, isLast, interrupted){
   const foot=el("div","turnfoot");
   const tm=el("span","tftime"); tm.textContent=ts?fmtTime(ts):"";
@@ -298,10 +294,13 @@ function buildTurnFoot(conv, turnId, text, ts, isLast, interrupted){
   if(isLast && turnId!=null){
     const rg=el("button","tfbtn tfregen"+(interrupted?" tfrgen-resume":""));
     rg.type="button";
-    rg.title=interrupted?"服务重启中断了这条回复,点击继续生成":"重新生成";
+    rg.title=interrupted?"服务重启中断了这条回复，请先核对操作结果":"重新生成（保留原回复）";
     rg.setAttribute("aria-label",rg.title);
-    rg.innerHTML=interrupted?"🔄 继续生成":ic("refresh");
-    rg.onclick=()=>regenerateTurn(conv, turnId, rg);   // 手动点击要报错提示,不传 auto
+    rg.innerHTML=interrupted?"🔄 重试原消息":ic("refresh");
+    rg.onclick=()=>{
+      if(interrupted && !confirm("如果原轮已执行写入、发布或外发，请先核对结果。是否重发原消息？")) return;
+      regenerateTurn(conv, turnId, rg);
+    };
     foot.append(rg);
   }
   return foot;
@@ -351,63 +350,20 @@ function copyMsgText(btn, text){
     setTimeout(()=>{ btn.innerHTML=old; }, 1200);
   }).catch(()=>{});
 }
-// 重新生成:删掉服务端最后一轮(仅允许对着最新一轮操作,见 delete_last_turn),
-// 保留原有的用户气泡不动,原地起一个新的流式回复气泡再把同一句话发一遍——
-// 视觉上等价于"AI 的这个回答被替换了",而不是在下面又新开一轮对话。
-// auto=true 是重启后的自动恢复(见 maybeAutoResume):btn 可以为 null(无按钮可点),
-// 失败静默 —— 双标签页/用户已发新消息等竞态下 409 不弹提示,气泡还在用户可手动点。
-async function regenerateTurn(conv, turnId, btn, auto){
-  if((btn && btn.disabled) || isModelSwitching(conv)) return;
-  if(btn) btn.disabled=true;
-  let data=null;
+// 原记录保留；新一轮走普通消息的 SSE 渲染。
+async function regenerateTurn(conv, turnId, btn){
+  if(btn.disabled || isModelSwitching(conv)) return;
+  btn.disabled=true;
   try{
     const r=await api("/turn/regenerate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv,id:turnId})});
-    data=await r.json().catch(()=>null);
+    const data=await r.json();
+    if(!r.ok || !data.ok) throw new Error(data.error || "原消息未重试。");
+    delete S.histCache[conv]; idbDel("hist:"+conv);
   }catch(e){
-    if(auto) return;
-    if(btn) btn.disabled=false;
-    addBubble("ai","⚠️ 重新生成失败:"+e.message);
-    return;
+    if(S.conv===conv) addBubble("ai","⚠️ 重试未确认："+e.message);
+  }finally{
+    btn.disabled=false;
   }
-  if(!data || !data.ok){
-    if(auto) return;
-    if(btn) btn.disabled=false;
-    addBubble("ai","⚠️ "+((data&&data.error)||"重新生成失败,可能不是最新一条回复"));
-    return;
-  }
-  delete S.histCache[conv]; idbDel("hist:"+conv);
-  if(S.conv===conv){
-    if(btn){
-      const row=btn.closest(".row"); if(row) row.remove();
-    }else{
-      // 自动恢复(无按钮可点):按 turn id 定位消息块,删掉 AI 回复气泡(用户气泡原样保留)
-      const blk=document.querySelector('#wrap .turn-block[data-tid="'+turnId+'"]');
-      if(blk){ const rows=blk.querySelectorAll(".row"); const r=rows[rows.length-1]; if(r) r.remove(); }
-    }
-    S.localSent[conv]=true;   // 用户气泡原样保留,避免下面 /send 回显的 "user" 事件又重复冒一条
-    ensureStream();
-  }
-  try{
-    const response=await api("/send",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({conv, text:data.text, expected_model:data.expected_model, engine_segment:data.engine_segment})});
-    if(!response.ok){
-      const detail=await response.json().catch(()=>({}));
-      delete S.localSent[conv];
-      if(S.conv===conv) discardStream();
-      retainUnsentText(conv,data.text,detail.error || "原消息未能重发。");
-    }
-  }catch(e){ if(!auto) addBubble("ai","⚠️ 发送失败:"+e.message); }
-}
-// 重启中断的回复 → 自动继续生成:该会话最新一条带 interrupted 标记(服务端
-// recover_interrupted_turns 收尾时写入)就自动重发同一句话,实现接近语音通话的
-// "无感恢复"。S.autoResumed 每会话只触发一次;用户已在这之后发了新消息(该轮不再
-// 是最新)→ /turn/regenerate 409 → 静默放弃,气泡保留,用户可手动点「继续生成」。
-function maybeAutoResume(conv, turns){
-  if(!turns || !turns.length || !conv || S.autoResumed[conv]) return;
-  const last=turns[turns.length-1];
-  if(!last || last.pending || last.can_regenerate===false || !(last.events||[]).some(x=>x.type==="interrupted")) return;
-  S.autoResumed[conv]=true;
-  setTimeout(()=>regenerateTurn(conv, last.id, null, true), 300);  // 让气泡先渲染出来再恢复
 }
 // 带鉴权头拉图并显示;token 只在头里传,不进 URL(不泄露到日志/历史/Referer)。
 // thumb=true 时追加 &thumb=1 拉缩略图(聊天气泡默认用这个);查看原图走 loadFullImg。
@@ -870,7 +826,6 @@ function handleEvent(e){
     if(prev && prev!==e.boot_id){
       if(typeof e.seq==="number") S.lastId=e.seq; else S.lastId=0;  // 去重游标对齐新进程编号空间
       if(S.es) S.es.lastId=null;                                    // Last-Event-ID 补发游标同样作废
-      S.autoResumed={};                                             // 新进程再给一次自动恢复机会
       loadConvs(); reloadHistory(true);
     }
     return;

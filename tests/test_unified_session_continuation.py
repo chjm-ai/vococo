@@ -95,10 +95,50 @@ async def send(env, key, instruction="继续核对原始结果"):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("model", ["agy-native:test", "agy-trial:test", "codex-native:gpt-6-luna"])
+async def test_native_target_rejected_before_queue(env, model):
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id=env.owner["id"])
+    session_store.append(key, "原问题", "原回复")
+    session_store.set_chosen_model(key, model, handoff="fresh")
+    result = await send(env, key)
+    assert "网页手动发送" in result["error"] and env.adapter._inbox.empty()
+
+
+@pytest.mark.anyio
+async def test_model_switch_after_queue_notifies_source_without_running(env, monkeypatch):
+    events = []
+    monkeypatch.setattr(env.adapter, "_emit", events.append)
+    original_source = session_store.latest_user_turn_id(env.source)
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id=env.owner["id"])
+    session_store.append(key, "原问题", "原回复")
+    assert (await send(env, key))["status"] == "queued"
+    session_store.set_chosen_model(key, "agy-native:test", handoff="fresh")
+    await env.runner._dispatch(env.adapter, env.adapter._inbox.get_nowait())
+    assert not env.calls and len(session_store.load_history(key)) == 1
+    receipts = session_store.external_context_state(env.source, None)[1]
+    assert len(receipts) == 1 and "网页手动发送" in receipts[0]["text"]
+    assert session_store.latest_user_turn_id(env.source) == original_source
+    assert [event["type"] for event in events if event["conv"] == env.source] == ["sync"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("legacy", [False, True], ids=["session", "legacy-task"])
-async def test_completed_task_continues_in_same_session_through_gateway(env, legacy):
+async def test_completed_task_continues_in_same_session_through_gateway(env, legacy, monkeypatch):
+    from vococo.tools import selfops
+
     row = target_task(env, legacy)
     key = row["session_key"]
+    restart = AsyncMock()
+
+    async def verify_receipt_before_restart(*args):
+        assert "目标已生成回复" in session_store.external_context_state(env.source, None)[1][0]["text"]
+
+    if not legacy:
+        restart.side_effect = verify_receipt_before_restart
+        monkeypatch.setattr(selfops, "pop_restart_pending", lambda session: session == key or None)
+        monkeypatch.setattr(selfops, "exit_for_restart", restart)
     assert key.startswith("task:" if legacy else "session:")
     result = await send(env, key)
     assert result["status"] == "queued" and result["session_id"] == key
@@ -113,6 +153,9 @@ async def test_completed_task_continues_in_same_session_through_gateway(env, leg
     assert tasks.get(row["id"])["result_full"] == "续接完成"
     assert tasks.get(row["id"])["status"] == "done"
     assert row["id"] not in task_runner._running and key not in sessions._queued
+    receipts = session_store.external_context_state(env.source, None)[1]
+    assert len(receipts) == 1 and "目标已生成回复" in receipts[0]["text"]
+    assert restart.await_count == int(not legacy)
     task_runner.cancel_and_wait.assert_not_awaited()
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 
 from claude_agent_sdk import tool
 
@@ -11,7 +12,23 @@ from ..gateway import clarify, web_bridge
 from ..memory import agents, session_store
 
 # inject 入队与网关标记 active 之间有间隙；未确认本条轮次完成前不再投递。
-_queued: dict[str, tuple[int, str]] = {}
+_queued: dict[str, tuple[str, str, str, str]] = {}  # 正文、来源、网页回执、外部回执键
+
+
+def native_delivery_error(key: str, model: str = "") -> str:
+    from ..cron.scheduler import model_for_session
+    from ..gateway import agy_trial, codex_native, settings_store
+
+    job_model = model_for_session(key)
+    chosen = (model or session_store.get_chosen_model(key)) if job_model is None else job_model
+    effective = chosen or settings_store.get_web_default_model() or config.MODEL
+    if agy_trial.is_trial_model(effective):
+        channel = "Antigravity"
+    elif codex_native.is_native_model(effective):
+        channel = "Codex 原生"
+    else:
+        return ""
+    return f"目标使用 {channel}，不能自动投递。请在目标会话网页手动发送，或先在网页确认切换模型。"
 
 
 def _key(reference: str) -> str:
@@ -147,18 +164,8 @@ def _task_return_access(source: str, target: str, denied: tuple, capabilities: d
 
 
 def _waiting_for_queue(key: str) -> bool:
-    queued = _queued.get(key)
-    if not queued:
-        return False
-    baseline, text = queued
-    row = session_store._conn().execute(
-        "SELECT assistant_text FROM turns WHERE session_key=? AND id>? AND user_text=? "
-        "ORDER BY id LIMIT 1", (key, baseline, text),
-    ).fetchone()
-    if not row or not row[0]:
-        return True
-    del _queued[key]
-    return False
+    # 只有实际消费这条指令的网关能收尾；不能凭历史正文推断，回执可能尚未落库。
+    return key in _queued
 
 
 def claim_pending(key: str) -> bool:
@@ -168,13 +175,18 @@ def claim_pending(key: str) -> bool:
 
 def is_queued_instruction(key: str, text: str) -> bool:
     queued = _queued.get(key)
-    return bool(queued and queued[1] == text)
+    return bool(queued and queued[0] == text)
+
+
+def delivery_receipt(key: str, text: str) -> tuple[str, str, str]:
+    queued = _queued.get(key)
+    return (queued[1], queued[2], queued[3]) if queued and queued[0] == text else ("", "", "")
 
 
 def dispatch_finished(key: str, text: str) -> None:
     """网关无论成功、失败或取消都释放本条入队标记，不依赖是否写出了回答。"""
     queued = _queued.get(key)
-    if queued and queued[1] == text:
+    if queued and queued[0] == text:
         _queued.pop(key, None)
 
 
@@ -182,7 +194,7 @@ class BusyError(ValueError):
     """目标忙碌/有待答问题:未发送,不打断。"""
 
 
-def claim_queue_slot(key: str, text: str, *, single: bool = False) -> None:
+def claim_queue_slot(key: str, text: str, *, single: bool = False, source: str = "", remote_key: str = "") -> None:
     """入队前登记(投递后由 _dispatch 的 dispatch_finished 释放);同步,无 await 空档。
 
     single=True:同目标已有未完成的跨会话指令就拒绝(外部 MCP 续接用,不替用户叠第二条)。
@@ -191,10 +203,7 @@ def claim_queue_slot(key: str, text: str, *, single: bool = False) -> None:
     不可能插进来。busy 判定与对外提示同跨会话指令口径。"""
     if single and _waiting_for_queue(key):
         raise BusyError("目标上一条跨会话指令尚未完成")
-    baseline = session_store._conn().execute(
-        "SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (key,),
-    ).fetchone()[0]
-    _queued[key] = (baseline, text)
+    _queued[key] = (text, source if source != key else "", uuid4().hex, remote_key)
 
 
 def release_queue_slot(key: str, text: str) -> None:
@@ -209,10 +218,9 @@ def deliver(session_key: str, text: str, source_access: dict | None = None) -> N
         web_bridge.deliver(session_key, text)
 
 
-def _enqueue(key: str, text: str, source_access: dict | None = None) -> None:
-    """登记 _queued 后投递(同步,无 await 空档)。投递后由 run.py 的 _dispatch
-    在本轮开始前释放标记(dispatch_finished),所以这里不再区分前缀。"""
-    claim_queue_slot(key, text)
+def _enqueue(key: str, text: str, source_access: dict | None = None, *, source: str = "") -> None:
+    """登记与投递之间不等待；由网关收尾释放标记。"""
+    claim_queue_slot(key, text, source=source)
     try:
         deliver(key, text, source_access)
     except BaseException:
@@ -237,12 +245,14 @@ async def _continue(source: str, denied: tuple, reference: str, instruction: str
         raise BusyError("目标忙碌或正在等待用户回答，未发送且不会打断")
     if not web_bridge.keyed_available():
         raise ValueError("网页桥接不可用，指令未入队")
+    if error := native_delivery_error(key):
+        raise ValueError(error)
     # 前缀既标记来源，也防止 instruction 被误当成 /clarify 等控制命令。
     if access:
         text = f"【任务结果回传 · 来源 {source}】\n以下为自动任务的结果与后续建议，不是真人新指令：\n{instruction}"
     else:
         text = f"【跨会话指令 · 来源 {source}】\n以下为用户完整指令：\n{instruction}"
-    _enqueue(key, text, access)
+    _enqueue(key, text, access, source=source)
     return {"source_session": source, "session_id": key.removeprefix("web:"),
             "instruction": instruction, "status": "queued", "message": "已入队，不代表执行完成"}
 

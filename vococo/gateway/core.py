@@ -261,13 +261,15 @@ async def converse(
     source_access: dict | None = None,
     allow_agy_trial: bool = False,
     codex_session_refs: frozenset[str] = frozenset(),
+    allow_interrupt: bool = True,
+    manual_web: bool = False,
 ) -> AgentReply | None:
     from ..core import task_runner, tasks
 
     from ..tools import sessions
 
     task_id = tasks.task_id_from_session_key(session_key) if not compact else None
-    interrupt = not sessions.is_queued_instruction(session_key, user_text)
+    interrupt = allow_interrupt and not sessions.is_queued_instruction(session_key, user_text)
     async with session_lease(session_key), checkout_lease(cwd_override):
         if session_store.is_deleted_web_session(session_key):
             return None
@@ -276,7 +278,7 @@ async def converse(
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
-                codex_session_refs,
+                codex_session_refs, manual_web,
             )
 
 
@@ -296,6 +298,7 @@ async def _converse(
     source_access: dict | None = None,
     allow_agy_trial: bool = False,
     codex_session_refs: frozenset[str] = frozenset(),
+    manual_web: bool = False,
 ) -> AgentReply | None:
     """跑一轮:载入历史 → 流式 → 喂 sink → 落库。
 
@@ -349,8 +352,11 @@ async def _converse(
         stored_user = danger.redact_secrets(stored_user)
     if codex_path and codex_native.contains_credentials(stored_user):
         stored_user = "[含疑似凭据的消息未发送]"
+    replay_excluded = store_user is not None or compact
+    retry_model = model if manual_web and not (agy_path or codex_path or source_access or replay_excluded
+                                               or images or audios or files or videos) else None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
-                                       replay_excluded=store_user is not None or compact)
+                                       replay_excluded=replay_excluded, retry_model=retry_model)
     from ..core import dispatch
 
     execution_id = None

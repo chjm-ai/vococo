@@ -193,6 +193,8 @@ def _registry():
         connection.execute("ALTER TABLE brain_bridge_continuations ADD COLUMN instruction TEXT NOT NULL DEFAULT ''")
     if "run_version" not in columns:
         connection.execute("ALTER TABLE brain_bridge_continuations ADD COLUMN run_version INTEGER NOT NULL DEFAULT -1")
+    if "outcome" not in columns:
+        connection.execute("ALTER TABLE brain_bridge_continuations ADD COLUMN outcome TEXT NOT NULL DEFAULT ''")
     # 旧库升级:旧行都是 task_id 作目标的派发任务续接。
     if "target_id" not in columns:
         connection.execute("ALTER TABLE brain_bridge_continuations ADD COLUMN target_id TEXT NOT NULL DEFAULT ''")
@@ -492,7 +494,8 @@ def _claim_history_delivery(conn, session_key: str, agent_id: str, key: str,
         _reject(409, "目标忙碌或正在等待用户回答，未发送且不会打断")
     try:
         sessions._scope(session_key)
-        sessions.claim_queue_slot(session_key, text, single=True)
+        sessions.claim_queue_slot(session_key, text, single=True,
+                                  source=_web_dispatch_source.get() or "", remote_key=key)
     except ValueError as exc:
         _reject(409, str(exc))
     conn.execute(
@@ -501,6 +504,14 @@ def _claim_history_delivery(conn, session_key: str, agent_id: str, key: str,
         "VALUES (?, ?, 'session', ?, '', ?, 'pending', ?, -1)",
         (key, session_key, agent_id, digest, instruction),
     )
+
+
+def record_history_outcome(key: str, target: str, outcome: str) -> None:
+    conn = _registry()
+    with conn:
+        conn.execute("UPDATE brain_bridge_continuations SET outcome=? "
+                     "WHERE idempotency_key=? AND target_id=? AND kind='session' AND state='accepted' AND outcome=''",
+                     (outcome, key, target))
 
 
 def _continue_history_session(data: dict, agent: dict, target: str, instruction: str, key: str,
@@ -514,14 +525,7 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
         _owned_task(task["id"])  # 不能用完整会话 key 绕过网页任务归属校验。
         _reject(409, "这是网页派发的任务，请用裸任务 ID 续接，结果会返回派单会话")
     current = session_store.get_chosen_model(session_key)
-    if current.startswith("codex-native:") or model.startswith("codex-native:"):
-        _reject(409, "Codex 原生仅支持在网页手动发送；如需跨会话续接，请先在网页切换模型")
-    if model and current.startswith("agy-native:") != model.startswith("agy-native:"):
-        # set_chosen_model 对跨通道切换是静默忽略的；宁可拒绝，也不能假装换了模型。
-        _reject(409, "目标会话是 Antigravity 原生通道，跨通道切换需在网页确认交接；本次未发送")
-    if not model and current.startswith(("agy-trial:", "agy-native:")):
-        _reject(409, "目标会话当前使用 Antigravity 试用，只能网页手动发送；请传 model 指定可用模型后续接")
-    # 没显式选过模型的网页会话按网页默认模型执行，回执要报实际会跑的模型。
+    # 没显式选过模型的网页会话按网页默认模型执行。
     effective = model or current or settings_store.get_web_default_model() or config.MODEL
     result = {"id": session_key, "agent_id": agent_id, "model": effective, "status": "queued",
               "continuation": "accepted", "continuation_instruction": _clean(instruction)}
@@ -533,7 +537,15 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
         old = conn.execute("SELECT * FROM brain_bridge_continuations WHERE idempotency_key=?", (key,)).fetchone()
         if old:
             _continue_replay(old, session_key, digest)
+            if old["outcome"]:
+                return {**result, "status": "settled", "message": old["outcome"]}
+            if not sessions.is_queued_instruction(session_key, text):
+                return {**result, "status": "unknown", "message": "未确认执行结果，请核对原会话，不要重发。"}
             return result
+        if current.startswith("codex-native:") or (model and current.startswith("agy-native:")):
+            _reject(409, "目标会话是原生通道，不能自动续接；请在网页手动发送或确认模型交接。")
+        if error := sessions.native_delivery_error(session_key, model):
+            _reject(409, error)
         _claim_history_delivery(conn, session_key, agent_id, key, digest, instruction, text)
     if model:
         session_store.set_chosen_model(session_key, model)

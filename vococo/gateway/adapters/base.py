@@ -33,6 +33,8 @@ class Incoming:
 
     publish_key: str = ""  # 仅已认证网页对上一轮具体发布的答复可携带
     codex_session_refs: frozenset[str] = frozenset()  # 仅从网页本轮原始正文提取，不从附件提取。
+    retry_turn: tuple[int, str, str | None] | None = None  # 服务端绑定的旧轮、模型和通道段
+    manual_web: bool = False  # 只有已认证的网页文本入口能标注来源
 
     @property
     def session_key(self) -> str:

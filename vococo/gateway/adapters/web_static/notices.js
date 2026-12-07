@@ -88,6 +88,7 @@ function openNoticeConversation(it){
 function noticeItemHtml(it){
   const state = it.kind==="review" ? '<span class="ntstate late">每月提醒</span>'
     : it.kind==="decision" ? '<span class="ntstate wait">等你拍板 · 选了它接着做</span>'
+    : it.manual ? '<span class="ntstate late">未执行 · 需手动继续</span>'
     : it.status==="approved_unrun" ? '<span class="ntstate late">已批准，未执行</span>'
     : it.status==="verify_required" ? '<span class="ntstate late">执行结果未知，请先核对</span>'
     : it.status==="pending" ? '<span class="ntstate wait">等你回答</span>' : '<span class="ntstate late">错过了 · 点选项接着做</span>';

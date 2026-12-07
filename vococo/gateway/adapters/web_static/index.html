@@ -1946,7 +1946,6 @@ function renderTurns(turns, conv, opts={}){
   }
   restoreHistoryChecklist(turns,opts.checklist);
   researchProgress.render();
-  maybeAutoResume(conv, turns);  // 最新一条是重启中断的回复 → 自动继续生成(幂等,见 stream.js)
 }
 
 function setEarlierHistoryLoading(on){

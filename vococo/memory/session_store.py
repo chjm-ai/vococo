@@ -202,6 +202,13 @@ def latest_turn_id(session_key: str) -> int | None:
                      (session_key, _watermark(c, session_key))).fetchone()[0]
 
 
+def latest_user_turn_id(session_key: str) -> int | None:
+    """审批依据实际对话轮，不能被外部结果回执挤掉。"""
+    c = _conn()
+    return c.execute("SELECT MAX(id) FROM turns WHERE session_key=? AND id>? AND user_text!=''",
+                     (session_key, _watermark(c, session_key))).fetchone()[0]
+
+
 def load_recent(session_key: str, limit: int = 40, *, after_id: int = 0) -> list[Turn]:
     """只取当前会话(水位线之后)的最近 N 轮;跳过进行中(assistant_text='')的 turn。"""
     from ..core.agent import Turn  # 延迟 import:打破模块级循环依赖
@@ -719,14 +726,14 @@ def active_source_access(session_key: str) -> dict:
 
 
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
-               replay_excluded: bool = False) -> int:
+               replay_excluded: bool = False, retry_model: str | None = None) -> int:
     """入库并标记轮次进行中；返回 row id 供 finish_turn/cancel_turn 配对。"""
     c = _conn()
     cur = c.execute(
-        "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,replay_excluded) "
-        "VALUES (?,?,?,'',?,1,?)",
+        "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,replay_excluded,retry_model) "
+        "VALUES (?,?,?,'',?,1,?,?)",
         (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
-         int(replay_excluded)),
+         int(replay_excluded), retry_model),
     )
     c.commit()
     return cur.lastrowid  # type: ignore[return-value]
@@ -788,6 +795,21 @@ def cancel_turn(turn_id: int, *, session_key: str | None = None) -> bool:
     return cur.rowcount == 1
 
 
+def retry_text(session_key: str, turn_id: int, model: str) -> str | None:
+    """只重试有可信网页来源且模型未变的最新纯文本轮。"""
+    if latest_user_turn_id(session_key) != turn_id:
+        return None
+    row = _conn().execute(
+        "SELECT user_text,in_progress,source_access,replay_excluded,images,audios,files,videos "
+        "FROM turns WHERE session_key=? AND id=? AND retry_model=?", (session_key, turn_id, model),
+    ).fetchone()
+    if not row or not row[0].strip() or any(row[1:4]):
+        return None
+    if any(value not in (None, '', '[]') for value in row[4:]):
+        return None
+    return row[0]
+
+
 def delete_last_turn(session_key: str, turn_id: int) -> str | None:
     """删掉某会话「最后一轮」,返回其 user_text 供调用方重新入队(= 前端"重新生成")。
 
@@ -824,12 +846,8 @@ def _interrupted_events(raw: str | None) -> str:
 def recover_interrupted_turns() -> list[dict]:
     """将进程重启遗留的进行中回合收尾，避免前端永久显示加载中。
 
-    events 里写中断标记 [{"type":"interrupted"}]（/history 会透传给前端）:
-    前端据此识别「这条是被重启打断的回复」，自动/一键继续生成（复用
-    /turn/regenerate 把同一句话重发一遍），不用用户手动重打。
-
-    返回受影响的 [{"turn_id", "session_key", "user_text"}, ...]，供重启流程
-    对"非发起会话"做自动重发判断（见 gateway/run.py _auto_resend_interrupted）。
+    前端根据 interrupted 标记提示用户先核对结果，再自行决定是否重试。
+    返回受影响的 [{"turn_id", "session_key", "user_text"}, ...] 供启动日志使用。
     """
     c = _conn()
     rows = c.execute(

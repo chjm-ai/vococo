@@ -1,14 +1,12 @@
-"""POST /turn/regenerate:重新生成某会话最新一轮 AI 回复(前端消息底部"刷新"按钮)。
-
-只测接口本身的守卫逻辑——真正的"重新入队发送"由前端拿到 {ok, text} 后另调
-/send 完成(见 index.html regenerateTurn),不在这个接口里,所以不需要拉起
-GatewayRunner/inbox 就能测完。
-"""
+"""重试保留原轮并由服务端只投递一次。"""
 from __future__ import annotations
+
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from test_unified_session_continuation import env
 
 from vococo import config
 from vococo.gateway.adapters.web import WebAdapter
@@ -30,20 +28,50 @@ def regen_web_app(isolated, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_regenerate_deletes_latest_turn_and_returns_user_text(regen_web_app):
-    key = config.resolve_session_key("web", "abc")
-    session_store.set_chosen_model(key, "claude-sonnet-5")
-    turn_id = session_store.start_turn(key, "重新说一遍")
-    session_store.finish_turn(turn_id, "不满意的回答")
+@pytest.mark.parametrize("change_model", [False, True])
+async def test_regenerate_preserves_history_and_checks_at_execution(env, monkeypatch, change_model):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    key = env.source
+    session_store.set_chosen_model(key, "fake-model")
+    monkeypatch.setattr(env.adapter, "_start_server", AsyncMock())
+    inbox = env.adapter.receive()
+    app = web.Application()
+    app.add_routes([web.post("/turn/regenerate", env.adapter._handle_turn_regenerate),
+                    web.post("/send", env.adapter._handle_send)])
 
-    async with TestClient(TestServer(regen_web_app)) as client:
-        resp = await client.post("/turn/regenerate", json={"conv": "abc", "id": turn_id})
+    async with TestClient(TestServer(app)) as client:
+        text = "网页新问题"
+        assert (await client.post("/send", json={"conv": key, "text": text})).status == 200
+        await env.runner._dispatch(env.adapter, await anext(inbox))
+        env.calls.clear()
+        turn_id = session_store.latest_turn_id(key)
+        request = {"conv": key, "id": turn_id}
+        resp = await client.post("/turn/regenerate", json=request)
         assert resp.status == 200
-        data = await resp.json()
-        assert data == {"ok": True, "text": "重新说一遍", "expected_model": "claude-sonnet-5",
-                        "engine_segment": None}
+        assert await resp.json() == {"ok": True, "status": "queued"}
+        assert (await client.post("/turn/regenerate", json=request)).status == 409
+        assert session_store.latest_turn_id(key) == turn_id
 
-    assert session_store.load_history(key) == []
+    incoming = await anext(inbox)
+    await inbox.aclose()
+    assert incoming.text == text and env.adapter._inbox.empty()
+    if change_model:
+        session_store.set_chosen_model(key, "changed-model")
+    await env.runner._dispatch(env.adapter, incoming)
+    assert len(env.calls) == (0 if change_model else 1)
+    history = session_store.load_history(key)
+    assert history[1]["id"] == turn_id and history[1]["assistant"] == "续接完成"
+    assert len(history) == (2 if change_model else 3)
+
+
+@pytest.mark.anyio
+async def test_regenerate_does_not_replay_restricted_instruction(regen_web_app):
+    key = config.resolve_session_key("web", "abc")
+    turn = session_store.start_turn(key, "受限指令", source_access={"mode": "standard"})
+    session_store.finish_turn(turn, "原回复")
+    async with TestClient(TestServer(regen_web_app)) as client:
+        assert (await client.post("/turn/regenerate", json={"conv": "abc", "id": turn})).status == 409
+    assert session_store.latest_turn_id(key) == turn
 
 
 @pytest.mark.anyio
@@ -58,7 +86,7 @@ async def test_regenerate_rejects_stale_turn_id(regen_web_app):
         resp = await client.post("/turn/regenerate", json={"conv": "abc", "id": older})
         assert resp.status == 409
         data = await resp.json()
-        assert data["ok"] is False
+        assert "最新" in data["error"]
 
     # 过期请求不能误删任何历史
     assert len(session_store.load_history(key)) == 2

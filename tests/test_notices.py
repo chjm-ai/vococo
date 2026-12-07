@@ -125,6 +125,22 @@ def test_act_late_approval_once_grants_and_resumes(resumed):
     assert "已批准" in resumed[0][1]
 
 
+@pytest.mark.parametrize("model", ["agy-native:test", "deepseek-flash"])
+def test_expired_agy_approval_never_replays_summary_or_grants_permission(resumed, model):
+    from vococo.gateway.agy_trial import WRITE_APPROVAL_REASON
+    from vococo.memory import session_store
+
+    key = "web:agy-expired"
+    session_store.set_chosen_model(key, model, handoff="fresh")
+    nid = notices.add(session_key=key, kind="approval", status="expired", prompt="审批摘要",
+                      reason=WRITE_APPROVAL_REASON, tool="vococo_continue_task", options=["允许一次"])
+    response = anyio.run(notice_actions.act, nid, "允许一次")
+    assert response["recovery"] and "未执行也未发放授权" in response["message"]
+    assert notices.get(nid)["status"] == "approved_unrun"
+    assert not resumed and not danger._take_one_shot(key, danger._category(WRITE_APPROVAL_REASON))
+    assert not anyio.run(notice_actions.act, nid, notice_actions.RERUN_LABEL)["ok"]
+
+
 def test_late_approval_does_not_grant_while_codex_native_is_selected(resumed):
     from vococo.memory import approvals, session_store
 

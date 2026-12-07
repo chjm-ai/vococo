@@ -150,6 +150,14 @@ async def _security_mw(request: web.Request, handler):
     return resp
 
 
+def _retry_model(key: str) -> str:
+    from ...cron.scheduler import model_for_session
+
+    job_model = model_for_session(key)
+    selected = session_store.get_chosen_model(key) if job_model is None else job_model
+    return selected or settings_store.get_web_default_model() or config.MODEL
+
+
 def _can_regenerate(key: str, turn_id: int | None) -> bool:
     chosen = session_store.get_chosen_model(key)
     return (turn_id is not None and not agy_trial.is_trial_model(chosen)
@@ -343,7 +351,8 @@ class _WebSink(Sink):
                 # 这轮落库的 turn id:前端刚说完就能就地挂"复制/重新生成"按钮,
                 # 不用等下次打开会话才从 /history 里补——见 _handle_turn_regenerate。
                 "turn_id": turn_id,
-                "can_regenerate": _can_regenerate(key, turn_id),
+                "can_regenerate": (_can_regenerate(key, turn_id) and bool(
+                    session_store.retry_text(key, turn_id, _retry_model(key)))),
                 "html_previews": session_store.turn_html_previews(key, turn_id),
                 "artifacts": session_store.turn_artifacts(key, turn_id),
                 "ctx_tokens": meta.get("ctx_tokens", 0),
@@ -820,6 +829,11 @@ class WebAdapter:
             )
         except RuntimeError:
             pass  # 没有运行中的事件循环(理论上不会走到),放弃这条通知
+
+    def sync_external_result(self, session_key: str) -> None:
+        """回执是历史增量，不是当前回复的终态事件。"""
+        session_store.set_pending_review(session_key, True)
+        self._emit({"conv": _conv_id_for_key(session_key), "type": "sync", "history_changed": True})
 
     # ── Adapter 协议 ─────────────────────────────────────────────────────
     async def send(self, chat_id: int | str, text: str, *, notify: bool = True) -> None:
@@ -1381,6 +1395,7 @@ class WebAdapter:
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
                 agy_trial_model=codex_marker or (trial_model if expected == trial_model else ""),
                 codex_session_refs=codex_tools.explicit_session_refs(text) if codex_marker else frozenset(),
+                manual_web=not publish_key,
             )
         except ModelChangedError:
             return web.json_response({"code": "model_mismatch", "error": "模型已变化，消息未发送。请确认模型后重试。"}, status=409)
@@ -1513,6 +1528,8 @@ class WebAdapter:
         agy_trial_model: str = "",
         publish_key: str = "",
         codex_session_refs: frozenset[str] = frozenset(),
+        retry_turn: tuple[int, str, str | None] | None = None,
+        manual_web: bool = False,
     ) -> None:
         """把一条消息塞进指定会话的处理流水线——浏览器发送(_handle_send)和外部注入
         (语音跨端续聊,见 inject()/gateway/web_bridge.py)共用同一份逻辑,保证标题
@@ -1527,7 +1544,7 @@ class WebAdapter:
         videos = videos or []
         # 首条消息自动给会话起个名(命令 / 主会话除外):先落一个截断兜底标题,
         # 同时立刻异步起模型总结(不等 AI 首轮回复——那可能跑很久,侧边栏不能干等)
-        if not is_command(text) and conv != "main":
+        if retry_turn is None and not is_command(text) and conv != "main":
             session_key = config.resolve_session_key("web", conv)
             if session_store.get_title(session_key) == "新聊天":
                 from ...memory import chats
@@ -1563,7 +1580,7 @@ class WebAdapter:
                 self.platform, conv, text,
                 images=images, audios=audios, files=files, videos=videos,
                 source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
-                codex_session_refs=codex_session_refs,
+                codex_session_refs=codex_session_refs, retry_turn=retry_turn, manual_web=manual_web,
             )
         )
 
@@ -2978,7 +2995,9 @@ class WebAdapter:
         ))
         _tag_cron_turns(turns)
         if turns and before_id is None:
-            turns[-1]["can_regenerate"] = _can_regenerate(key, turns[-1]["id"])
+            latest = turns[-1]
+            latest["can_regenerate"] = _can_regenerate(key, latest["id"]) and bool(
+                session_store.retry_text(key, latest["id"], _retry_model(key)))
         # 打开会话就把还缺预览版的视频排上队转,别等用户点播放才开始
         for name in _sign_history_videos(turns):
             self._spawn_video_preview(name)
@@ -3034,31 +3053,27 @@ class WebAdapter:
     @_authed
     @_json_body
     async def _handle_turn_regenerate(self, request: web.Request, body: dict) -> web.Response:
-        """POST /turn/regenerate {conv, id}:重新生成某会话最新一轮的 AI 回复。
+        """保留旧轮，服务端一次校验并入队；不让浏览器分两次提交。"""
+        from ...core import task_runner
+        from .. import clarify, web_bridge
 
-        只删库(session_store.delete_last_turn 已核对 id 确实是最新一轮),重新
-        入队交给前端复用 /send 那一套发送/流式渲染逻辑——不在这里重跑一遍
-        _ingest,避免两套"发送"实现分叉。id 不是最新一轮(前端按钮过期,如
-        用户手快连点两次)时返回 409,前端据此提示而不是静默失败。
-        """
         conv = str(body.get("conv") or "")
-        try:
-            turn_id = int(body.get("id"))
-        except (TypeError, ValueError):
-            return web.json_response({"error": "bad id"}, status=400)
-        if not conv:
-            return web.json_response({"error": "missing conv"}, status=400)
+        turn_id = body.get("id")
+        if not conv or type(turn_id) is not int:
+            return web.json_response({"error": "缺少会话或轮次编号"}, status=400)
         key = config.resolve_session_key("web", conv)
-        if not _can_regenerate(key, turn_id):
-            return web.json_response({"error": "此轮属于另一模型通道或使用了 Antigravity，不会自动重发。"}, status=409)
-        user_text = session_store.delete_last_turn(key, turn_id)
-        if user_text is None:
-            return web.json_response(
-                {"ok": False, "error": "只能重新生成最新一条回复"}, status=409
-            )
-        model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
-        return web.json_response({"ok": True, "text": user_text, "expected_model": model,
-                                  "engine_segment": session_store.engine_context(key).get("segment")})
+        model = _retry_model(key)
+        if not _can_regenerate(key, turn_id) or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
+            return web.json_response({"error": "该轮不能在当前模型通道重试，请在原会话手动继续。"}, status=409)
+        if (self.session_closing(key) or self.has_queued(key) or web_bridge.session_busy(key)
+                or clarify.has_pending(key) or task_runner.session_busy(key)):
+            return web.json_response({"error": "会话忙碌、待答或正在关闭，未重试。"}, status=409)
+        user_text = session_store.retry_text(key, turn_id, model)
+        if not user_text or is_command(user_text):
+            return web.json_response({"error": "只能重试当前模型下最新的网页纯文本轮；其他轮次请手动继续。"}, status=409)
+        segment = session_store.engine_context(key).get("segment")
+        await self._ingest(conv, user_text, retry_turn=(turn_id, model, segment), manual_web=True)
+        return web.json_response({"ok": True, "status": "queued"})
 
     @_authed
     async def _handle_image(self, request: web.Request) -> web.StreamResponse:
@@ -4235,11 +4250,13 @@ class WebAdapter:
                 except Exception:  # noqa: BLE001
                     agent = None
             is_chat = chats.mode(n["session_key"]) == "chat"
+            manual = n["answer"] == notice_actions.MANUAL_APPROVAL
             items.append({
                 "id": n["id"], "ts": n["ts"], "kind": n["kind"], "status": n["status"],
-                "prompt": n["prompt"], "options": (
+                "prompt": f"{notice_actions.MANUAL_APPROVAL}\n\n{n['prompt']}" if manual else n["prompt"],
+                "options": [] if manual else (
                     [notice_actions.RERUN_LABEL] if n["status"] in notices.RECOVERY_STATUSES else n["options"]
-                ), "reason": n["reason"],
+                ), "reason": n["reason"], "manual": manual,
                 "clarify_id": n["clarify_id"] if n["status"] == "pending" else None,
                 "conv": conv, "chat_mode": is_chat,
                 "agent_id": session_store.session_binding(n["session_key"]).get("agent_id") if is_chat else None,

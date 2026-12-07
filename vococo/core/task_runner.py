@@ -104,6 +104,10 @@ def session_busy(session_key: str) -> bool:
     return scheduler.script_session_busy(session_key)
 
 
+class ForegroundBusy(RuntimeError):
+    """执行槽已被占用；本次未执行。"""
+
+
 @asynccontextmanager
 async def foreground_execution(task_id: str | None, *, interrupt: bool = True):
     """前台只登记本轮取消句柄，等待的是本轮收尾，不是整个网关调用者。"""
@@ -111,7 +115,7 @@ async def foreground_execution(task_id: str | None, *, interrupt: bool = True):
         yield
         return
     if not interrupt and session_busy(tasks.session_key(task_id)):
-        raise RuntimeError("跨会话指令未执行：目标忙碌，不会打断，请稍后重试")
+        raise ForegroundBusy("未执行：目标忙碌，不会打断，请稍后重试。")
     if interrupt:
         await cancel_and_wait(task_id)
     row = tasks.get(task_id)
