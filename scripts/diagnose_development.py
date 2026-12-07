@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""机器及开发工作树只读诊断；正常静默，确有风险时才汇总成一条铃铛等人工决定。
+"""机器及开发工作树自动只读诊断；常规异常只汇报，需人工介入才进铃铛。
 
 去噪与销账约定（2026-11-14）：
 - 已确认保留、且不再变化的存量记入 data/development-diagnostics.json，不再每天要求拍板；
@@ -435,7 +435,7 @@ def render(issues: list[str], updates: list[str] | None = None, *,
              "开发工作树占用变化" if updates else "巡检复查结果"]
     lines.extend(f"- {line}" for line in [*issues, *(updates or [])])
     if issues:
-        lines.append("请人工核对异常；未经确认，不执行修复、删除或重启。")
+        lines.append("已自动完成只读检查；仅需人工介入的告警才进铃铛。未执行修复、删除或重启。")
     if closed:
         lines.append("已自动关闭旧提醒：" + "、".join(closed))
     return "\n".join([*lines, "##CRON_SIGNAL:1##"])
@@ -443,6 +443,18 @@ def render(issues: list[str], updates: list[str] | None = None, *,
 
 def _keep_state(state: dict) -> dict:
     return {key: value for key, value in state.items() if key != "at"}
+
+
+def _urgent_key(issue: str) -> str:
+    if issue.startswith("磁盘空间不足："):
+        match = re.search(r"剩余 ([0-9.]+) GiB", issue)
+        return "磁盘严重不足" if match and float(match[1]) < 3 else "磁盘不足"
+    if issue.startswith(("运行心跳异常：", "运行心跳缺失")):
+        match = re.search(r"当前 (-?\d+) 分钟", issue)
+        return "心跳长时间中断" if match and int(match[1]) >= 60 else "心跳异常"
+    if issue.startswith("系统内存压力告警：级别 4"):
+        return "内存严重不足"
+    return ""
 
 
 def _weekly_key(issue: str) -> str | None:
@@ -459,8 +471,10 @@ def _weekly_key(issue: str) -> str | None:
 
 
 def _notification_lines(issues: Issues, record: dict, now: float) -> tuple[list[str], bool]:
-    keys = [_weekly_key(issue) for issue in issues]
-    active = {key for key in keys if key}
+    keys = [_weekly_key(issue) or classify(issue) for issue in issues]
+    urgent = {_urgent_key(issue) for issue in issues} - {""}
+    prior_urgent = set(record.get("urgent_keys", []))
+    active = {key for issue, key in zip(issues, keys) if not issue.startswith(_RAPID_GROWTH)}
     previous = set(record.get("weekly_keys", []))
     last = record.get("weekly_at")
     weekly = bool(active and last is not None and (now < last or now - last >= _WEEK))
@@ -472,8 +486,10 @@ def _notification_lines(issues: Issues, record: dict, now: float) -> tuple[list[
             if issues.storage_at is not None and issues.storage_at > record.get("rapid_at", 0):
                 lines.append(issue)
                 record["rapid_at"] = issues.storage_at
-        elif not key or weekly or key not in previous or key in new_failures:
+        elif (weekly or key not in previous or key in new_failures or "存量增加：" in issue
+              or _urgent_key(issue) in urgent - prior_urgent):
             lines.append(issue)
+    record["urgent_keys"] = sorted(urgent)
     record["weekly_keys"] = sorted(active)
     if not active:
         record.pop("weekly_at", None)
@@ -510,6 +526,10 @@ def _worktree_updates(issues: Issues, record: dict) -> list[str]:
     return updates
 
 
+def _incomplete_health_snapshot(issues: list[str]) -> bool:
+    return any(issue.startswith(("机器状态检查失败：", "运行心跳检查失败：")) for issue in issues)
+
+
 def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | None = None,
               *, announce: bool = True) -> list[str]:
     """同次巡检只留一条提醒、只登记需要拍板的；问题消失后自动关闭旧提醒。"""
@@ -525,10 +545,14 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
     open_rows = [row for row in notices.list_open(1000)
                  if row["kind"] == "decision" and row["reason"].startswith(_REASON_PREFIX)
                  and row["session_key"] == session_key]
+    urgent = [issue for issue in issues if _urgent_key(issue)]
     keep = set()
-    if issues:
-        keep = _sync_notice(notices, session_key, open_rows, issues, announce)
-    else:
+    if _incomplete_health_snapshot(issues):
+        # 没采到数据不是恢复。不可销账，下一轮有完整结果再处理。
+        return []
+    if urgent:
+        keep = _sync_notice(notices, session_key, open_rows, urgent, announce)
+    if not issues:
         # 没异常但存量有变化：结果写进状态文件，不进铃铛（不需要拍板）。
         for row in open_rows:
             detail = row["prompt"].split("\n", 1)[1].split("\n尚未判断根因")[0] if "\n" in row["prompt"] else ""
@@ -550,23 +574,18 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
 def _sync_notice(notices, session_key: str, open_rows: list[dict], issues: list[str], announce: bool) -> set[str]:
     detail = _notice_detail(issues)
     reason = _REASON_PREFIX + detail
-    prompt = ("每日诊断汇总发现：" + "\n".join(f"- {issue}" for issue in issues)
-              + "\n尚未判断根因，未修改、删除或重启。建议先只读排查，再给出处理方案。")
-    exact = next((row for row in open_rows if row["reason"] == reason), None)
-    if exact:
-        notices.refresh_expired_decision(exact["id"], reason=reason, detail=reason, prompt=prompt)
-        return {exact["id"]}
-    if announce:
-        return {notices.add(session_key=session_key, kind="decision", status="expired", reason=reason,
-                            detail=reason, prompt=prompt, options=["安排只读排查", "给出处理方案", "暂时观察"])}
-    # 静默日不新开铃铛；原卡片还涉及活动问题时，原地去掉已恢复的项目。
-    active = set(detail.split("、"))
+    prompt = ("机器诊断已自动完成只读检查：\n" + "\n".join(f"- {issue}" for issue in issues)
+              + "\n未修改、删除或重启。请决定是否安排处理；选择不会批准修复操作。")
+    options = ["评估恢复方案", "暂时观察"]
     for row in open_rows:
-        old = row["reason"][len(_REASON_PREFIX):].split("、")
-        if row["status"] == "expired" and active.intersection(old):
+        if row["status"] == "expired" and row["options"] == options and row["reason"] == reason:
             notices.refresh_expired_decision(row["id"], reason=reason, detail=reason, prompt=prompt)
             return {row["id"]}
-    return set()
+    # 告警类型换了，不能让用户拿着旧磁盘卡的按钮去处理另一个心跳事件。
+    if not announce and not any(row["status"] == "expired" and row["options"] == options for row in open_rows):
+        return set()
+    return {notices.add(session_key=session_key, kind="decision", status="expired", reason=reason,
+                        detail="待人工介入：" + reason, prompt=prompt, options=options)}
 
 
 def _notice_detail(issues: list[str]) -> str:
@@ -611,9 +630,12 @@ def _notify(issues: Issues, root: Path, data: Path, agent: str, now: float) -> s
     updates = _worktree_updates(issues, record)
     candidate = record.copy()
     lines, weekly = _notification_lines(issues, candidate, now)
+    new_urgent = set(candidate["urgent_keys"]) - set(record.get("urgent_keys", []))
     closed = []
     try:
-        closed = reconcile(issues, agent, root, data, now, announce=bool(lines))
+        closed = reconcile(issues, agent, root, data, now, announce=bool(new_urgent))
+        if _incomplete_health_snapshot(issues):
+            candidate["urgent_keys"] = record.get("urgent_keys", [])
         record = candidate
     except Exception as exc:
         lines.append(f"诊断通知登记失败：{type(exc).__name__}；请人工查看诊断结果")

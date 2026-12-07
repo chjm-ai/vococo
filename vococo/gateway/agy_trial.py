@@ -1003,7 +1003,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     from ..core.agent import (
         AgentReply, ContextUsage, Done, TextDelta, ThinkingDelta, ToolFinished, ToolInput, ToolStarted,
     )
-    from ..core.prompt import load_reply_preferences
+    from ..core.prompt import LOW_INTERRUPTION_GUIDANCE, load_reply_preferences
     from ..memory import agents, session_store
     from ..tools import danger, repository_gate
     from . import agy_acp, agy_handoff, agy_repository, agy_tools
@@ -1151,7 +1151,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"
                                "已挂载的工具按实际清单调用；已配置但启动或发现失败的不应解释为没有配置。")
-            turn_prompt = f"{_ACP_NOTE}{tools_note}{style_note}{handoff_note}{attachment_note}\n\n用户消息：\n{prompt}"
+            turn_prompt = (f"{_ACP_NOTE}{tools_note}\n\n{LOW_INTERRUPTION_GUIDANCE}"
+                           f"{style_note}{handoff_note}{attachment_note}\n\n用户消息：\n{prompt}")
             attachment_options = {"image_blocks": image_blocks} if image_blocks else {}
 
             context_usage = (0, 0)

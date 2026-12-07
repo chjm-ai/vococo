@@ -356,6 +356,11 @@ async def publish(args: dict) -> dict:
     if source == config.PUBLISHED_DIR.resolve() or source.is_relative_to(config.PUBLISHED_DIR.resolve()):
         raise ValueError("source_dir 不能位于发布目录内")
     deployment = kimmy_target() if target == 'kimmy' else {'root': str(config.PUBLISHED_DIR.resolve()), 'port': config.WEB_PORT}
+    if target == 'local':
+        # 明知不会执行的发布不弹卡；激活时仍重复核验，不能相信审批前的快照。
+        async with _site_lock(target, slug):
+            _check_existing(Path(deployment['root']) / slug,
+                            config.DATA_DIR / 'publish_manifests' / f'{slug}.json')
     channel = (f"{deployment['ssh_host']} SSH + rsync 上传 + {deployment['deploy_root']}/deploy.sh；公开地址 {deployment['public_origin']}/"
                if target == "kimmy" else "本机 /pub/（不要求登录，绑定外网或隧道时可公开访问）")
     detail = f"目标 {target}；站点 {slug}；来源 {source}；{channel}；先备份，拒绝覆盖未登记/未提交改动"

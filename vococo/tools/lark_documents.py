@@ -22,6 +22,8 @@ from . import danger
 _lock = asyncio.Lock()
 _LIMIT = 4 * 1024 * 1024
 _FETCH = {"doc", "detail", "scope", "keyword", "start_block_id", "end_block_id", "max_depth"}
+_SEARCH = {"query", "page_size", "page_token"}
+READ_OPERATIONS = frozenset({"fetch", "search"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
 
@@ -73,6 +75,23 @@ def _fetch(args: dict) -> tuple[list[str], str]:
     if type(depth) is not int or not -1 <= depth <= 20:
         raise ValueError("max_depth 必须是 -1 至20的整数")
     return argv + ["--max-depth", str(depth)], ""
+
+
+def _search(args: dict) -> tuple[list[str], str]:
+    query = _text(args, "query", required=True).strip()
+    page_size = args.get("page_size", 15)
+    if len(query) > 500 or any(ord(ch) < 32 for ch in query) or danger.redact_secrets(query) != query:
+        raise ValueError("query 必须是 500 字内的单行关键词，不能包含凭据")
+    if type(page_size) is not int or not 1 <= page_size <= 20:
+        raise ValueError("page_size 必须是 1 至 20 的整数")
+    argv = ["docs", "+search", "--as", "user", "--query=" + query, "--page-size", str(page_size)]
+    if "page_token" in args:
+        page_token = _text(args, "page_token", required=True)
+        if (len(page_token) > 4096 or any(ch.isspace() or ord(ch) < 32 for ch in page_token)
+                or danger.redact_secrets(page_token) != page_token):
+            raise ValueError("page_token 必须是飞书返回的分页标识")
+        argv.append("--page-token=" + page_token)
+    return argv, ""
 
 
 def _block_id(args: dict) -> str:
@@ -129,14 +148,16 @@ def _write(args: dict, operation: str) -> tuple[list[str], str]:
 
 
 def command_for(args: dict) -> tuple[list[str], str]:
-    operation = _choice(args, "operation", ("fetch", "create", "update", "insert_image"), "fetch")
-    allowed = {"fetch": _FETCH, "create": {"title", "content", "parent_token"},
+    operation = _choice(args, "operation", ("fetch", "search", "create", "update", "insert_image"), "fetch")
+    allowed = {"fetch": _FETCH, "search": _SEARCH, "create": {"title", "content", "parent_token"},
                "update": {"doc", "content", "mode", "pattern", "revision_id", "block_id"},
                "insert_image": _IMAGE}[operation]
     if set(args) - allowed - {"operation"}:
         raise ValueError("包含不支持的参数；不能传入命令、文件或任意 CLI 参数")
     if operation == "insert_image":
         return _image(args)
+    if operation == "search":
+        return _search(args)
     return _fetch(args) if operation == "fetch" else _write(args, operation)
 
 
@@ -203,13 +224,33 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None) -> 
             return await _invoke(binary, argv, content, directory)
 
 
+def _search_source_allowed() -> bool:
+    from .. import config
+    from ..core import tasks
+    from ..memory import session_store
+
+    key = danger.current_session_key()
+    if not key:
+        return True
+    access = session_store.active_source_access(key)
+    task_id = tasks.task_id_from_session_key(key)
+    task = tasks.get(task_id) if task_id else None
+    task_access = tasks.automatic_access(task) if task else {}
+    if not danger._lark_policy_source_allowed(key, access, task_access):
+        return False
+    remote = access.get("remote_brain") or task_access.get("remote_brain")
+    return not remote or config.LARK_CLI_AUTO_ALLOW
+
+
 async def execute(args: dict) -> dict:
     receipt = danger.ApprovalReceipt()
     try:
         argv, content = command_for(args)
         operation = args.get("operation", "fetch")
+        if operation == "search" and not _search_source_allowed():
+            raise ValueError("当前来源未获准使用飞书文档搜索，未执行；不要改用其他工具绕过来源权限。")
         image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
-        if operation != "fetch":
+        if operation not in READ_OPERATIONS:
             details = dict(args)
             if image is not None:
                 details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
@@ -235,7 +276,8 @@ lark_document = tool(
     "lark_document",
     "飞书文档便捷工具（保留兼容，不代表飞书完整能力）。也可直接通过 Bash 使用官方 lark-cli，"
     "以 lark-cli --help、<domain> --help、schema、skills read 按需发现全部原生能力。"
-    "本工具 operation=fetch/create/update/insert_image；写入及上传按实例预授权和当前权限档位处理，不要反复登录。"
+    "查文档优先用本工具 operation=search（query，选填 page_size/page_token），读正文用 fetch（doc）；"
+    "两者复用飞书账号现有读权限，不另弹危险操作审批。create/update/insert_image 保留原写入审批，不要反复登录。"
     "content 是直接提供的 Markdown；update 默认追加，支持 str_replace（空字符串删除匹配文字）、"
     "block_insert_after（需 block_id）。局部编辑不要 overwrite，覆盖会丢失资源和评论。"
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
@@ -245,8 +287,9 @@ lark_document = tool(
     "其他飞书域、附件、删除块、画板编辑、权限管理等使用官方 CLI，不受本工具参数范围限制；"
     "仍遵守账号授权、禁用工具、文件访问规则和危险操作审批，不得绕过审批或外发凭据。",
     {"type": "object", "properties": {
-        "operation": {"type": "string", "enum": ["fetch", "create", "update", "insert_image"]},
-        **{key: {"type": "string"} for key in sorted((_FETCH | _WRITE | _IMAGE) - {"max_depth", "revision_id", "width", "height"})},
-        **{key: {"type": "integer"} for key in ("max_depth", "revision_id", "width", "height")},
+        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image"]},
+        **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE)
+                                                      - {"max_depth", "page_size", "revision_id", "width", "height"})},
+        **{key: {"type": "integer"} for key in ("max_depth", "page_size", "revision_id", "width", "height")},
     }, "required": ["operation"], "additionalProperties": False},
 )(execute)

@@ -427,6 +427,11 @@ async def _converse(
                 async for ev in events:
                     await shared.observe(ev)
         else:
+            if task and not compact:
+                from ..core.task_runner import continuation_context
+
+                if original := continuation_context(task, session_key, user_text):
+                    execution_options["task_context"] = original
             async for ev in stream_run(
                 shared, user_text, stream_fn=stream_turn, model=model,
                 images=images, files=prompt_files, cwd=cwd,

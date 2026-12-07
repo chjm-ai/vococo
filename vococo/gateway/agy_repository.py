@@ -76,6 +76,8 @@ async def _present_choice(ctx, model: str) -> str:
     cid = uuid.uuid4().hex[:10]
     # 不阻塞回合：聊天按钮和铃铛都复用已结束提问的补答链路，不产生任何审批许可。
     try:
+        if notices.refresh_repository_choice(ctx.session_key, NOTICE_REASON, ctx.turn_id, model):
+            return "仓库仍未就绪，已更新原铃铛卡。也可直接回复已有仓库的绝对路径。"
         nid = notices.add(session_key=ctx.session_key, kind="ask", prompt=_PROMPT, options=_OPTIONS,
                           clarify_id=cid, status="expired", reason=NOTICE_REASON, tool="prepare_repository",
                           source_turn_id=ctx.turn_id, resume_model=model)

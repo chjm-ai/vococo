@@ -15,6 +15,11 @@ def anyio_backend():
 
 @pytest.mark.parametrize("args", [
     {"operation": "logout"},
+    {"operation": "search", "query": "资料", "profile": "other"},
+    {"operation": "search", "query": "资料", "output": "/tmp/records"},
+    {"operation": "search", "query": "资料", "page_size": 21},
+    {"operation": "search", "query": "资料", "page_token": "不 是 分 页"},
+    {"operation": "search", "query": "第一行\n第二行"},
     {"operation": "fetch", "doc": "@/etc/passwd"},
     {"operation": "fetch", "doc": "https://localhost/docx/abc"},
     {"operation": "fetch", "doc": "https://evil.example/docx/abc"},
@@ -37,6 +42,30 @@ def test_content_is_stdin_not_cli_file_expansion():
     assert argv[argv.index("--content") + 1] == "-"
     assert "$(whoami)" not in argv
     assert content == "正文\n$(whoami)"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_search_uses_fixed_read_command_without_general_cli_approval(isolated, monkeypatch, remote):
+    from vococo import config
+    from vococo.memory import session_store
+
+    approve = AsyncMock()
+    run = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(lark.danger, "require_approval", approve)
+    monkeypatch.setattr(lark, "run_cli", run)
+    monkeypatch.setattr(lark.danger, "current_session_key", lambda: "session:local-lark")
+    monkeypatch.setattr(session_store, "active_source_access", lambda _: {"remote_brain": remote})
+    monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", False)
+    result = await lark.execute({"operation": "search", "query": "--help; $(whoami)", "page_size": 3})
+    approve.assert_not_awaited()
+    if remote:
+        assert result["isError"]
+        run.assert_not_awaited()
+    else:
+        assert not result["isError"]
+        run.assert_awaited_once_with(["docs", "+search", "--as", "user", "--query=--help; $(whoami)",
+                                      "--page-size", "3"], "")
 
 
 @pytest.mark.anyio
