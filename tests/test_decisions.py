@@ -96,6 +96,17 @@ def test_decision_topic_refreshes_without_reopening_or_reusing_obsolete_options(
     assert not asyncio.run(notice_actions.act(reopened["id"], "保持"))["ok"]
 
 
+def test_topic_adopts_legacy_card_only_if_question_and_options_match(env):
+    key = agents.main_session_key(env["agent"])
+    args = {"question": "是否降频？", "options": ["保持", "降频"]}
+    _call({**args, "options": ["保持", "停用"]}, key)
+    _call(args, key)
+    legacy = next(row for row in notices.list_open() if row["options"] == args["options"])
+    _call({**args, "topic": "weekly-traffic"}, key)
+    assert len(notices.list_open()) == len(env["pushed"]) == 2
+    assert notices.get(legacy["id"])["reason"] == "decision:weekly-traffic"
+
+
 def test_material_change_invalidates_previous_button_even_with_same_options(env):
     key = agents.main_session_key(env["agent"])
     args = {"topic": "weekly-traffic", "question": "是否试点？", "options": ["继续", "保持"]}

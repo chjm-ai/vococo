@@ -73,13 +73,14 @@ async def test_task_append_carries_original_limits_without_storing_duplicate_mes
 
     monkeypatch.setattr(task_runner, "stream_turn", fake_stream_turn)
     monkeypatch.setattr(notify, "on_task_terminal", _noop)
-    task = task_runner.dispatch(title="迁移", prompt="分批迁移；只离线，不装包。", origin="chat", cwd=str(isolated))
+    original_prompt = "迁移背景\n" + "说明" * 1800 + "只离线，不装包。" + "资料" * 1800
+    task = task_runner.dispatch(title="迁移", prompt=original_prompt, origin="chat", cwd=str(isolated))
     await task_runner._running[task["id"]]
     await task_runner.append(task["id"], "继续下一批", fresh=True)
     await task_runner._running[task["id"]]
     prompt, original = prompts[-1]
     assert "继续下一批" in prompt and "只离线，不装包" not in prompt
-    assert original == "分批迁移；只离线，不装包。"
+    assert original == original_prompt
     key = task["session_key"]
     assert session_store.load_recent(key)[-1].user == "继续下一批"
     assert task_runner.continuation_context({**task, "origin": "cron"}, key, "最新指令") == ""

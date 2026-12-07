@@ -98,9 +98,11 @@ def test_repository_choice_rebinds_same_card_after_automatic_close_not_manual_di
     assert not notices.refresh_repository_choice(key, reason, 2, "agy-native:other")
     assert notices.refresh_repository_choice(key, reason, 2, "agy-native:test")
     [current] = notices.list_open()
-    assert (current["id"], current["clarify_id"], current["source_turn_id"]) == (nid, None, 2)
+    assert current["id"] != nid
+    assert (current["clarify_id"], current["source_turn_id"]) == (None, 2)
     assert notices.by_clarify("cid-repo") is None
-    notices.set_status(nid, "dismissed")
+    assert not anyio.run(notice_actions.act, nid, "指定已有仓库")["ok"]
+    notices.set_status(current["id"], "dismissed")
     assert not notices.refresh_repository_choice(key, reason, 3, "agy-native:test")
     assert notices.list_open() == []
 

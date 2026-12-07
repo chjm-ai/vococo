@@ -461,8 +461,6 @@ def continuation_context(task: dict | None, session_key: str, instruction: str) 
     original = danger.redact_secrets(original.strip())
     if not original or original == instruction.strip():
         return ""
-    if len(original) > 6000:
-        original = original[:3000] + "\n…（原任务中段省略，必要时查看会话历史）…\n" + original[-3000:]
     return original
 
 

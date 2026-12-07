@@ -219,6 +219,20 @@ def test_failed_probe_does_not_close_existing_critical_notice(isolated):
     assert current["id"] == original["id"]
 
 
+def test_healthy_probe_can_raise_and_upgrade_alert_while_other_probe_fails(isolated):
+    from vococo.memory import notices
+
+    root = Path(__file__).resolve().parents[1]
+    issues = ["运行心跳检查失败：TimeoutExpired", "磁盘空间不足：剩余 9 GiB"]
+    diag.reconcile(issues, "general", root, isolated)
+    [original] = notices.list_open()
+    issues[1] = "磁盘空间不足：剩余 2 GiB"
+    diag.reconcile(issues, "general", root, isolated)
+    [critical] = notices.list_open()
+    assert critical["id"] != original["id"] and "2 GiB" in critical["prompt"]
+    assert notices.get(original["id"])["status"] == "dismissed"
+
+
 def test_each_distinct_worktree_stock_increase_is_reported():
     issues, record = diag.Issues(), {}
     issues.append("开发工作树存量增加：50 → 60")

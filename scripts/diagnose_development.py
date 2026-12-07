@@ -526,8 +526,24 @@ def _worktree_updates(issues: Issues, record: dict) -> list[str]:
     return updates
 
 
-def _incomplete_health_snapshot(issues: list[str]) -> bool:
-    return any(issue.startswith(("机器状态检查失败：", "运行心跳检查失败：")) for issue in issues)
+def _unread_health(issues: list[str]) -> tuple[str, ...]:
+    prefixes = []
+    if any(issue.startswith("机器状态检查失败：") for issue in issues):
+        prefixes.extend(("磁盘", "内存"))
+    if any(issue.startswith("运行心跳检查失败：") for issue in issues):
+        prefixes.append("心跳")
+    return tuple(prefixes)
+
+
+def _urgent_notice_lines(issues: list[str], open_rows: list[dict]) -> list[str]:
+    urgent = [issue for issue in issues if _urgent_key(issue)]
+    unread = _unread_health(issues)
+    for row in open_rows:
+        for line in row["prompt"].splitlines():
+            issue = line.removeprefix("- ").removesuffix("（本轮未复核）")
+            if (key := _urgent_key(issue)) and key.startswith(unread):
+                urgent.append(issue + "（本轮未复核）")
+    return list(dict.fromkeys(urgent))
 
 
 def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | None = None,
@@ -545,13 +561,8 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
     open_rows = [row for row in notices.list_open(1000)
                  if row["kind"] == "decision" and row["reason"].startswith(_REASON_PREFIX)
                  and row["session_key"] == session_key]
-    urgent = [issue for issue in issues if _urgent_key(issue)]
-    keep = set()
-    if _incomplete_health_snapshot(issues):
-        # 没采到数据不是恢复。不可销账，下一轮有完整结果再处理。
-        return []
-    if urgent:
-        keep = _sync_notice(notices, session_key, open_rows, urgent, announce)
+    urgent = _urgent_notice_lines(issues, open_rows)
+    keep = _sync_notice(notices, session_key, open_rows, urgent, announce) if urgent else set()
     if not issues:
         # 没异常但存量有变化：结果写进状态文件，不进铃铛（不需要拍板）。
         for row in open_rows:
@@ -572,8 +583,7 @@ def reconcile(issues: list[str], agent_id: str, root: Path, data, now: float | N
 
 
 def _sync_notice(notices, session_key: str, open_rows: list[dict], issues: list[str], announce: bool) -> set[str]:
-    detail = _notice_detail(issues)
-    reason = _REASON_PREFIX + detail
+    reason = _REASON_PREFIX + "、".join(sorted({_urgent_key(issue) for issue in issues}))
     prompt = ("机器诊断已自动完成只读检查：\n" + "\n".join(f"- {issue}" for issue in issues)
               + "\n未修改、删除或重启。请决定是否安排处理；选择不会批准修复操作。")
     options = ["评估恢复方案", "暂时观察"]
@@ -586,15 +596,6 @@ def _sync_notice(notices, session_key: str, open_rows: list[dict], issues: list[
         return set()
     return {notices.add(session_key=session_key, kind="decision", status="expired", reason=reason,
                         detail="待人工介入：" + reason, prompt=prompt, options=options)}
-
-
-def _notice_detail(issues: list[str]) -> str:
-    labels = []
-    for issue in issues:
-        label = classify(issue)
-        if label not in labels:
-            labels.append(label)
-    return "、".join(labels)
 
 
 def main() -> None:
@@ -630,12 +631,13 @@ def _notify(issues: Issues, root: Path, data: Path, agent: str, now: float) -> s
     updates = _worktree_updates(issues, record)
     candidate = record.copy()
     lines, weekly = _notification_lines(issues, candidate, now)
-    new_urgent = set(candidate["urgent_keys"]) - set(record.get("urgent_keys", []))
+    prior_urgent = set(record.get("urgent_keys", []))
+    urgent = set(candidate["urgent_keys"])
     closed = []
     try:
-        closed = reconcile(issues, agent, root, data, now, announce=bool(new_urgent))
-        if _incomplete_health_snapshot(issues):
-            candidate["urgent_keys"] = record.get("urgent_keys", [])
+        closed = reconcile(issues, agent, root, data, now, announce=bool(urgent - prior_urgent))
+        unread = _unread_health(issues)
+        candidate["urgent_keys"] = sorted(urgent | {k for k in prior_urgent if k.startswith(unread)})
         record = candidate
     except Exception as exc:
         lines.append(f"诊断通知登记失败：{type(exc).__name__}；请人工查看诊断结果")
