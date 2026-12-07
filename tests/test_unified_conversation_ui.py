@@ -318,7 +318,7 @@ def test_agent_row_working_is_avatar_bounce_and_unread_is_static_badge():
     done = _declarations(styles, ':is(.projgrp.agrow,.conv)[data-state="done"] .agav')
     assert "animation" not in done and "@keyframes agdone" not in styles
 
-    badge = _declarations(styles, ".projgrp.agrow .agbadge")
+    badge = _declarations(styles, ".projgrp:is(.agrow,.crongrp) .agbadge")
     assert "position:absolute" in badge and "background:var(--err)" in badge
     assert "animation" not in badge
     # 角标挂在不参与动效的外层上,否则会跟着头像一起跳
@@ -337,19 +337,27 @@ def test_cron_tab_groups_all_jobs_by_agent_id_and_remembers_expansion():
     assert '{key:"cron",label:"定时"}' in sidebar
     assert 'else if(S.sideTab==="cron") renderCronTab(' in sidebar
     assert 'cron:"agents"' not in STATIC_APP_CORE.read_text(encoding="utf-8")
-    script = sidebar[sidebar.index("function buildCronGroupHeader"):sidebar.index("let convRenderPending=")] + """
+    script = sidebar[sidebar.index("function cronJobUnread"):sidebar.index("let convRenderPending=")] + """
 const assert=require('node:assert/strict');
 const memo=new Map(), localStorage={getItem:key=>memo.get(key),setItem:(key,value)=>memo.set(key,value)};
 const el=()=>({children:[],attrs:{},dataset:{},append(...items){this.children.push(...items)},
   setAttribute(key,value){this.attrs[key]=value},getAttribute(key){return this.attrs[key]}});
 const S={agents:[{id:'a',name:'同名'},{id:'b',name:'同名'},{id:'empty',name:'空'}],agentListState:'ready',cronGroups:new Map(),cronListState:'ready',
-  cronJobs:[{id:1,agent_id:'b'},{id:2,agent_id:'a',pinned:true,enabled:false},{id:3},{id:4,agent_id:'gone'}]};
+  pendingReview:{a:true,b:false}, cronJobs:[{id:1,agent_id:'b',conv:'b',pending_review:true},
+    {id:2,agent_id:'a',conv:'a',pinned:true,enabled:false},{id:3,conv:'orphan',pending_review:true},{id:4,agent_id:'gone',conv:'gone'}]};
 const avatarSvg=()=>'', buildCronJobRow=(job,away,showSchedule)=>{assert.ok(away && showSchedule);return job;};
 const sideTabEmpty=text=>({text});
 let box; const renderConvs=()=>{box=el();renderCronTab(box,true)};
 renderConvs();
 assert.deepEqual(box.children.map(h=>h.dataset.cronGroup),['agent:a','agent:b','unassigned','unknown']);
 assert.equal(box.children[0].getAttribute('aria-expanded'),'false');
+assert.equal(box.children[0].getAttribute('aria-label'),'同名，1 项任务有未读结果');
+assert.equal(box.children[0].children[0].children[0].textContent,'1');
+assert.equal(box.children[1].getAttribute('aria-label'),'同名');
+assert.equal(box.children[1].children[0].children.length,0);
+assert.match(box.children[2].getAttribute('aria-label'),/有未读结果/);
+S.pendingReview.a=false; renderConvs();
+assert.equal(box.children[0].children[0].children.length,0);
 box.children[0].onclick();
 assert.equal(box.children[1],S.cronJobs[1]);
 assert.equal(box.children[2].getAttribute('aria-expanded'),'false');
@@ -362,6 +370,55 @@ assert.match(box.children[3].getAttribute('aria-label'),/归属暂不可用/);
 assert.match(box.children[4].text,/重试/);
 S.cronJobs=[]; renderConvs(); assert.equal(box.children[0].text,'暂无定时任务');
 S.cronListState='error'; renderConvs(); assert.match(box.children[0].text,/加载失败/);
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_cron_completion_marks_read_only_when_the_task_conversation_is_visible():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行定时实时消息逻辑")
+    stream = STATIC_SIDEBAR.with_name("stream.js").read_text(encoding="utf-8")
+    start = stream.index('if(e.type==="done"||e.type==="message"){\n    // 未读标记')
+    end = stream.index('if(e.conv!==S.conv){ // 别的会话', start)
+    script = """
+const assert=require('node:assert/strict');
+const S={conv:'job',surface:'automation',live:{},streamSnap:{}}, marks=[];
+let renders=0,reads=0;
+const findConv=()=>({job_id:'j'}),setSidebarReview=(conv,value)=>marks.push(value),
+  markLive=()=>{},refreshEventSidebar=()=>{},scheduleConvsRender=()=>++renders,
+  api=async ()=>{reads++};
+function push(e){
+""" + stream[start:end] + """}
+push({type:'message',conv:'job'});
+assert.deepEqual(marks,[true]); assert.equal(renders,1); assert.equal(reads,0);
+S.surface='chat'; push({type:'message',conv:'job'});
+assert.deepEqual(marks,[true,false]); assert.equal(renders,2); assert.equal(reads,1);
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_cron_read_acknowledgement_protects_against_inflight_unread_snapshots():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行快捷已读逻辑")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    script = sidebar[sidebar.index("function nextSidebarRevision("):sidebar.index("function noteSidebarActivity(")] + """
+const assert=require('node:assert/strict');
+const S={convs:[],cronJobs:[{conv:'job',job_id:'j',pending_review:true}],pendingReview:{}};
+const findConv=conv=>sidebarListRow(conv);
+let acknowledge;
+const api=()=>new Promise(resolve=>{acknowledge=resolve;});
+const oldRows=()=>[{conv:'job',job_id:'j',pending_review:true}];
+(async()=>{
+  markOpenedSidebarRead('job');
+  const startedAt=S.sidebarRevision;
+  assert.equal(S.pendingReview.job,false);
+  applySidebarReviews(oldRows(),startedAt); assert.equal(S.pendingReview.job,false);
+  acknowledge({ok:true}); await Promise.resolve();
+  applySidebarReviews(oldRows(),startedAt); assert.equal(S.pendingReview.job,false);
+  applySidebarReviews(oldRows(),S.sidebarRevision); assert.equal(S.pendingReview.job,true);
+})().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)
 
@@ -598,9 +655,10 @@ def test_cron_sidebar_requests_summary_and_keeps_last_good_rows():
         pytest.skip("需要 Node 执行定时侧栏读取")
     js = STATIC_SIDEBAR.read_text(encoding="utf-8")
     script = js[js.index("const sidebarReads="):js.index("function refreshEventSidebar(")]
+    script += js[js.index("function applySidebarReviews("):js.index("function noteSidebarActivity(")]
     script += js[js.index("let cronDirtyRead="):js.index("async function loadSystemTasks(")] + """
 const assert=require('node:assert/strict');
-const S={token:'a'},calls=[],rows=[{job_id:'x'}];
+const S={token:'a',pendingReview:{},sidebarReviews:new Map()},calls=[],rows=[{job_id:'x',conv:'c'}];
 const api=url=>{assert.equal(url,'/cron/sidebar?summary=1');return new Promise(r=>calls.push(r));};
 const renderConvs=()=>{},syncCronHeader=()=>{},syncMoreHeader=()=>{},refillCurrentMeta=()=>{};
 let refreshes=0; const refreshAutomationWorkbench=()=>++refreshes;
@@ -616,6 +674,13 @@ const flush=()=>new Promise(r=>setImmediate(r)), good={ok:true,json:async()=>({j
   calls[3](good); await stale; assert.deepEqual(S.cronJobs,[]); assert.equal(refreshes,1);
   const write=loadCronSidebar(true), also=loadCronSidebar(); await flush(); calls[4](good);
   await Promise.all([write,also]); assert.equal(calls.length,5); assert.equal(refreshes,2);
+  const racing=loadCronSidebar(); await flush();
+  S.sidebarRevision=1; S.sidebarReviews.set('c',{at:1,value:false});
+  calls[5]({ok:true,json:async()=>({jobs:[{job_id:'x',conv:'c',pending_review:true}]})}); await racing;
+  assert.equal(S.cronJobs[0].pending_review,false); assert.equal(S.pendingReview.c,false);
+  const current=loadCronSidebar(); await flush();
+  calls[6]({ok:true,json:async()=>({jobs:[{job_id:'x',conv:'c',pending_review:true}]})}); await current;
+  assert.equal(S.cronJobs[0].pending_review,true); assert.equal(S.pendingReview.c,true);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)
