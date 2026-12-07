@@ -112,7 +112,7 @@ async def test_human_new_turn_in_task_session_can_send_through_real_gateway(task
     assert seen["result"]["session_id"] == parent.removeprefix("web:")
     forwarded = adapter._inbox.get_nowait()
     assert forwarded.session_key == parent
-    assert forwarded.source_access is None
+    assert forwarded.source_access["session"] == source and forwarded.source_access["mode"] == "standard"
     assert "用户完整指令" in forwarded.text and "任务结果回传" not in forwarded.text
     assert session_store.load_recent(source)[-1].assistant == "已发送"
     assert tasks.get(task["id"])["source_access"] == task["source_access"]

@@ -118,6 +118,13 @@ def test_act_late_ask_resumes_session(resumed):
     assert not anyio.run(notice_actions.act, nid, "A")["ok"]
 
 
+def test_late_answer_is_not_resent_if_original_turn_is_missing(resumed):
+    nid = notices.add(session_key="web:missing-turn", kind="ask", prompt="选哪个？", options=["A"],
+                      status="expired", source_turn_id=123)
+    result = anyio.run(notice_actions.act, nid, "A")
+    assert not result["ok"] and "找不到提问的原轮" in result["error"] and not resumed
+
+
 def test_act_late_approval_once_grants_and_resumes(resumed):
     nid = _expired_approval()
     assert anyio.run(notice_actions.act, nid, "允许一次")["ok"]
@@ -139,6 +146,64 @@ def test_expired_agy_approval_never_replays_summary_or_grants_permission(resumed
     assert notices.get(nid)["status"] == "approved_unrun"
     assert not resumed and not danger._take_one_shot(key, danger._category(WRITE_APPROVAL_REASON))
     assert not anyio.run(notice_actions.act, nid, notice_actions.RERUN_LABEL)["ok"]
+
+
+def test_late_cross_session_question_keeps_provenance_after_finish(resumed):
+    from vococo.memory import session_store
+
+    async def scenario():
+        key = "web:scoped-question"
+        turn = session_store.start_turn(key, "跨会话指令", source_access={"cross_session_delivery": True})
+        ctx = clarify.set_current(key, object(), key)
+        token = clarify.bind_turn(key, turn, model="fake")
+        try:
+            pending = clarify.register(key, ["继续"], notice={"kind": "ask", "prompt": "确认？"})
+            assert await clarify.wait(pending.clarify_id, 0) is None
+        finally:
+            clarify.unbind_turn(key, turn, token)
+            clarify.reset_current(ctx)
+        session_store.finish_turn(turn, "等待选择")
+        assert notices.get(pending.notice_id)["source_turn_id"] == turn
+        result = await notice_actions.act(pending.notice_id, "继续")
+        assert not result["ok"] and "无法带原权限" in result["error"]
+        assert not resumed
+
+    anyio.run(scenario)
+
+
+def test_scoped_continuation_cannot_schedule_an_unscoped_restart_or_decision(resumed, monkeypatch):
+    from vococo.memory import session_store
+    from vococo.tools import builtin, selfops
+
+    async def scenario():
+        key = "web:scoped-later"
+        session_store.start_turn(key, "跨会话指令", source_access={"cross_session_delivery": True})
+        monkeypatch.setattr(danger, "current_session_key", lambda: key)
+        monkeypatch.setattr(selfops, "request_restart", lambda **kw: pytest.fail("不应安排重启"))
+        ctx = clarify.set_current(key, object(), key)
+        try:
+            choice = await builtin.request_decision.handler({"question": "选哪个", "options": ["一", "二"]})
+            restart = await builtin.restart_self.handler({"reason": "测试", "verify_plan": "只读检查"})
+        finally:
+            clarify.reset_current(ctx)
+        assert "不能创建" in choice["content"][0]["text"]
+        assert "不能安排" in restart["content"][0]["text"]
+        assert not resumed and not notices.list_open()
+
+    anyio.run(scenario)
+
+
+def test_late_cross_session_approval_does_not_start_unscoped_turn(resumed):
+    from vococo.memory import session_store
+
+    key = "web:scoped-approval"
+    turn = session_store.start_turn(key, "跨会话指令", source_access={"cross_session_delivery": True})
+    nid = notices.add(session_key=key, kind="approval", status="expired", prompt="审批", reason="外部写",
+                      source_turn_id=turn, options=["允许一次"])
+    session_store.finish_turn(turn, "未写入")
+    result = anyio.run(notice_actions.act, nid, "允许一次")
+    assert not result["ok"] and not resumed
+    assert not danger._take_one_shot(key, danger._category("外部写"))
 
 
 def test_late_approval_does_not_grant_while_codex_native_is_selected(resumed):

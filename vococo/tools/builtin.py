@@ -1266,7 +1266,7 @@ async def ask_user(args: dict) -> dict:
     },
 )
 async def request_decision(args: dict) -> dict:
-    from ..memory import agents, notices
+    from ..memory import agents, notices, session_store
     from . import danger
 
     question = (args.get("question") or "").strip()
@@ -1279,6 +1279,8 @@ async def request_decision(args: dict) -> dict:
             or (change and not topic)):
         return _ok("topic 只接受最多 64 位的小写字母、数字及连字符；重提必须给出稳定 topic。")
     sk = danger.current_session_key()
+    if sk and session_store.active_source_access(sk).get("cross_session_delivery"):
+        return _ok("跨会话续接轮不能创建会自动开启新轮的拍板卡。请在当前轮询问，或请用户手动继续。")
     try:
         agent = agents.agent_for_session(sk) if sk else None
     except Exception:  # noqa: BLE001 —— 认不出归属就发回当前会话
@@ -1781,6 +1783,7 @@ async def _confirm_force_restart(ctx, others: list[str]) -> bool:
 )
 async def restart_self(args: dict) -> dict:
     from ..gateway import clarify
+    from ..memory import session_store
     from . import selfops
 
     reason = (args.get("reason") or "").strip()
@@ -1790,6 +1793,8 @@ async def restart_self(args: dict) -> dict:
     ctx = clarify.current()
     if ctx is None:
         return _ok("(当前无聊天上下文(CLI/定时任务?),重启后无处回归对话,已取消。)")
+    if session_store.active_source_access(ctx.session_key).get("cross_session_delivery"):
+        return _ok("跨会话续接轮不能安排重启后自动续跑；请用户在原会话手动发起。")
     platform = getattr(ctx.adapter, "platform", "")
     if not platform:
         return _ok("(拿不到当前入口平台,无法安排重启后还魂,已取消。)")

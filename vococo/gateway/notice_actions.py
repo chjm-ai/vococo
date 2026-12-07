@@ -74,6 +74,8 @@ def _approval_scope(n: dict) -> tuple[dict | None, dict | None, bool]:
     if n["source_turn_id"] is not None and origin is None:
         return task, None, True  # 来源已丢失，不能改用权限更宽的任务默认来源。
     task_access = tasks.automatic_access(task) if task else {}
+    if (origin or {}).get("cross_session_delivery") or task_access.get("cross_session_delivery"):
+        return task, None, True  # 普通补批会发新一轮，不能丢掉原续接权限上限。
     restricted = bool((origin or {}).get("remote_brain") or task_access.get("remote_brain"))
     if not restricted:
         return task, {}, False
@@ -141,6 +143,11 @@ async def _resume_late_ask(n: dict, text: str, conv: str | None) -> str:
     from ..memory import session_store
 
     key = n["session_key"]
+    origin = session_store.approval_origin(key, n["source_turn_id"], n["ts"])
+    if n["source_turn_id"] is not None and origin is None:
+        raise RuntimeError("找不到提问的原轮，未自动补答。")
+    if (origin or {}).get("cross_session_delivery"):
+        raise RuntimeError("原续接轮已结束，无法带原权限自动补答；请在原会话手动继续。")
     if n["reason"] != agy_repository.NOTICE_REASON or n["tool"] != "prepare_repository":
         return await resume(key, text)
     model = session_store.get_chosen_model(key)
