@@ -98,6 +98,39 @@ def test_move_checks_source_and_snapshot_checks_subdirectories(checkout):
     assert check('git apply --check change.patch') is None
 
 
+def test_agy_manual_publish_packaging_denial_does_not_trigger_repository_choice(checkout):
+    source, wt = checkout
+    work = source.parent / 'handoff'
+    destination = work / 'publish-demo' / 'index.html'
+    destination.parent.mkdir(parents=True)
+    destination.write_text('<script>old()</script>')
+    reason = gate.reason('Bash', {'command': f'cp "{wt}/demo.html" "{destination}"'},
+                         str(work), 'web:one', native_workspace=str(work))
+    assert reason.startswith('发布打包失败') and 'entry_file' in reason
+    assert not gate.is_setup_denial(reason)
+
+
+def test_publish_entry_rejects_checkout_replacement_after_validation(checkout, monkeypatch):
+    from vococo.tools import danger, publishing
+
+    _, wt = checkout
+    entry = wt / 'demo.html'
+    entry.write_text('<p>本会话文件</p>')
+    check = gate.is_prepared_write
+
+    def replace_directory(*args):
+        assert check(*args)
+        wt.rename(wt.with_name('saved-checkout'))
+        wt.mkdir()
+        entry.write_text('<p>替换文件</p>')
+        return True
+
+    monkeypatch.setattr(gate, 'is_prepared_write', replace_directory)
+    monkeypatch.setattr(danger, 'repository_session_key', lambda: 'web:one')
+    with pytest.raises(ValueError, match='工作树在打包期间发生变化'):
+        publishing._read_repository_entry(str(entry))
+
+
 def test_html_edit_uses_existing_document(isolated):
     path = isolated / 'demo.html'
     path.write_text('<script>render()</script>')
