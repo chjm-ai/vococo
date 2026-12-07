@@ -389,8 +389,10 @@
   .cron-paused,.cron-schedule{color:var(--dim2);font-size:var(--fs-sm);white-space:nowrap}
   .cron-paused{flex-shrink:0}
   .cron-schedule{flex:0 0 auto;max-width:45%;overflow:hidden;text-overflow:ellipsis;
-    text-align:right;font-variant-numeric:tabular-nums}
-  .conv.cron-row .more{position:static;flex-shrink:0;transform:none}
+    text-align:right;font-variant-numeric:tabular-nums;transition:opacity var(--t-fast)}
+  /* 跟「最近」一样，更多菜单浮在右侧时间上，不给按钮预留宽度。 */
+  @media(hover:hover){ .cron-row:hover .cron-schedule{opacity:0} }
+  .cron-row:has(.more:is(:focus-visible,.on)) .cron-schedule{opacity:0}
   .conv.cron-row .more:focus-visible{opacity:1;pointer-events:auto}
   @media(hover:none){ .conv.cron-row .more{display:none} }
   /* 项目拖拽排序:可拖起手型,拖起半透明,悬停目标高亮上边框示意插入位置 */
