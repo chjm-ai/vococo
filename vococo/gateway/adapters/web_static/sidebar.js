@@ -666,6 +666,14 @@ function buildWorkbenchRow(){
   row.append(body); row.onclick=()=>vococoLazy.run("workbench", ()=>openWorkbench());
   return row;
 }
+function buildCronOverviewRow(){
+  const row=el("div","conv"+(S.surface==="automation"?" active":""));
+  row.dataset.sidebarKey="cron-overview";
+  const body=el("div","cvbody"); body.innerHTML=ic("grid");
+  const title=el("div","ct"); title.textContent="定时总览"; body.append(title);
+  row.append(body); row.onclick=()=>openAutomationWorkbench();
+  return row;
+}
 // 语音后台任务的单条行(与普通会话行同构);archived 筛选不通过时返回 null。
 // 拆成单条构建是为了跟普通会话按时间混排(见 renderConvs 里默认项目分组的合并排序)。
 // 归档/删除按钮 + 左滑手势:普通会话行(非置顶)与语音任务行共用的一段
@@ -896,7 +904,7 @@ function renderConvs(){
   const inCall = !$("#callView").hidden;  // 统一对话视图打开时,侧栏只高亮「对话」入口
   // 工作台/通话打开期间 S.conv 还停在离开前那个会话上没变,普通会话/任务/定时行不能再按
   // c.conv===S.conv 高亮——否则会跟工作台/通话入口的高亮同时出现(2026-08-21 反馈的双重高亮)。
-  const awayFromChat = inCall || S.surface==="workbench" || S.surface==="library";
+  const awayFromChat = inCall || S.surface!=="chat";
   // 顶部固定区只保留新任务按钮和统一对话入口,不再显示重复的主会话行。
   const isDraft = !awayFromChat && isDraftConv(S.conv);   // 当前正停在一个还没发出第一条消息的新任务草稿上
   $("#newBtn").innerHTML = '<div class="cvbody">'+ic("edit")+'<div class="ct">新任务</div></div>';
@@ -910,6 +918,7 @@ function renderConvs(){
   $("#recentMainFilter").hidden=S.sideTab!=="recent";
   $("#recentShowMain").checked=S.recentShowMain;
   const box=$("#convBody"); box.innerHTML="";
+  if(S.sideTab==="cron") box.append(buildCronOverviewRow());
   if(S.sideTab==="pinned") renderPinnedTab(box, awayFromChat);
   else if(S.sideTab==="recent") renderRecentTab(box, awayFromChat);
   else if(S.sideTab==="cron") renderCronTab(box, awayFromChat);
@@ -1224,7 +1233,7 @@ function newChat(){ newChatIn(S.project); }
 // 前进后退本身也会走这些入口,靠 NAV.replaying 挡住,不重复入栈。
 const NAV = {stack:[], idx:-1, replaying:false};
 const NAV_MAX = 50;
-function navSame(a, b){ return !!a && !!b && a.kind===b.kind && a.conv===b.conv; }
+function navSame(a, b){ return !!a && !!b && a.kind===b.kind && a.conv===b.conv && a.jobId===b.jobId; }
 function navRecord(entry){
   vococoLazy.cancel();  // 加载期间已切到别处,旧入口到货后不能抢回页面。
   if(NAV.replaying || navSame(NAV.stack[NAV.idx], entry)) return;
@@ -1258,6 +1267,7 @@ function navGo(delta){
   try{
     if(e.kind==="library") openLibrary();
     else if(e.kind==="workbench") openWorkbench();
+    else if(e.kind==="automation") openAutomationWorkbench(e.jobId);
     else if(e.kind==="call") openCallView({conv:e.conv,agentId:e.agentId,replay:true});
     else openConv(e.conv);
   }finally{ NAV.replaying=false; }   // 三个入口的入栈都在同步段里,await 之前就已跳过
@@ -1628,11 +1638,14 @@ function openConvMenu(btn, conv, slim){
   convMenuBtn=btn; btn.classList.add("on");
   const m=el("div","convmenu"); m.style.visibility="hidden";
   // 定时任务会话:菜单换成编辑/启停/删除(归档对定时任务没意义,见 buildCronJobRow)。
-  // slim=true(标题栏「⋯」):启停开关和编辑图标已直出,菜单保留稍后处理和删除。
+  // slim=true（标题栏「⋯」）：只省略标题栏已有的启停、编辑操作。
   // 直接按 conv 精确匹配 S.cronJobs(不再靠前缀字符串猜,理由同 syncCronHeader)。
   const cronJob=(S.cronJobs||[]).find(x=>x.conv===conv);
   if(cronJob){
     const job=cronJob;
+    const overview=el("button","cmitem"); overview.innerHTML=ic("grid")+" 在总览中查看";
+    overview.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); openAutomationWorkbench(job.job_id); };
+    m.append(overview);
     const pin=el("button","cmitem"); pin.innerHTML=ic("pin")+(job.pinned?" 取消稍后处理":" 稍后处理");
     pin.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); pinConv(conv, !job.pinned); };
     m.append(pin);

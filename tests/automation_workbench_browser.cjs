@@ -1,5 +1,11 @@
 const {chromium}=require(process.env.AWB_PLAYWRIGHT||'playwright');
 const assert=require('node:assert/strict');
+async function openOverview(page){
+  await page.evaluate(()=>expandSidebarResponsive());
+  await page.locator('#sideTabs .sidetab').filter({hasText:'定时'}).click();
+  await page.locator('[data-sidebar-key="cron-overview"]').click();
+  await page.waitForSelector('#automationView:not([hidden])');
+}
 async function checkWorkbenchSafeArea(page,output){
   const cdp=await page.context().newCDPSession(page);
   for(const [width,top] of [[390,59],[375,47],[320,20],[390,0]]){
@@ -10,10 +16,10 @@ async function checkWorkbenchSafeArea(page,output){
       await Promise.all(document.getAnimations().filter(a=>a.effect?.target?.closest('#sidebar')).map(a=>a.finished.catch(()=>{})));
     });
     for(const scroll of [0,200]){
-      await page.evaluate(scroll=>{document.querySelector('#workbenchView').scrollTop=scroll;},scroll);
+      await page.evaluate(scroll=>{document.querySelector('#automationView').scrollTop=scroll;},scroll);
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));
       const layout=await page.evaluate(()=>{
-        const bar=document.querySelector('.wb-toolbar'),content=document.querySelector('#wbContent');
+        const bar=document.querySelector('#automationView .wb-toolbar'),content=document.querySelector('#awbContent');
         const buttons=[...bar.querySelectorAll('.wb-title-row button')].filter(b=>b.checkVisibility());
         return {padding:parseFloat(getComputedStyle(bar).paddingTop),contentPadding:parseFloat(getComputedStyle(content).paddingTop),
           buttons:buttons.map(b=>{const r=b.getBoundingClientRect();return {top:r.top,hit:b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};})};
@@ -23,7 +29,7 @@ async function checkWorkbenchSafeArea(page,output){
       assert.ok(layout.buttons.every(b=>b.top>=top && b.hit),'首屏及滚动吸顶后按钮都在安全区下且可点击 '+JSON.stringify(layout));
     }
     if(top===59) await page.screenshot({path:output+'/workbench-safe-area.png',fullPage:true});
-    await page.locator('.wb-hamb').click();
+    await page.locator('#automationView .wb-hamb').click();
     assert.ok(await page.locator('#sidebar').evaluate(n=>n.classList.contains('open')),'移动端顶部展开按钮可用');
     await page.evaluate(()=>closeSidebar());
   }
@@ -42,7 +48,7 @@ async function checkWorkbenchSafeArea(page,output){
     const reads=path=>requests.filter(u=>u.pathname===path);
     await page.goto(origin);await page.fill('#pw',token);await page.click('#loginBtn');
     await page.waitForFunction(()=>!$('#app').hidden);
-    await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
+    await openOverview(page);
     await page.waitForSelector('.awb-owner');
     assert.equal(await page.locator('.awb-owner-toggle').count(),3);
     assert.ok(await page.locator(`[data-owner="${emptyAgent}"]`).evaluate(n=>!n.checkVisibility()),'无任务 Agent 默认折叠');
@@ -80,7 +86,7 @@ async function checkWorkbenchSafeArea(page,output){
     await recent.locator('.awb-tick').first().dispatchEvent('pointerover',{pointerType:'touch'});
     assert.ok(await page.locator('#awbTip').evaluate(n=>n.hidden),'触屏不弹悬浮提示');
     await recent.locator('.awb-tick').first().hover();
-    await page.evaluate(()=>document.querySelector('#workbenchView').dispatchEvent(new Event('scroll')));
+    await page.evaluate(()=>document.querySelector('#automationView').dispatchEvent(new Event('scroll')));
     assert.ok(await page.locator('#awbTip').evaluate(n=>n.hidden),'滚动关闭提示');
     await recent.focus();
     assert.equal(await recent.getAttribute('aria-describedby'),'awbTip','键盘聚焦可查看最新日期');
@@ -89,7 +95,7 @@ async function checkWorkbenchSafeArea(page,output){
     await page.evaluate(()=>{
       const probe=document.createElement('div'); probe.id='awbScrollProbe'; probe.style.paddingTop='200vh';
       probe.innerHTML='<button class="awb-job-recent"><span class="awb-spark"><span class="awb-tick" data-awb-tip="屏外聚焦测试"></span></span></button>';
-      document.querySelector('#wbContent').append(probe); probe.querySelector('button').focus();
+      document.querySelector('#awbContent').append(probe); probe.querySelector('button').focus();
     });
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.equal(await page.locator('#awbTip').innerText(),'屏外聚焦测试','键盘聚焦引起的滚动后提示仍可见');
@@ -177,7 +183,7 @@ async function checkWorkbenchSafeArea(page,output){
     // 固定快照年龄，避免慢速 CI 的前七页翻页耗时左右这个断言。
     await page.evaluate(()=>{ awbFetchedAt=Date.now(); });
     const beforeReturn=reads('/workbench/automation').length;
-    await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
+    await openOverview(page);
     await page.waitForFunction(()=>awbVisible() && !AWB.loading && document.querySelector('.awb-pager')?.textContent.includes('第 7 页') && document.querySelectorAll('.awb-history .aprun').length===5);
     assert.equal(reads('/workbench/automation').length,beforeReturn,'复用有效快照和已展开的历史页');
     let releaseStale,staleStarted;
@@ -190,7 +196,7 @@ async function checkWorkbenchSafeArea(page,output){
     await page.waitForFunction(button=>!button.disabled,staleButton);
     assert.equal(await page.evaluate(()=>S.conv),'main','切换会话后旧来源请求不得抢回导航');
     await page.unroute('**/workbench/automation/run?*');
-    await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
+    await openOverview(page);
     await page.waitForFunction(()=>document.querySelectorAll('.awb-history .aprun').length===5);
     assert.equal(await page.locator('[data-awb="products"], .awb-products, .awb-artifact').count(),0,'展开及返回工作台后不出现附件与作品入口或内容');
     const configReads=()=>requests.filter(u=>u.pathname==='/cron/jobs/detail' || (u.pathname==='/cron/sidebar'&&!u.search)).length;
@@ -198,11 +204,11 @@ async function checkWorkbenchSafeArea(page,output){
     await page.locator(`[data-awb="menu"][data-id="${job}"]`).click();
     await page.waitForSelector('.convmenu');
     assert.equal(configReads(),beforeMenu,'只展开菜单不取任务配置');
-    assert.equal(await page.locator('.convmenu button').count(),6);
+    assert.equal(await page.locator('.convmenu button').count(),7);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.convmenu').count(),0);
     await page.locator(`[data-awb="menu"][data-id="${job}"]`).click();
-    await page.locator('.convmenu button').first().click();
+    await page.getByRole('menuitem',{name:'编辑 / 重命名'}).click();
     await page.waitForFunction(()=>!$('#cronModal').hidden);
     await page.fill('#cfName','从工作台重命名');await page.click('#cfSave');
     await page.waitForFunction(()=>$('#cronModal').hidden && AWB.data.jobs[0].name==='从工作台重命名');
@@ -273,7 +279,7 @@ async function checkWorkbenchSafeArea(page,output){
         await page.setViewportSize({width,height:1000});
         await page.evaluate(width=>{setSidebarCollapsed(width<=760);closeSidebar();},width);
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'页面不横向溢出 '+width);
-        assert.ok(await page.locator('#wbContent').evaluate(n=>n.scrollWidth<=n.clientWidth+1),'工作台不横向溢出 '+width);
+        assert.ok(await page.locator('#awbContent').evaluate(n=>n.scrollWidth<=n.clientWidth+1),'定时总览不横向溢出 '+width);
         assert.equal(await page.locator('[data-awb="products"], [data-awb="library"], .awb-products, .awb-artifact').count(),0,'各屏宽和不同附件数量样本均不显示入口或内容 '+width);
         assert.equal(await page.locator('[data-awb="create"]').count(),0);
         await showDisabled.uncheck();
@@ -353,7 +359,7 @@ async function checkWorkbenchSafeArea(page,output){
         assert.ok((await page.locator('#awbTip').innerText()).includes('无运行记录'));
         if([1440,390].includes(width)){
           await page.mouse.move(0,0);
-          await page.evaluate(()=>{document.activeElement?.blur();$('#workbenchView').scrollTop=0;});
+          await page.evaluate(()=>{document.activeElement?.blur();$('#automationView').scrollTop=0;});
           await page.screenshot({path:output+'/workbench-'+theme+'-'+width+'.png',fullPage:true,animations:'disabled'});
         }
       }
@@ -363,8 +369,11 @@ async function checkWorkbenchSafeArea(page,output){
       AWB.data=window.awbLayoutOriginal;AWB.histories=window.awbLayoutHistories;
       delete window.awbLayoutOriginal;delete window.awbLayoutHistories;renderAutomationWorkbench();
     });
-    await page.locator('[data-awb="todos"]').click();await page.waitForSelector('[data-open-automation]');
-    await page.locator('[data-open-automation]').click();await page.waitForSelector('#awbSearch');
+    await page.evaluate(()=>expandSidebarResponsive());
+    await page.locator('#convTopRows .conv').filter({hasText:'工作台'}).click();
+    await page.waitForSelector('#wbContent .wb-toolbar');
+    assert.ok(await page.locator('#automationView').isHidden());
+    await openOverview(page);await page.waitForSelector('#awbSearch');
     await page.fill('#awbSearch','不存在的关键词');
     assert.equal(await page.locator('#awbOwners>.awb-owner').count(),0);
     await page.fill('#awbSearch','');
@@ -376,7 +385,7 @@ async function checkWorkbenchSafeArea(page,output){
     assert.equal(await history.locator('.aprun').count(),5,'另一个任务展开不影响原任务的页码和记录');
     assert.ok((await history.locator('.awb-pager').innerText()).includes('第 7 页'));
     await page.locator('[data-awb="menu"][data-id="deadbeef"]').click();
-    await page.locator('.convmenu button').first().click();
+    await page.getByRole('menuitem',{name:'编辑 / 重命名'}).click();
     await page.waitForFunction(()=>!$('#cronModal').hidden);
     assert.equal(await page.locator('#cfTrigger').inputValue(),'preserve');
     await page.fill('#cfName','一次性任务仅改名');await page.click('#cfSave');
@@ -427,7 +436,9 @@ async function checkWorkbenchSafeArea(page,output){
     await page.waitForFunction(()=>$('#libraryView') && !$('#libraryView').hidden && !LIB.loading);
     assert.equal(await page.evaluate(()=>S.surface),'library');
     await page.goto(origin+'/workbench/window');
-    await page.waitForSelector('.awb-owner');
+    await page.waitForSelector('#wbContent .wb-toolbar');
+    assert.ok(await page.locator('#automationView').isHidden());
+    await openOverview(page); await page.waitForSelector('.awb-owner');
     await checkWorkbenchSafeArea(page,output);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({ok:true,widths:8,themes:2,history:35,nodes:3,management:true,aligned:true,lazyLibrary:true}));

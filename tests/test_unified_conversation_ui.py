@@ -686,32 +686,44 @@ def test_automation_cron_menu_only_reads_config_for_old_editors():
     if not node:
         pytest.skip("需要 Node 执行定时任务菜单")
     js = STATIC_WORKBENCH.with_name("automation-workbench.js").read_text(encoding="utf-8")
-    script = js[js.index("async function awbManage("):js.index("async function awbClick(")] + """
+    script = js[js.index("async function awbOpenRun("):js.index("async function awbClick(")] + """
 const assert=require('node:assert/strict');
-const id='x', btn={isConnected:true}, S={agents:[{id:'b'}]}, AWB={data:{jobs:[{id,name:'测试',enabled:true}]}},
+const id='x', btn={isConnected:true,setAttribute(){},removeAttribute(){}}, S={agents:[{id:'b'}]},
+  AWB={data:{jobs:[{id,name:'测试',enabled:true}]},sourceRequest:0}, _convOpenSeq=0,
   apMenuEl=null, awbVisible=()=>true, pickAgentMenu=(b,agents,fn)=>fn(agents[0]);
-let menu, fetchCronJobDetail=()=>{}, confirmRun=false, refreshes=0, legacyRow;
+let menu, fetchCronJobDetail=()=>{}, confirmRun=false, refreshes=0, legacyRow, finishRun, finishSidebar, deferSidebar=false;
 const apMenuAt=(b,items)=>menu=items, confirm=()=>confirmRun, alert=e=>{throw Error(e)};
-const ops=[],reads=[], openCronModal=j=>ops.push(['edit',j]), copyJobTo=j=>ops.push(['copy',j]),
+const ops=[],reads=[], openConv=conv=>ops.push(['conversation',conv]), openConvAtTurn=conv=>ops.push(['run-conversation',conv]),
+  openCronModal=j=>ops.push(['edit',j]), copyJobTo=j=>ops.push(['copy',j]),
   moveJobTo=j=>ops.push(['move',j]), deleteCronJob=(...args)=>ops.push(['delete',...args]),
   toggleCronJob=(...args)=>ops.push(['toggle',...args]), agentPost=(...args)=>ops.push(['run',...args]),
   refreshAutomationWorkbench=()=>++refreshes;
 const full={job_id:id,title:'测试',prompt:'完整',mode:'agent',command:null,summarize_prompt:null,
   cwd:null,target:null,model:null,agent_id:null,schedule:{kind:'once',run_at:123},conv:'session:exact'};
-async function awbJson(url){reads.push(url); if(url==='/cron/sidebar?summary=1') return {jobs:[legacyRow]};
+async function awbJson(url){reads.push(url);
+  if(url==='/workbench/automation/run?view=target&id=42') return new Promise(r=>{finishRun=r;});
+  if(url==='/cron/sidebar?summary=1') return deferSidebar ? new Promise(r=>{finishSidebar=r;}) : {jobs:[legacyRow]};
   assert.equal(url,'/cron/jobs/detail?id=x'); return {job:full};}
 (async()=>{
-  await awbManage(btn,id); assert.equal(menu.length,6); assert.equal(reads.length,0);
+  await awbManage(btn,id); assert.equal(menu.length,7); assert.equal(reads.length,0);
   S.cronJobs=[full]; for(const item of menu) await item.run();
   assert.equal(reads.length,0); assert.equal(refreshes,0); // 写操作由共用入口校准，取消试跑不刷新
-  assert.deepEqual(ops.map(o=>o[0]),['edit','toggle','copy','move','delete']);
+  assert.deepEqual(ops[0],['conversation','session:exact']);
+  assert.deepEqual(ops.map(o=>o[0]),['conversation','edit','toggle','copy','move','delete']);
   assert.deepEqual(ops.at(-1),['delete',id,'测试','session:exact']);
-  confirmRun=true; await menu[2].run(); assert.equal(refreshes,1); assert.deepEqual(ops.at(-1),['run','/cron/jobs/run',{id}]);
+  confirmRun=true; await menu.find(i=>i.label==='试跑').run(); assert.equal(refreshes,1); assert.deepEqual(ops.at(-1),['run','/cron/jobs/run',{id}]);
   fetchCronJobDetail=undefined;
   for(legacyRow of [full,{job_id:id}]){
-    reads.length=0; await awbManage(btn,id); await menu[0].run(); assert.equal(ops.at(-1)[1],full);
+    reads.length=0; await awbManage(btn,id); await menu.find(i=>i.label==='编辑 / 重命名').run(); assert.equal(ops.at(-1)[1],full);
     assert.deepEqual(reads,legacyRow===full?['/cron/sidebar?summary=1']:['/cron/sidebar?summary=1','/cron/jobs/detail?id=x']);
   }
+  S.cronJobs=[]; deferSidebar=true;
+  const oldRun=awbOpenRun(42,btn);
+  const task=menu.find(i=>i.label==='打开任务会话').run();
+  finishRun({target:{conv:'session:old',turn_id:1}}); await oldRun;
+  assert.ok(!ops.some(o=>o[0]==='run-conversation'));
+  finishSidebar({jobs:[full]}); await task;
+  assert.deepEqual(ops.at(-1),['conversation','session:exact']);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)

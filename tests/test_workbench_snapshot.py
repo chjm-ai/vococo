@@ -13,8 +13,9 @@ const noop = () => {}, vococoLazy = {ready: noop};
 const localStorage = {getItem: noop}, sessionStorage = {getItem: noop, setItem: noop};
 const document = {addEventListener: noop, getElementById: () => null};
 const window = {addEventListener: noop};
-const view = {addEventListener: noop}, chat = {}, S = {};
-const $ = sel => ({'#workbenchView': view, '#chatMain': chat})[sel];
+const view = {addEventListener: noop}, overview = {hidden:true, addEventListener: noop}, chat = {}, S = {};
+const $ = sel => ({'#workbenchView': view, '#automationView': overview, '#chatMain': chat})[sel];
+const closeApMenu = noop;
 const closeCallView = noop, navRecord = noop, closeSidebar = noop, renderConvs = noop;
 let now = 0, paints = 0;
 Date.now = () => now;
@@ -41,17 +42,28 @@ const timer = setTimeout(() => {throw Error('等待中的请求未完成')}, 300
     assert result.returncode == 0, result.stderr
 
 
-def test_default_automation_reopen_and_hidden_invalidation():
+def test_separate_automation_view_reuses_snapshot_and_does_not_reopen_after_switch():
     run_js("""
-renderAutomationWorkbench = noop; document.querySelectorAll = () => [];
-const data={jobs:[], agents:[]};
-const first=openWorkbench(), next=openWorkbench();
+renderAutomationWorkbench = noop; document.querySelectorAll = () => []; document.querySelector = () => null;
+window.closeAutomationWorkbench=closeAutomationWorkbench;
+const data={jobs:[{id:'x',agent_id:'a'}], agents:[{id:'a'}]};
+let located=[]; awbLocateJob=id=>located.push(id);
+const first=openAutomationWorkbench(), next=openAutomationWorkbench();
 assert.deepEqual(calls.map(x=>x.path), ['/workbench/automation?view=compact']);
 calls[0].reply(data); await Promise.all([first,next]);
-closeWorkbench(); now=29999; await openWorkbench(); assert.equal(calls.length,1);
-now=30000; const stale=openWorkbench(); closeWorkbench(); refreshAutomationWorkbench();
-calls[1].reply(data); await stale; const fresh=openWorkbench(); assert.equal(calls.length,3);
-calls[2].reply(data); await fresh;
+assert.equal(view.hidden,true); assert.equal(overview.hidden,false); assert.equal(S.sideTab,'cron');
+closeAutomationWorkbench(); now=29999;
+await openAutomationWorkbench('x'); assert.equal(calls.length,1); assert.deepEqual(located,['x']);
+now=30000; const stale=openAutomationWorkbench('x'); const tasks=openWorkbench(); refreshAutomationWorkbench();
+calls[1].reply(data); calls[2].reply(snapshot('原工作台任务')); await Promise.all([stale,tasks]);
+assert.equal(overview.hidden,true); assert.equal(view.hidden,false); assert.deepEqual(located,['x']);
+const fresh=openAutomationWorkbench('x'); assert.equal(calls.length,4);
+calls[3].reply(data); await fresh; assert.deepEqual(located,['x','x']);
+const missingFromCache=openAutomationWorkbench('new');
+const refreshed=refreshAutomationWorkbench();
+calls[4].reply(data); await missingFromCache; assert.deepEqual(located,['x','x']);
+calls[5].reply({...data,jobs:[...data.jobs,{id:'new',agent_id:'a'}]});
+await refreshed; assert.deepEqual(located,['x','x','new']);
 """, SCRIPT.with_name('automation-workbench.js').read_text(encoding='utf-8'))
 
 

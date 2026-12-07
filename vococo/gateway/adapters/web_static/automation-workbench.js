@@ -1,10 +1,31 @@
 "use strict";
-// 默认工作台只读概览；旧待办保留，所有任务管理仍使用原来的接口与控件。
-const AWB = {mode:"automation", data:null, error:"", loading:false, version:0, loadedVersion:0,
+// 定时总览与任务工作台使用独立视图，共用现有定时任务接口。
+const awbView=$("#automationView");
+const AWB = {data:null, error:"", loading:false, version:0, loadedVersion:0,
   open:new Set(), folds:new Set(), jobs:new Set(), histories:new Map(), menuTrigger:null,
-  search:"", showDisabled:true, sourceRequest:0};
-function automationWorkbenchActive(){ return AWB.mode==="automation"; }
-function awbVisible(){ return automationWorkbenchActive() && S.surface==="workbench" && !$("#workbenchView").hidden; }
+  search:"", showDisabled:true, sourceRequest:0, pendingJob:"", locatedJob:""};
+function awbVisible(){ return S.surface==="automation" && !awbView.hidden; }
+function openAutomationWorkbench(jobId=""){
+  ++AWB.sourceRequest;
+  AWB.pendingJob=jobId;
+  AWB.locatedJob="";
+  if(typeof closeLibrary==="function") closeLibrary();
+  if(S.surface==="workbench") window.workbenchFlushActiveEditOnHide?.();
+  closeWorkbench(); closeCallView();
+  if(typeof hideDocPreviewPanel==="function") hideDocPreviewPanel();
+  S.surface="automation";
+  S.sideTab="cron";
+  try{ localStorage.setItem("vococo_sidetab","cron"); }catch(e){}
+  $("#chatMain").hidden=true; awbView.hidden=false;
+  navRecord({kind:"automation",jobId}); closeSidebar(); renderConvs();
+  if(jobId && !AWB.data?.jobs.some(j=>j.id===jobId)) awbFetchedAt=null;
+  return loadAutomationWorkbench();
+}
+function closeAutomationWorkbench(){
+  if(awbView.hidden) return;
+  awbView.hidden=true; ++AWB.sourceRequest; AWB.pendingJob="";
+  awbHideTip(); closeApMenu();
+}
 async function awbJson(url){
   const r=await api(url,{cache:"no-store"}), d=await r.json();
   if(!r.ok || d.error) throw new Error(d.error||"加载失败，请重试");
@@ -14,9 +35,7 @@ async function awbJson(url){
 let awbFetchedAt=null, awbReading=null;
 function loadAutomationWorkbench(){
   if(awbReading){ renderAutomationWorkbench(); return awbReading; }
-  if(awbFetchedAt!==null && Date.now()-awbFetchedAt<30000){
-    renderAutomationWorkbench(); return awbRefreshHistories();
-  }
+  if(awbFetchedAt!==null && Date.now()-awbFetchedAt<30000) return awbDrawSnapshot();
   const version=++AWB.version;
   awbReading=awbReadOverview(version).finally(()=>{ if(version===AWB.version) awbReading=null; });
   return awbReading;
@@ -31,8 +50,18 @@ async function awbReadOverview(version){
     const keys=new Set(data.jobs.map(j=>awbHistoryKey(owners.has(j.agent_id)?j.agent_id:"",j.id)));
     for(const key of AWB.histories.keys()) if(!keys.has(key)) AWB.histories.delete(key);
   }catch(e){ if(version!==AWB.version) return; AWB.error=e.message; }
-  AWB.loading=false; if(awbVisible()) renderAutomationWorkbench();
-  if(!AWB.error) await awbRefreshHistories();
+  AWB.loading=false;
+  await awbDrawSnapshot();
+}
+function awbDrawSnapshot(){
+  if(!awbVisible()) return;
+  // 定位由最新快照消化；显式刷新取消旧读取时，不能把定位一起丢掉。
+  const jobId=AWB.pendingJob;
+  if(jobId && !AWB.error){
+    AWB.pendingJob="";
+    awbLocateJob(jobId);
+  }else renderAutomationWorkbench();
+  if(!AWB.error) return awbRefreshHistories();
 }
 async function awbRefreshHistories(){
   if(!awbVisible()) return;
@@ -72,10 +101,8 @@ function awbSchedule(j){
 function awbButton(action,label,id="",cls=""){ return '<button type="button" class="'+cls+'" data-awb="'+action+'" data-id="'+esc(id)+'">'+label+'</button>'; }
 function awbHeader(){
   return '<header class="wb-toolbar"><div class="wb-title-row"><div class="wb-title">'+
-    '<button class="wb-hamb" data-sidebar aria-label="打开侧栏">'+ic("panel")+'</button><h1>工作台</h1></div><div class="wb-title-actions">'+
-    awbButton("refresh",AWB.loading?"刷新中":"刷新","","awb-link")+
-    awbButton("todos","待办","","awb-link")+
-    '<button class="wb-win-btn" data-workbench-win title="独立窗口" aria-label="在独立窗口打开工作台">'+ic("newwin")+'</button></div></div>'+
+    '<button class="wb-hamb" data-sidebar aria-label="打开侧栏">'+ic("panel")+'</button><h1>定时总览</h1></div><div class="wb-title-actions">'+
+    awbButton("refresh",AWB.loading?"刷新中":"刷新","","awb-link")+'</div></div>'+
     '<div class="awb-controls"><label class="awb-search"><input id="awbSearch" aria-label="搜索 Agent 或定时任务" type="search" value="'+esc(AWB.search)+'" placeholder="搜索 Agent、定时任务"></label><label class="awb-show-disabled"><input id="awbShowDisabled" type="checkbox"'+(AWB.showDisabled?' checked':'')+'>显示已停用</label></div></header>';
 }
 function awbStats(){
@@ -109,7 +136,7 @@ function awbShowTip(tick,keyboard=false){
   if(!tick) return;
   if(!awbTip){
     awbTip=document.createElement("div"); awbTip.id="awbTip"; awbTip.className="sttip";
-    awbTip.setAttribute("role","tooltip"); $("#workbenchView").append(awbTip);
+    awbTip.setAttribute("role","tooltip"); awbView.append(awbTip);
   }
   awbHideTip(); awbTipTick=tick; awbTipKeyboard=keyboard;
   awbTip.textContent=tick.dataset.awbTip; awbTip.hidden=false;
@@ -119,19 +146,19 @@ function awbShowTip(tick,keyboard=false){
   awbTip.style.left=Math.max(gap,Math.min(cell.left,innerWidth-rect.width-gap))+"px";
   awbTip.style.top=Math.max(gap,cell.bottom+gap+rect.height<=innerHeight-gap?cell.bottom+gap:cell.top-rect.height-gap)+"px";
 }
-$("#workbenchView").addEventListener("pointerover",event=>{
+awbView.addEventListener("pointerover",event=>{
   if(event.pointerType==="touch" || !awbVisible()) return;
   const tick=event.target.closest("[data-awb-tip]");
   if(tick) awbShowTip(tick);
   else if(!awbTipTick || event.target.closest(".awb-spark")!==awbTipTick.closest(".awb-spark")) awbHideTip();
 });
-$("#workbenchView").addEventListener("pointerleave",awbHideTip);
-$("#workbenchView").addEventListener("focusin",event=>{
+awbView.addEventListener("pointerleave",awbHideTip);
+awbView.addEventListener("focusin",event=>{
   const button=event.target.closest(".awb-recent,.awb-job-recent");
   if(button?.matches(":focus-visible")) awbShowTip(button.querySelector("[data-awb-tip]:last-child"),true);
 });
-$("#workbenchView").addEventListener("focusout",awbHideTip);
-$("#workbenchView").addEventListener("click",awbHideTip);
+awbView.addEventListener("focusout",awbHideTip);
+awbView.addEventListener("click",awbHideTip);
 document.addEventListener("scroll",awbScrollTip,true);
 document.addEventListener("keydown",event=>{ if(event.key==="Escape") awbHideTip(); });
 window.addEventListener("resize",awbHideTip);
@@ -166,7 +193,7 @@ function awbOwnerBody(a,jobs){
 }
 function awbJobHtml(owner,j){
   const [status,label]=awbStatus(j),open=AWB.jobs.has(j.id);
-  return '<section class="awb-task" data-job="'+esc(j.id)+'"><div class="aptask awb-job"><button type="button" class="aptmain" data-awb="job-runs" data-id="'+esc(j.id)+'" data-owner="'+esc(owner)+'" aria-expanded="'+open+'" title="'+esc(j.name+' · '+awbSchedule(j))+'"><span class="awb-chevron" aria-hidden="true">'+(open?'⌄':'›')+'</span><span class="awb-job-title"><span class="aptname">'+esc(j.name)+'</span><span class="awb-job-status '+status+'">'+(status==='idle'?'':label)+'</span></span></button>'+awbRecentRuns(j,owner)+
+  return '<section class="awb-task" data-job="'+esc(j.id)+'"><div class="aptask awb-job'+(AWB.locatedJob===j.id?' is-located':'')+'"><button type="button" class="aptmain" data-awb="job-runs" data-id="'+esc(j.id)+'" data-owner="'+esc(owner)+'" aria-expanded="'+open+'" title="'+esc(j.name+' · '+awbSchedule(j))+'"><span class="awb-chevron" aria-hidden="true">'+(open?'⌄':'›')+'</span><span class="awb-job-title"><span class="aptname">'+esc(j.name)+'</span><span class="awb-job-status '+status+'">'+(status==='idle'?'':label)+'</span></span></button>'+awbRecentRuns(j,owner)+
     '<span class="awb-job-count" title="累计运行 '+awbNumber(j.runs)+' 次">'+awbNumber(j.runs)+' 运行</span><button type="button" class="more" data-awb="menu" data-id="'+esc(j.id)+'" aria-label="管理定时任务 '+esc(j.name)+'" aria-haspopup="menu">⋯</button></div>'+
     (open?awbJobHistoryHtml(owner,j.id):"")+'</section>';
 }
@@ -188,11 +215,9 @@ function awbRunHtml(r){
 }
 function renderAutomationWorkbench(){
   awbHideTip();
-  const root=$("#wbContent"); if(!root || !automationWorkbenchActive()) return;
-  $("#workbenchView").classList.add("automation-workbench");
-  $("#wbFab").classList.add("wb-fab-off"); $("#wbDock").innerHTML="";
-  $("#wbMultiBar").hidden=true; document.body.classList.remove("wb-multiselect-mode");
-  root.innerHTML=awbHeader()+(AWB.error?'<p role="alert" class="awb-error">'+esc(AWB.error)+'</p>':"")+(!AWB.data?'<p role="status" class="awb-empty">'+(AWB.loading?"正在读取工作台…":"工作台暂无数据")+'</p>':awbStats()+'<div id="awbOwners"></div>');
+  if(!awbVisible()) return;
+  const root=$("#awbContent");
+  root.innerHTML=awbHeader()+(AWB.error?'<p role="alert" class="awb-error">'+esc(AWB.error)+'</p>':"")+(!AWB.data?'<p role="status" class="awb-empty">'+(AWB.loading?"正在读取定时总览…":"暂无总览数据")+'</p>':awbStats()+'<div id="awbOwners"></div>');
   if(AWB.data) awbRenderOwners();
 }
 function awbRenderOwners(){
@@ -217,6 +242,20 @@ function awbRenderOwners(){
 function awbShowOwners(){ awbRenderOwners(); return awbRefreshHistories(); }
 function awbExpandOwner(agent){
   AWB.open.add(agent); if(!agent) AWB.folds.add("orphan");
+}
+function awbLocateJob(jobId){
+  const job=AWB.data?.jobs.find(j=>j.id===jobId);
+  if(!job){ renderAutomationWorkbench(); alert("该任务已不在定时总览中"); return; }
+  const owner=AWB.data.agents.find(a=>a.id===job.agent_id);
+  const q=AWB.search.trim().toLowerCase();
+  if(q && !job.name.toLowerCase().includes(q) && !owner?.name.toLowerCase().includes(q)) AWB.search="";
+  if(!job.enabled) AWB.showDisabled=true;
+  AWB.locatedJob=jobId;
+  awbExpandOwner(owner?.id||"");
+  renderAutomationWorkbench();
+  const row=awbView.querySelector(".awb-job.is-located");
+  row?.scrollIntoView({block:"center"});
+  row?.querySelector(".aptmain")?.focus({preventScroll:true});
 }
 async function awbToggleJob(agent,job){
   awbExpandOwner(agent);
@@ -274,7 +313,11 @@ async function awbManage(btn,id){
       return row;
     };
     const perform=fn=>async()=>{try{checkLogin(); await fn();}catch(e){alert(e.message);}};
-    apMenuAt(btn,[{label:"编辑 / 重命名",run:perform(async()=>{const row=await forEditor(); if(awbVisible()) await openCronModal(row);})},
+    apMenuAt(btn,[{label:"打开任务会话",run:perform(async()=>{
+      const request=++AWB.sourceRequest;
+      const conv=S.cronJobs?.find(r=>r.job_id===id)?.conv || job.conv || (await sidebarRow()).conv;
+      if(awbVisible() && request===AWB.sourceRequest && conv) await openConv(conv);
+    })},{label:"编辑 / 重命名",run:perform(async()=>{const row=await forEditor(); if(awbVisible()) await openCronModal(row);})},
       {label:j.enabled?"停用":"启用",run:perform(()=>toggleCronJob(id,!j.enabled))},
       {label:"试跑",run:perform(async()=>{if(confirm("立即运行「"+j.title+"」？会执行真实任务。")){await agentPost("/cron/jobs/run",{id}); refreshAutomationWorkbench();}})},
       {label:"复制到…",run:()=>pickAgentMenu(btn,S.agents,t=>perform(async()=>copyJobTo(await forEditor(),t))())},
@@ -290,14 +333,6 @@ async function awbClick(event){
   const b=event.target.closest("[data-awb]"); if(!b) return;
   event.stopPropagation(); const action=b.dataset.awb,id=b.dataset.id||"";
   if(action==="refresh"){ await refreshAutomationWorkbench(); return; }
-  if(action==="todos"){
-    AWB.mode="todos"; $("#workbenchView").classList.remove("automation-workbench");
-    if(!WB.anchor) WB.anchor=workbenchToday();
-    await loadWorkbenchData();
-    if(workbenchTodosVisible()) renderWorkbench();
-    if(workbenchTodosVisible() && WB.view==="trash") await refreshWorkbenchTrashIfStale();
-    return;
-  }
   if(action==="owner"){ AWB.open.has(id)?AWB.open.delete(id):AWB.open.add(id); return awbShowOwners(); }
   if(action==="job-runs"){await awbToggleJob(b.dataset.owner,id);return;}
   if(action==="all-runs"){awbExpandOwner(id);return awbShowOwners();}
@@ -309,18 +344,19 @@ async function awbClick(event){
   if(action==="source-run"){await awbOpenRun(id,b);return;}
   if(action==="menu"){await awbManage(b,id);return;}
 }
-$("#workbenchView").addEventListener("click",event=>{
-  if(automationWorkbenchActive()) awbClick(event).catch(e=>alert(e.message));
+awbView.addEventListener("click",event=>{
+  if(event.target.closest("[data-sidebar]")){ expandSidebarResponsive(); return; }
+  if(awbVisible()) awbClick(event).catch(e=>alert(e.message));
 });
-$("#workbenchView").addEventListener("toggle",event=>{
+awbView.addEventListener("toggle",event=>{
   const key=event.target.dataset.awbFold; if(!key||!event.target.isConnected) return;
   event.target.open?AWB.folds.add(key):AWB.folds.delete(key);
   if(event.target.open) awbRefreshHistories();
 },true);
-$("#workbenchView").addEventListener("input",event=>{
+awbView.addEventListener("input",event=>{
   if(event.target.id!=="awbSearch") return; AWB.search=event.target.value; awbShowOwners();
 });
-$("#workbenchView").addEventListener("change",event=>{
+awbView.addEventListener("change",event=>{
   if(event.target.id!=="awbShowDisabled") return; AWB.showDisabled=event.target.checked; awbShowOwners();
 });
 document.addEventListener("keydown",event=>{
