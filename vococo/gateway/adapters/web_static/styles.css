@@ -385,6 +385,7 @@
   .crongrp .pgcaret{margin:0 0 0 auto;flex-shrink:0}
   .cron-avatar{position:relative;display:flex;flex:0 0 auto;min-width:var(--sp-5);min-height:var(--sp-5)}
   .cron-row .cvbody{gap:var(--sp-2)}
+  .cron-muted-icon{display:inline-flex;flex:none;color:var(--dim2)}
   .cron-paused,.cron-schedule{color:var(--dim2);font-size:var(--fs-sm);white-space:nowrap}
   .cron-paused{flex-shrink:0}
   .cron-schedule{flex:0 0 auto;max-width:45%;overflow:hidden;text-overflow:ellipsis;

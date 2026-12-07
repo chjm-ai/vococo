@@ -1122,6 +1122,9 @@ function buildCronJobRow(j, awayFromChat, showSchedule=false){
   if(j.reminders_enabled!==false){
     if(S.live[j.conv]){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
     else if(cronJobUnread(j)) { const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
+  }else{
+    const muted=el("span","cron-muted-icon"); muted.innerHTML=ic("bellOff"); muted.title="已关闭提醒";
+    muted.setAttribute("role","img"); muted.setAttribute("aria-label",muted.title); body.append(muted);
   }
   const ct=el("div","ct"); ct.textContent=j.title||"定时任务";
   if(!j.enabled) ct.style.opacity="0.5";
