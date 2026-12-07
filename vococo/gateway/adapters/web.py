@@ -829,6 +829,12 @@ class WebAdapter:
         session_store.set_pending_review(config.resolve_session_key("web", str(chat_id)), True)
         if not notify:
             return
+        # 工具可把消息发到另一个 Web 会话；发送了正文不代表要绕过来源任务的静音。
+        from ...cron.scheduler import phone_reminders_allowed
+        from ...tools.danger import current_session_key
+
+        if not phone_reminders_allowed(current_session_key()):
+            return
         # 主动消息与工具报错共用这条出口，执行完成不再走这里。
         is_err = text.lstrip().startswith("⚠️")
         self._push_notify(
@@ -1844,6 +1850,7 @@ class WebAdapter:
         fields = dict(job_id=job["id"], title=job.get("name") or "定时任务",
                       schedule_desc=scheduler.describe_schedule(job.get("schedule", {})),
                       enabled=bool(job.get("enabled")), last_status=job.get("last_status"),
+                      reminders_enabled=job.get("reminders_enabled") is not False,
                       model=job.get("model"), agent_id=job.get("agent_id"))
         if not summary:
             # 只有旧客户端和单条详情需要原始配置（schedule 可能含 Webhook 密钥）。
@@ -1992,6 +1999,20 @@ class WebAdapter:
         if job is None:
             return web.json_response({"error": "任务不存在"}, status=404)
         return web.json_response({"ok": True, "job": job})
+
+    @_authed
+    @_json_body
+    async def _handle_cron_reminders(self, request: web.Request, body: dict) -> web.Response:
+        from ...cron import scheduler
+
+        if not isinstance(body, dict):
+            return web.json_response({"error": "提醒设置格式无效"}, status=400)
+        job_id, enabled = body.get("id"), body.get("reminders_enabled")
+        if not isinstance(job_id, str) or not job_id.strip() or type(enabled) is not bool:
+            return web.json_response({"error": "缺少任务 ID 或提醒开关无效"}, status=400)
+        if not await asyncio.to_thread(scheduler.set_job_reminders, job_id.strip(), enabled):
+            return web.json_response({"error": "任务不存在"}, status=404)
+        return web.json_response({"ok": True, "reminders_enabled": enabled})
 
     @_authed
     @_json_body
@@ -4404,6 +4425,7 @@ class WebAdapter:
                 web.post("/cron/jobs/create", self._handle_cron_create),
                 web.post("/cron/jobs/update", self._handle_cron_update),
                 web.post("/cron/jobs/enable", self._handle_cron_set_enabled),
+                web.post("/cron/jobs/reminders", self._handle_cron_reminders),
                 web.post("/cron/jobs/reorder", self._handle_cron_reorder),
                 web.post("/cron/jobs/delete", self._handle_cron_delete),
                 web.post("/cron/jobs/run", self._handle_cron_run),

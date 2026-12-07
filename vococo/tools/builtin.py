@@ -1282,7 +1282,7 @@ async def request_decision(args: dict) -> dict:
     before = {n["id"] for n in notices.list_open()}
     nid = notices.add(
         session_key=target, kind="decision", prompt=question[:2000], options=options,
-        status="expired", reason="decision", detail=question[:500],
+        status="expired", reason="decision", detail=question[:500], source_session_key=sk or None,
     )
     if nid in before:  # 同一件事已经在铃铛里等着了(add 按问题去重),不重复推送
         return _ok("这件事已经在铃铛里等主人拍板了,不用重复提;接着做别的。")
@@ -1294,7 +1294,7 @@ async def request_decision(args: dict) -> dict:
             await PUSH.notify(
                 title="有事等你拍板", body=(f"{agent['name']}:" if agent else "") + first[:80],
                 conv=notice_actions.conv_of(target) or "main", kind="approval",
-                tag=f"decision-{nid}", url="/?notices=1",
+                tag=f"decision-{nid}", url="/?notices=1", source_conv=sk,
             )
         except Exception as exc:  # noqa: BLE001 —— 推送失败不影响登记,铃铛里照样有
             print(f"[request_decision] 推送失败:{exc}", flush=True)

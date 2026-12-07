@@ -85,9 +85,11 @@ async def publish(event: Completion) -> bool:
 
 
 async def _deliver(event: Completion) -> bool:
-    receipts = []
+    phone_muted = (event.job or {}).get("reminders_enabled") is False
+    # 单任务主动静音是有意不投递，不应让有回执的巡检脚本反复补播。
+    receipts = [True] if phone_muted else []
     try:
-        if config.PUSH_ON_DONE:
+        if config.PUSH_ON_DONE and not phone_muted:
             receipts.append(bool(await _send_push(event)))
     except Exception as error:
         print(f"[completion] {event.session_key} 系统推送失败:{error}", flush=True)

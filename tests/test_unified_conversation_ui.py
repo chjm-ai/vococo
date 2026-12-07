@@ -692,7 +692,8 @@ def test_cron_actions_use_detail_or_abort_without_writing():
         pytest.skip("需要 Node 执行定时任务操作")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     agents = STATIC_AGENTS.read_text(encoding="utf-8")
-    script = sidebar[sidebar.index("async function fetchCronJobDetail("):sidebar.index("function syncCronMode(")]
+    script = sidebar[sidebar.index("async function fetchCronJobDetail("):sidebar.index("let cronRemindersTarget=")]
+    script += sidebar[sidebar.index("let cronModalSeq="):sidebar.index("function syncCronMode(")]
     script += agents[agents.index("function jobBody("):agents.index("// 目标:GOAL.md")]
     script += """
 const assert=require('node:assert/strict');

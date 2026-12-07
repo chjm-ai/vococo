@@ -12,6 +12,7 @@ job 结构:
   "target": {"platform": "web", "chat_id": "conv1"},  # 额外推送目标(可选,不填就只落会话+系统推送)
   "cwd": "/path/to/project",  # 项目根目录;执行时若为 git 仓库会开专属 worktree
   "model": null, "enabled": true,
+  "reminders_enabled": true,  # 只控制任务的主动提醒，不影响运行结果、未读和显式投递目标
   "next_run_at": null, "last_run_at": null, "last_status": null,
   "mode": "script",              # 可选,不填/其它值 = 默认 Agent 任务(下面走 task_runner)
   "command": "python xxx.py",    # mode=="script" 时必填:直接跑的 shell 命令
@@ -110,6 +111,29 @@ def set_job_enabled(job_id: str, enabled: bool) -> dict | None:
     reset_failures(job)
     save_jobs(jobs)
     return job
+
+
+@_with_jobs_lock
+def set_job_reminders(job_id: str, enabled: bool) -> bool:
+    jobs = load_jobs(migrate=False)
+    job = next((j for j in jobs if j["id"] == job_id), None)
+    if job is None:
+        return False
+    job["reminders_enabled"] = enabled
+    save_jobs(jobs)
+    return True
+
+
+def muted_reminder_sessions() -> set[str]:
+    return {job["conv"] for job in load_jobs() if job.get("reminders_enabled") is False}
+
+
+def phone_reminders_allowed(conv: str) -> bool:
+    """系统推送可能来自完成、预算、审批或附件，不只走完成入口。"""
+    if not conv or conv == "main":
+        return True
+    key = config.resolve_session_key("web", config.conversation_id_for_key(conv))
+    return key not in muted_reminder_sessions()
 
 
 def disable_agent_jobs(agent_id: str) -> list[dict]:
@@ -629,19 +653,21 @@ def run_now(job_id: str) -> dict | None:
 async def _push_job_result(
     job_id: str, status: str, text: str, push: PushFn, metrics: dict | None = None,
     silent: bool = False, run_id: str | None = None, session_key: str | None = None,
+    turn_id: int | None = None,
 ) -> dict | None:
-    """脚本结果进入统一完成入口；只有明确投递的运行才可确认补播。"""
+    """脚本结果进入统一完成入口；保留总览到实际结果轮次的关联。"""
     from ..core import completion
 
     job = next((job for job in load_jobs() if job["id"] == job_id), None)
     if job is None:
         return None
     runner = getattr(push, "__self__", None)
-    if run_id and not silent and hasattr(runner, "adapters") and "web" not in runner.adapters:
+    if (run_id and not silent and job.get("reminders_enabled") is not False
+            and hasattr(runner, "adapters") and "web" not in runner.adapters):
         raise RuntimeError("巡检通知通道不可用，保留未确认运行")
     event = completion.Completion(
         session_key or job["conv"], "failed" if status == "error" else "done", text,
-        run_id=run_id or "", job_id=job_id, metrics=metrics, silent=silent,
+        turn_id=turn_id, run_id=run_id or "", job_id=job_id, metrics=metrics, silent=silent,
     )
     completion.register_policy(_prepare_completion)
     delivered = await completion.publish(event)
@@ -670,12 +696,19 @@ def _prepare_completion(event) -> None:
     event.job = job
     if event.silent:
         return
-    event.silent = quiet
+    reminders_enabled = job.get("reminders_enabled") is not False
+    # 已主动静音的任务仍可手动查看每次结果；重复错误不恢复对外推送。
+    event.silent = quiet and reminders_enabled
+    if quiet:
+        event.copies.clear()
     event.text += notice
     event.title = job.get("name") or event.title
-    _record_agent_run(job, status, event.text, event.metrics, to_main=not quiet, source_turn_id=event.turn_id)
+    # 静音任务仍记运行记录，但不自动复制到 Agent 主会话制造额外未读。
+    _record_agent_run(job, status, event.text, event.metrics,
+                      to_main=not quiet and reminders_enabled,
+                      source_turn_id=event.turn_id)
     target = job.get("target") or {}
-    if target.get("platform") and target.get("chat_id") is not None:
+    if not quiet and target.get("platform") and target.get("chat_id") is not None:
         event.copies.append((target["platform"], str(target["chat_id"]), event.text))
 
 
@@ -965,7 +998,7 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
         turn_id = session_store.start_turn(conv, f"[脚本任务] {job.get('name','')}")
         session_store.finish_turn(turn_id, text, session_key=conv)
         delivered = await _push_job_result(job_id, "success" if ok else "error", text, push,
-                                           run_id=run_id, session_key=conv)
+                                           run_id=run_id, session_key=conv, turn_id=turn_id)
         if run_id and delivered is not None:
             _ack_script_runs(job_id, run_id, (pending if replayed else []) + [run_id])
     finally:

@@ -209,6 +209,7 @@ class PushManager:
         tag: str | None = None,
         url: str | None = None,
         extra: dict | None = None,
+        source_conv: str | None = None,
     ) -> int:
         """异步群发一条通知给所有订阅设备。返回成功送出的设备数。
 
@@ -224,6 +225,10 @@ class PushManager:
             if time.time() - self._warned_empty_at > 6 * 3600:
                 self._warned_empty_at = time.time()
                 print("[推送] 没有任何设备订阅,推送没发出去。手机上打开 设置→通知 重新开启", flush=True)
+            return 0
+        from ...cron.scheduler import phone_reminders_allowed
+
+        if not phone_reminders_allowed(source_conv or conv):
             return 0
         payload = json.dumps(
             {

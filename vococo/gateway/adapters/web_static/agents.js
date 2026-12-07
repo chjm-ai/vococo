@@ -527,6 +527,7 @@ function openApTaskMenu(btn, j, a){
     {icon:"grid", label:"在总览中查看", run:()=>openAutomationWorkbench(j.job_id)},
     {icon:"pin", label:j.pinned?"取消稍后处理":"稍后处理", run:()=>pinConv(j.conv, !j.pinned)},
     {icon:"edit", label:"编辑", run:()=>openCronModal(j)},
+    ...(typeof j.reminders_enabled==="boolean" && $("#cronRemindersDialog") ? [{icon:"bell",label:"提醒设置",run:()=>openCronReminders(j)}] : []),
     {icon:"zap", label:"试跑", run:()=>runCronNow(j)},
     {icon:"copy", label:"复制到…", run:()=>pickAgentMenu(btn, others, t=>copyJobTo(j, t))},
     {icon:"folder", label:"移动到…", run:()=>pickAgentMenu(btn, others, t=>moveJobTo(j, t))},

@@ -399,7 +399,9 @@ async def maybe_digest(now: datetime.datetime | None = None) -> int:
     if st.get("last_day") == today:
         return 0
     since = float(st.get("last_ts") or (now.timestamp() - 86400))
-    n = notices.count_open_since(since)
+    from ..cron.scheduler import muted_reminder_sessions
+
+    n = notices.count_open_since(since, exclude_sessions=muted_reminder_sessions())
     st.update(last_day=today, last_ts=now.timestamp())
     _save_state(st)
     if n:

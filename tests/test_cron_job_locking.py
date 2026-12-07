@@ -159,7 +159,9 @@ def test_config_writers_do_not_restore_disabled_agent(cron_path, monkeypatch, op
         assert saved["last_run_at"] is not None
 
 
-def test_result_push_releases_lock_before_await(cron_path):
+def test_result_push_releases_lock_before_await(cron_path, monkeypatch):
+    from vococo.core import completion
+
     job = scheduler.create_job(name="结果", prompt="x", agent_id="dead000001",
                                schedule={"kind": "interval", "minutes": 1})
 
@@ -177,8 +179,11 @@ def test_result_push_releases_lock_before_await(cron_path):
             result = await asyncio.wrap_future(pool.submit(disable_during_push))
         assert result is not None, "推送期间仍持有配置锁"
         assert len(result) == 1
+        return 1
 
-    asyncio.run(scheduler._push_job_result(job["id"], "success", "结果", push))
+    monkeypatch.setattr(scheduler.config, "PUSH_ON_DONE", True)
+    monkeypatch.setattr(completion, "_send_push", push)
+    assert asyncio.run(scheduler._push_job_result(job["id"], "success", "结果", None))
     assert scheduler.load_jobs()[0]["enabled"] is False
 
 

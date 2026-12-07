@@ -158,6 +158,20 @@ try{
     </div>
   </div>
 
+  <dialog id="cronRemindersDialog" class="chat-history-dialog" aria-labelledby="cronRemindersTitle" aria-describedby="cronRemindersHint">
+    <div class="chat-history-head"><strong id="cronRemindersTitle">提醒设置</strong></div>
+    <p id="cronRemindersJob"></p>
+    <form id="cronRemindersForm">
+      <label><input id="cronRemindersEnabled" type="checkbox"> 开启提醒</label>
+      <p id="cronRemindersHint">关闭后，手机不弹通知，侧栏只累计未读数字。</p>
+      <p id="cronRemindersError" role="alert" hidden></p>
+      <div class="pmfoot">
+        <button id="cronRemindersCancel" type="button">取消</button>
+        <button id="cronRemindersSave" class="pmok" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- 本机系统任务详情(只读):launchd/crontab 里带调度周期的任务,点开看脚本+日志,
        见 web.py /system/tasks、/system/tasks/detail、cron/system_tasks.py -->
   <div id="sysTaskModal" hidden>

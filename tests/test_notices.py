@@ -197,9 +197,11 @@ def test_conv_of():
 
 
 # ── 早间汇总 ────────────────────────────────────────────────────────────
-def test_morning_digest_once_per_day(isolated, monkeypatch):
+def test_morning_digest_once_per_day_and_skips_muted_cron_notices(isolated, monkeypatch):
+    from vococo.cron import scheduler
     from vococo.gateway.adapters import web_push
 
+    monkeypatch.setattr(config, "CRON_JOBS_PATH", isolated / "cron_jobs.json")
     sent = []
 
     async def fake_notify(**kw):
@@ -210,6 +212,12 @@ def test_morning_digest_once_per_day(isolated, monkeypatch):
     monkeypatch.setattr(config, "BG_APPROVAL_QUIET", "23-8")
     _expired_approval()
     _expired_ask()
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
+    scheduler.set_job_reminders(job["id"], False)
+    notices.add(session_key=job["conv"], kind="approval", prompt="静音审批", status="expired")
+    notices.add(session_key=config.SESSION_KEY, source_session_key=job["conv"],
+                kind="decision", prompt="静音任务转到主会话的待决事项", status="expired")
+    assert len(notices.list_open()) == 4  # 铃铛里仍可手动查看。
     at7 = datetime.datetime.now().replace(hour=7, minute=59)
     at8 = datetime.datetime.now().replace(hour=8, minute=1)
     assert anyio.run(notice_actions.maybe_digest, at7) == 0
