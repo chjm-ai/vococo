@@ -725,6 +725,43 @@ def active_source_access(session_key: str) -> dict:
     return json.loads(row[0]) if row and row[0] and row[1] else {}
 
 
+def active_repository_turn(session_key: str) -> tuple[tuple[int, float], list] | None:
+    """只接受本机续接轮；仓库批准与可被转发的来源快照分开存。"""
+    row = _conn().execute(
+        "SELECT id,ts,source_access,in_progress,repository_access FROM turns "
+        "WHERE session_key=? AND user_text!='' ORDER BY id DESC LIMIT 1", (session_key,),
+    ).fetchone()
+    if not row or not row[2] or not row[3]:
+        return None
+    access = json.loads(row[2])
+    if not (access.get("cross_session_delivery") and access.get("repository_approval")) or access.get("remote_brain"):
+        return None
+    return (row[0], row[1]), json.loads(row[4] or "[]")
+
+
+def historical_turn_repository_sources(session_key: str, agent_id: str) -> list[str]:
+    """只读状态面板识别已创建的副本，不能用作执行授权。"""
+    c = _conn()
+    rows = c.execute(
+        "SELECT DISTINCT json_extract(g.value,'$[1]') FROM turns t, json_each(t.repository_access) g "
+        "WHERE t.session_key=? AND t.id>? AND json_extract(g.value,'$[0]')=?",
+        (session_key, _watermark(c, session_key), agent_id),
+    )
+    return [row[0] for row in rows]
+
+
+def grant_turn_repository(session_key: str, turn: tuple[int, float], agent_id: str, source: str) -> bool:
+    c = _conn()
+    result = c.execute(
+        "UPDATE turns SET repository_access=json_insert(COALESCE(repository_access,'[]'),'$[#]',json(?)) "
+        "WHERE session_key=? AND id=? AND ts=? AND in_progress=1 AND id=("
+        "SELECT MAX(id) FROM turns WHERE session_key=? AND user_text!='')",
+        (json.dumps([agent_id, source]), session_key, *turn, session_key),
+    )
+    c.commit()
+    return result.rowcount == 1
+
+
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
                replay_excluded: bool = False, retry_model: str | None = None) -> int:
     """入库并标记轮次进行中；返回 row id 供 finish_turn/cancel_turn 配对。"""

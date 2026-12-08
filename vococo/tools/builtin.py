@@ -95,11 +95,13 @@ async def prepare_repository(args: dict) -> dict:
             checkout = await worktree.ensure_worktree_for_task(root, task["id"]) if task else await worktree.ensure_worktree(key)
             if not checkout:
                 return {**_ok("工作树准备失败，禁止回退到主仓库修改。"), "isError": True}
+            await asyncio.to_thread(business_repositories.verify_checkout_branch, Path(checkout),
+                                    "vococo/" + Path(checkout).name)
             return {**_ok(f"仓库副本已就绪：{checkout}\n原目录：{root}"),
                     "structuredContent": {"repository_source": str(Path(root).resolve())}}
-        source, authorization = await business_repositories.authorize_source(key, source)
+        source, authorization, turn = await business_repositories.authorize_source(key, source)
         binding = await asyncio.to_thread(
-            business_repositories.prepare_for_session, key, source, authorization,
+            business_repositories.prepare_for_session, key, source, authorization, turn,
         )
     except subprocess.TimeoutExpired:
         return {**_ok("仓库副本准备超时，未报告为可用；原始错误未被清理失败覆盖。"

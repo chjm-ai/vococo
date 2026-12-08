@@ -184,7 +184,7 @@ def _send_access(source: str, target: str, denied: tuple, capabilities: dict) ->
         raise ValueError("目标权限高于来源，不能借续聊提升权限")
     # 会话级完全访问不转授给另一个执行轮；该轮仍可按标准流程审批。
     return {"session": source, "mode": permissions.STANDARD, "cross_session_delivery": True,
-            "capabilities": _capability_ceiling(capabilities)}
+            "repository_approval": True, "capabilities": _capability_ceiling(capabilities)}
 
 
 def _task_return_access(source: str, target: str, denied: tuple, capabilities: dict) -> dict:

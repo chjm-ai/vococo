@@ -141,7 +141,8 @@ def _session_repositories(session_key: str, agent: dict | None) -> list[dict]:
     # 面板只读：回合中的自动权限隔离不能隐藏该会话已获批的工作树，也不授予写权限。
     approved = (source for source, grant in session_store.repository_grants(session_key, agent["id"]).items()
                 if grant == "approved")
-    for source in dict.fromkeys([*sources, *approved]):
+    turn_sources = session_store.historical_turn_repository_sources(session_key, agent["id"])
+    for source in dict.fromkeys([*sources, *approved, *turn_sources]):
         if primary and source == primary["project_path"]:
             continue
         try:

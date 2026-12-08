@@ -50,9 +50,11 @@ def _prepared(key: str, target: Path) -> bool:
         if not source or not (root / '.git').is_file() or root.name not in (slug, slug + '-2'):
             return False
         git_dir = repos._git_path(root, '--git-dir')
-        return (repos._git_path(root, '--git-common-dir') == repos._git_path(Path(source), '--git-common-dir')
-                and (git_dir / 'gitdir').read_text().strip() == str(root / '.git')
-                and repos._git(root, 'branch', '--show-current') == 'vococo/' + root.name)
+        if (repos._git_path(root, '--git-common-dir') != repos._git_path(Path(source), '--git-common-dir')
+                or (git_dir / 'gitdir').read_text().strip() != str(root / '.git')):
+            return False
+        repos.verify_checkout_branch(root, 'vococo/' + root.name)
+        return True
     if owner:
         for binding in repos.copies_for_session(owner, key):
             if root == binding.checkout:
@@ -70,7 +72,10 @@ def is_setup_denial(message: str) -> bool:
 
 
 def is_prepared_write(key: str, raw: str, cwd: str | None) -> bool:
-    return bool(raw and _prepared(key, _literal(Path(cwd or '/'), raw)))
+    try:
+        return bool(raw and _prepared(key, _literal(Path(cwd or '/'), raw)))
+    except repos.RepositoryBranchError:
+        return False
 
 
 def repository_for_location(raw: str, cwd: str) -> str | None:
@@ -181,6 +186,8 @@ def _shell_reason(command: str, cwd: str | None, key: str, *, native_workspace: 
                 base = _literal(base, words[-1])
             elif blocked := _command_reason(words, base, key, native_workspace=native_workspace):
                 return blocked
+    except repos.RepositoryBranchError as exc:
+        return str(exc)
     except ValueError:
         # 无法解释的引号不能作为已核实写入目标；普通只读 heredoc 仍可运行。
         if any(_source(Path(x)) for x in re.findall(r'[\w./-]+', command)):
@@ -241,6 +248,9 @@ def reason(tool: str, args: dict, cwd: str | None, key: str,
     if not (_source(Path(raw)) or _source(target) or _application_html(target, args)
             or (native_file and _git_root(target) is not None)):
         return None
-    if (not cwd and not Path(raw).is_absolute()) or not _prepared(key, target):
-        return f'仓库写入门槛：{target} 不在本会话已准备的仓库内。' + _GUIDANCE
+    try:
+        if (not cwd and not Path(raw).is_absolute()) or not _prepared(key, target):
+            return f'仓库写入门槛：{target} 不在本会话已准备的仓库内。' + _GUIDANCE
+    except repos.RepositoryBranchError as exc:
+        return str(exc)
     return None

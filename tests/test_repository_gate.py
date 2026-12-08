@@ -79,6 +79,27 @@ def test_branch_and_source_are_checked(checkout, monkeypatch):
     assert gate.reason('Write', args, None, 'web:one')
 
 
+@pytest.mark.anyio
+async def test_primary_prepare_reports_changed_checkout_branch(checkout, monkeypatch):
+    from vococo.core import worktree
+    from vococo.tools import builtin, danger
+
+    source, wt = checkout
+    monkeypatch.setattr(danger, '_current_session_key', lambda: 'web:one')
+
+    async def ensure(key):
+        assert key == 'web:one'
+        return str(wt)
+
+    monkeypatch.setattr(worktree, 'ensure_worktree', ensure)
+    git(wt, 'switch', '-c', 'other')
+    result = await builtin.prepare_repository.handler({'path': str(source)})
+    assert result.get('isError') and 'vococo/one' in result['content'][0]['text']
+    assert 'vococo/one' in gate.reason('Write', {'file_path': 'app.py'}, str(wt), 'web:one')
+    git(wt, 'switch', 'vococo/one')
+    assert not (await builtin.prepare_repository.handler({'path': str(source)})).get('isError')
+
+
 def test_business_identity_does_not_reuse_old_development_tree(checkout, monkeypatch):
     _, wt = checkout
     monkeypatch.setattr(gate.agents, 'agent_for_session', lambda _: {'id': 'biz', 'execution_mode': 'workspace'})

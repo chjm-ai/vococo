@@ -1186,8 +1186,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                           "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
                           "以工具实际清单及审批回执为准。" if builtin_server else "")
             if scoped:
-                tools_note = "\n本轮保留目标会话原有历史，仅按实际工具名单执行；不接力派单、不发布、不调用外部 MCP。"
-            if builtin_server and not agy_tools._denied("prepare_repository", denied):
+                tools_note = ("\n本轮保留目标会话原有历史，仅按实际工具名单执行；不接力派单、不发布、不调用外部 MCP。"
+                              "只能使用开轮前已挂载的工作树；需要准备其它仓库时，请用户在目标会话直接发起。")
+            if not scoped and builtin_server and not agy_tools._denied("prepare_repository", denied):
                 tools_note += await asyncio.to_thread(agy_repository.prompt_for_session, key)
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"

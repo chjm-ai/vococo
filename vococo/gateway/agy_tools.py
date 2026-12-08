@@ -39,7 +39,8 @@ _APPROVE = (
     "generate_image", "collect_library_item", "rename_workbench_project", "move_workbench_task",
     "update_workbench_task", "delete_workbench_task",
 )
-_SCOPED_BUILTINS = frozenset({"prepare_repository", "send_image", "send_file"})
+# 原生续接的工作区在开轮前确定，轮中准备的新工作树无法挂载。
+_SCOPED_BUILTINS = frozenset({"send_image", "send_file"})
 _OTHER = (
     "send_image", "send_file", "send_video", "show_html", "publish_website", "prepare_repository",
     "create_workbench_project", "create_workbench_task", "archive_workbench_project",
@@ -67,8 +68,7 @@ def _denied(name: str, denied: set[str]) -> bool:
 
 def scoped_builtins(denied) -> set[str]:
     read_denied = _matches_denied(("Read", "read_file"), denied)
-    return {name for name in _SCOPED_BUILTINS if not _denied(name, denied)
-            and (not read_denied or name == "prepare_repository")}
+    return set() if read_denied else {name for name in _SCOPED_BUILTINS if not _denied(name, denied)}
 
 
 def brain_denied(name: str, denied) -> bool:

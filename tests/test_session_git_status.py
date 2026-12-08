@@ -280,8 +280,8 @@ async def test_approved_worktree_visible_during_limited_turn_without_granting_ex
     source = repository(isolated / "approved")
     owner = agents.create("业务")
     key = agents.main_session_key(owner)
-    monkeypatch.setattr(session_store, "active_source_access", lambda _: {"mode": "standard"})
     binding = business_repositories.prepare_for_session(key, str(source), "approved")
+    monkeypatch.setattr(session_store, "active_source_access", lambda _: {"mode": "standard"})
     assert business_repositories.session_sources(owner, key) == []
     result = await git_status.session_repository_status(key)
     row, = result["repositories"]

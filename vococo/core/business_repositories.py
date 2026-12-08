@@ -24,6 +24,10 @@ class RepositoryPathError(ValueError):
     """所选路径不是 Git 原仓根目录。"""
 
 
+class RepositoryBranchError(ValueError):
+    """工作树仍属本会话，但已切离会话分支。"""
+
+
 def normalize_repositories(value) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
         raise ValueError("代码仓库必须是目录路径列表")
@@ -64,7 +68,10 @@ def session_sources(agent: dict, session_key: str) -> list[str]:
     roots = repository_sources(agent)
     access = session_store.active_source_access(session_key)
     if access and access.get("mode") != permissions.FULL:
-        return roots  # 自动来源不继承交互会话的临时授权。
+        turn = session_store.active_repository_turn(session_key)
+        if turn:
+            roots.extend(source for agent_id, source in turn[1] if agent_id == agent["id"])
+        return list(dict.fromkeys(roots))  # 不继承其它轮次或交互会话的临时授权。
     full = permissions.is_full(session_key)
     roots.extend(source for source, authorization in
                  session_store.repository_grants(session_key, agent["id"]).items()
@@ -133,9 +140,17 @@ def _verify_copy(binding: RepositoryCopy) -> None:
     if (common != _git_path(binding.source, "--git-common-dir")
             or git_dir.parent != common / "worktrees"
             or not (git_dir / "gitdir").is_file()
-            or Path((git_dir / "gitdir").read_text().strip()).resolve() != marker
-            or _git(checkout, "branch", "--show-current") != binding.branch):
-        raise ValueError(f"仓库副本工作树来源或分支不匹配：{checkout}")
+            or Path((git_dir / "gitdir").read_text().strip()).resolve() != marker):
+        raise ValueError(f"仓库副本工作树来源不匹配：{checkout}")
+    verify_checkout_branch(checkout, binding.branch)
+
+
+def verify_checkout_branch(checkout: Path, branch: str) -> None:
+    if _git(checkout, "branch", "--show-current") != branch:
+        raise RepositoryBranchError(
+            f"仓库副本已切离会话分支：{checkout}。请先检查并保留现有改动，"
+            f"安全切回 {branch} 后再准备仓库；不要重置或在原仓库修改。"
+        )
 
 
 def _prepare_copy(binding: RepositoryCopy) -> None:
@@ -216,26 +231,32 @@ def _authorization_target(session_key: str | None, source: str) -> tuple[str, bo
     return requested, requested in session_sources(owner, session_key)
 
 
-async def authorize_source(session_key: str | None, source: str) -> tuple[str, str]:
+async def authorize_source(session_key: str | None, source: str) -> tuple[str, str, tuple[int, float] | None]:
+    from ..memory import session_store
     from ..tools import danger
     from . import permissions
 
     requested, available = await asyncio.to_thread(_authorization_target, session_key, source)
     if available:
-        return requested, ""
+        return requested, "", None
     was_full = permissions.is_full(session_key)
-    if not await danger.require_approval(
-        "写入未关联仓库（授权本会话使用隔离副本）", requested,
-    ):
+    access = session_store.active_source_access(session_key)
+    scoped = bool(access and access.get("mode") != permissions.FULL)
+    turn = session_store.active_repository_turn(session_key) if scoped else None
+    if scoped and not turn:
+        raise ValueError("此自动来源不能授权未关联仓库；请在原会话直接发起开发")
+    reason = "写入未关联仓库（仅本轮使用隔离副本）" if turn else "写入未关联仓库（授权本会话使用隔离副本）"
+    if not await danger.require_approval(reason, requested):
         raise ValueError("未获仓库操作授权；未创建副本，无需到设置中关联仓库")
-    if permissions.is_full(session_key):
-        return requested, "full"
-    if was_full:
+    if turn:
+        return requested, "", turn[0]
+    if was_full and not permissions.is_full(session_key):
         raise ValueError("完全访问已失效，请按当前权限重新授权")
-    return requested, "approved"
+    return requested, "full" if was_full else "approved", None
 
 
-def prepare_for_session(session_key: str | None, source: str, authorization: str = "") -> RepositoryCopy:
+def prepare_for_session(session_key: str | None, source: str, authorization: str = "",
+                        turn: tuple[int, float] | None = None) -> RepositoryCopy:
     from ..memory import agents, session_store
     from . import permissions
     from .repository_locks import lease, session_digest
@@ -249,12 +270,26 @@ def prepare_for_session(session_key: str | None, source: str, authorization: str
     with lease(owner["id"], session_digest(session_key)):
         if authorization == "full" and not permissions.is_full(session_key):
             raise ValueError("完全访问已失效，请按当前权限重新授权")
-        if str(requested) not in session_sources(owner, session_key) and authorization not in ("full", "approved"):
+        if turn:
+            active = session_store.active_repository_turn(session_key)
+            if not active or active[0] != turn:
+                raise ValueError("仓库授权轮次已经结束，请重新发起开发")
+        elif str(requested) not in session_sources(owner, session_key) and authorization not in ("full", "approved"):
             raise ValueError("尚未获得该仓库的会话授权；未创建或修改任何副本")
+        if authorization:
+            access = session_store.active_source_access(session_key)
+            if access and access.get("mode") != permissions.FULL:
+                raise ValueError("当前轮次不允许建立会话级仓库授权")
         binding = copy_for_source(owner["id"], session_key, str(requested))
         _prepare_copy(binding)
-        if authorization:
-            session_store.grant_repository(session_key, owner["id"], str(requested), authorization)
+        if turn:
+            if not session_store.grant_turn_repository(session_key, turn, owner["id"], source):
+                raise ValueError("仓库授权轮次已经结束，已保留副本但不可写")
+        elif authorization:
+            access = session_store.active_source_access(session_key)
+            if access and access.get("mode") != permissions.FULL:
+                raise ValueError("当前轮次不允许建立会话级仓库授权")
+            session_store.grant_repository(session_key, owner["id"], source, authorization)
         return binding
 
 
@@ -272,6 +307,7 @@ def prompt_note(copies: tuple[RepositoryCopy, ...]) -> str:
         "修改、构建或提交任何目标仓库前，直接调用 prepare_repository(path=原仓库绝对路径)；"
         "工具负责按当前权限授权并准备隔离副本，不要先要求主人到设置里关联仓库。"
         "并发开发默认在本地仓库创建会话分支和独立工作目录（git worktree），无需完整克隆；未列出的仓库也按此处理，不能把开发隔离当作权限拒绝。"
+        "会话分支就是开发分支；不要在隔离副本切换到自命名功能分支。需要交付自命名分支时，先在会话分支提交，再按任务范围更新目标分支。"
         "修改前读取目标仓库的 AGENTS.md/CLAUDE.md，保留已有未提交修改。"
         "临时作品发布工具不适用于业务部署，业务部署沿用仓库部署脚本或 CI/CD；独立报告和仓库内的临时 HTML 分享仍走 publish_website。"
         "推送、发布按当前有效权限处理，不能一律宣称需要审批。"
