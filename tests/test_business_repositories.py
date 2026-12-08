@@ -428,7 +428,7 @@ async def test_foreign_worktree_is_rejected_without_removing_work(isolated):
     binding.checkout.parent.mkdir(parents=True)
     git(other, "worktree", "add", "-b", binding.branch, str(binding.checkout))
     (binding.checkout / "draft.md").write_text("保留\n")
-    with pytest.raises(ValueError, match="来源或分支不匹配"):
+    with pytest.raises(ValueError, match="来源不匹配"):
         await execution.prepare_repositories(policy)
     assert (binding.checkout / "draft.md").read_text() == "保留\n"
     assert git(source, "branch", "--show-current") == "main"
@@ -621,6 +621,63 @@ async def test_repository_grants_survive_reopen_but_not_restricted_source(isolat
     assert not business_repositories.copies_for_session(owner, key)
     session_store.grant_repository(key, owner["id"], str(source), "approved")
     assert not business_repositories.copies_for_session(owner, key)
+
+
+@pytest.mark.anyio
+async def test_continuation_approval_allows_only_this_turn_and_checkout(isolated, monkeypatch):
+    from vococo.core import business_repositories, permissions, tasks
+    from vococo.gateway import git_status
+    from vococo.tools import builtin, repository_gate, sessions
+
+    owner = agents.create("跨会话开发")
+    key = agents.main_session_key(owner)
+    source = repository(isolated / "source")
+    monkeypatch.setattr(danger, "_current_session_key", lambda: key)
+    permissions.set_session(key, "full")
+    session_store.grant_repository(key, owner["id"], str(source), "full")
+    permissions.set_session("web:origin", "full")
+    access = sessions._send_access("web:origin", key, (), {})
+    turn = session_store.start_turn(key, "继续开发", source_access=access)
+    inherited = tasks.capture_source_access(key)
+    assert inherited.get("cross_session_delivery") and "repository_approval" not in inherited
+    calls = []
+
+    async def approve(reason, detail, **kwargs):
+        calls.append(detail)
+        return True
+
+    monkeypatch.setattr(danger, "require_approval", approve)
+    assert not business_repositories.copies_for_session(owner, key)
+    result = await builtin.prepare_repository.handler({"path": str(source)})
+    assert not result.get("isError"), result
+    binding = business_repositories.copy_for_source(owner["id"], key, str(source))
+    assert repository_gate.is_prepared_write(key, str(binding.checkout / "app.py"), None)
+    assert not repository_gate.is_prepared_write(key, str(source / "app.py"), None)
+    assert not (await builtin.prepare_repository.handler({"path": str(source)})).get("isError")
+    assert calls == [str(source)]
+    assert session_store.repository_grants(key, owner["id"]) == {str(source): "full"}
+    assert permissions.state(key)["mode"] == "standard"
+    args = {"file_path": str(binding.checkout / "app.py")}
+    hook_args = {"tool_name": "Write", "tool_input": args}
+    assert not await danger.pretool_guard_hook(hook_args, "", None)
+    git(binding.checkout, "switch", "-c", "feat/demo")
+    denied = await danger.pretool_guard_hook(hook_args, "", None)
+    assert binding.branch in denied["hookSpecificOutput"]["permissionDecisionReason"]
+    result = await builtin.prepare_repository.handler({"path": str(source)})
+    assert result.get("isError") and binding.branch in result["content"][0]["text"]
+    git(binding.checkout, "switch", binding.branch)
+    assert not await danger.pretool_guard_hook(hook_args, "", None)
+    session_store.finish_turn(turn, "已完成", session_key=key)
+    next_turn = session_store.start_turn(key, "下一轮", source_access=access)
+    assert not repository_gate.is_prepared_write(key, str(binding.checkout / "app.py"), None)
+    assert session_store.cancel_turn(next_turn, session_key=key)
+    session_store.start_turn(key, "自动回传", source_access=inherited)
+    assert (await builtin.prepare_repository.handler({"path": str(source)})).get("isError")
+    assert calls == [str(source)]
+    status = await git_status.session_repository_status(key)
+    row, = status['repositories']
+    assert row['path'] == str(binding.checkout) and row['state'] == 'ready'
+    assert not repository_gate.is_prepared_write(key, str(binding.checkout / "app.py"), None)
 
 
 @pytest.mark.anyio

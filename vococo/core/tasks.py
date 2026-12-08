@@ -325,6 +325,7 @@ def capture_source_access(source: str, denied=()) -> dict:
     from . import permissions
 
     inherited = session_store.active_source_access(source)
+    inherited.pop("repository_approval", None)  # 普通续接的审批资格不随派单或自动回传继承。
     runtime = agents.runtime_for_session(source)
     return {**inherited, "session": source,
             "denied": sorted(set([*denied, *inherited.get("denied", []),
