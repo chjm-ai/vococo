@@ -880,7 +880,8 @@ function buildCronGroupHeader(key, title, unread, agent){
 }
 function renderCronGroup(box, key, title, jobs, agent, awayFromChat){
   if(!jobs?.length) return;
-  const header=buildCronGroupHeader(key,title,jobs.filter(cronJobUnread).length,agent);
+  const unread=jobs.filter(job=>job.reminders_enabled!==false && cronJobUnread(job)).length;
+  const header=buildCronGroupHeader(key,title,unread,agent);
   box.append(header);
   if(header.getAttribute("aria-expanded")==="true"){
     for(const job of jobs) box.append(buildCronJobRow(job,awayFromChat,true));
