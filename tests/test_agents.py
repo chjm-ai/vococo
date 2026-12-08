@@ -124,6 +124,41 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
+async def test_slow_agent_brief_does_not_block_other_requests(env, monkeypatch):
+    import asyncio
+    from threading import Event
+    from vococo.gateway.adapters.web import WebAdapter
+
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), Event()
+    brief = agents.brief
+
+    def slow_brief(agent_id):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2), "读取 Agent 文档时阻塞了其他 Web 请求"
+        return brief(agent_id)
+
+    monkeypatch.setattr(agents, "brief", slow_brief)
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "test-token")
+    ad = WebAdapter()
+    app = web.Application()
+    app.add_routes([web.get("/agents", ad._handle_agents), web.get("/healthz", ad._handle_healthz)])
+    async with TestClient(TestServer(app)) as c:
+        assert (await c.get("/agents")).status == 401
+        assert not started.is_set()
+        listing = asyncio.create_task(c.get("/agents", headers={"X-Auth-Token": "test-token"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            health = await asyncio.wait_for(c.get("/healthz"), timeout=1)
+            assert health.status == 200 and not listing.done()
+        finally:
+            release.set()
+            response = await listing
+        assert response.status == 200
+        assert (await response.json())["agents"][0]["id"] == agents.GENERAL_ID
+
+
+@pytest.mark.anyio
 async def test_agent_routes(env, monkeypatch):
     from vococo.gateway.adapters.web import WebAdapter
 

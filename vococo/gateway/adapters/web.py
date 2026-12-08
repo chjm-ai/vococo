@@ -4085,15 +4085,22 @@ class WebAdapter:
     @_authed
     async def _handle_agents(self, request: web.Request) -> web.Response:
         from ...cron import scheduler
-        from ...memory import agents
+        from ...memory import _db, agents
 
+        # 定时配置仍在主线程短读，避免工作线程持调度锁时卡住同步的管理接口。
         jobs = scheduler.load_jobs()
-        items = []
-        for a in agents.list_agents():
-            a["task_count"] = sum(1 for j in jobs if j.get("agent_id") == a["id"])
-            a.update(agents.brief(a["id"]))
-            items.append(a)
-        return _compressed_json({"agents": items})
+        session_store._conn()
+
+        def read():
+            # 路径解析和简介文件读取不能挡住其他侧栏请求或 SSE。
+            with _db.read_connection():
+                items = agents.list_agents()
+                for a in items:
+                    a["task_count"] = sum(1 for j in jobs if j.get("agent_id") == a["id"])
+                    a.update(agents.brief(a["id"]))
+                return _compressed_json({"agents": items})
+
+        return await asyncio.to_thread(read)
 
     @_authed
     @_json_body

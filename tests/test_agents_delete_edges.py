@@ -30,6 +30,26 @@ def test_list_preserves_metadata_when_materializing_named_agent(isolated):
     assert listed["name"] == "保留名称" and listed["skills"] == ["pdf"]
 
 
+def test_list_prefers_agent_created_after_initial_scan(isolated, monkeypatch):
+    project = isolated / "project"
+    project.mkdir()
+    p = projects.upsert_project(str(project))
+    agents.write_doc(p["hash"], "AGENT.md", "# 旧项目")
+    scan = agents._agents_by_project_hash
+
+    def stale_scan():
+        previous = scan()
+        monkeypatch.setattr(agents, "_agents_by_project_hash", scan)
+        created.append(agents.create("正式 Agent", str(project)))
+        return previous
+
+    created = []
+    monkeypatch.setattr(agents, "_agents_by_project_hash", stale_scan)
+    assert [a["name"] for a in agents.list_agents()][1:] == ["正式 Agent"]
+    assert scan()[p["hash"]] == created[0]["id"]
+    assert not (agents.home(p["hash"]) / "agent.json").exists()
+
+
 def test_delete_hides_project_even_when_workdir_missing(isolated):
     project = isolated / "project"
     project.mkdir()
