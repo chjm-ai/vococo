@@ -304,15 +304,21 @@ def list_agents() -> list[dict]:
     for p in projects.list_projects():
         aid = by_hash.get(p["hash"], p["hash"])
         # 已落 agent.json 的历史空壳也要跳过,不能只检查未建目录的项目
-        if not _read_meta(aid).get("name") and not (home(aid) / "AGENT.md").is_file():
+        meta = _read_meta(aid)
+        if not meta.get("name") and not (home(aid) / "AGENT.md").is_file():
             continue
         if p["hash"] not in by_hash:
-            meta = _read_meta(aid)
-            meta.update(workdir=p["path"])
-            meta.setdefault("created_at", time.time())
-            _write_meta(aid, meta)
-            by_hash[p["hash"]] = aid
-        out.append(_build(aid, _read_meta(aid), p["path"]))
+            # 补建只走旧项目分支；锁内重新查归属，避免与显式创建撞出两个 Agent。
+            with _UPDATE_LOCK, read_snapshot():
+                aid = _agents_by_project_hash().get(p["hash"])
+                if aid is None:
+                    aid = p["hash"]
+                    meta = _materialize(aid)
+                else:
+                    meta = _read_meta(aid)
+            if not meta:
+                continue
+        out.append(_build(aid, meta, p["path"]))
     return out
 
 
