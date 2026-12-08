@@ -183,6 +183,8 @@ def conn() -> sqlite3.Connection:
             _DB.execute("ALTER TABLE turns ADD COLUMN repository_access TEXT")
         if "retry_model" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN retry_model TEXT")
+        if "restart_recovery" not in turn_cols:
+            _DB.execute("ALTER TABLE turns ADD COLUMN restart_recovery INTEGER NOT NULL DEFAULT 0")
         if "failed" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN failed INTEGER NOT NULL DEFAULT 0")
         if "replay_excluded" not in turn_cols:

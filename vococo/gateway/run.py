@@ -265,7 +265,7 @@ class GatewayRunner:
         # 否则归档中的会话在侧边栏「工作中」过滤下不可见,续聊完也找不到
         # (见 web_static/sidebar.js buildVoiceTaskRow/buildConvRow 的 convFilter)。
         session_store.set_conv_archived(key, False)
-        if not core.is_command(inc.text):
+        if not inc.restart_retry and not core.is_command(inc.text):
             try:
                 notices.close_asks_for_session(key)
             except Exception as exc:  # noqa: BLE001
@@ -297,13 +297,22 @@ class GatewayRunner:
             model = model or config.MODEL
             session_store.set_chosen_model(key, model)
             self.models[key] = model
+        restart_retry_of = None
         if inc.retry_turn is not None:
             from ..core import task_runner
 
             turn_id, expected_model, segment = inc.retry_turn
-            if (model != expected_model or session_store.engine_context(key).get("segment") != segment
+            if inc.restart_retry:
+                restart_retry_of = turn_id
+            context = session_store.engine_context(key)
+            if (model != expected_model or context.get("segment") != segment
+                    or turn_id <= context.get("cutoff", 0)
                     or session_store.retry_text(key, turn_id, model) != inc.text
-                    or clarify.has_pending(key) or task_runner.session_busy(key)):
+                    or clarify.has_pending(key) or task_runner.session_busy(key)
+                    or (inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None))):
+                if inc.restart_retry:
+                    session_store.discard_restart_retry(key, turn_id)
+                    return
                 await adapter.send(inc.chat_id, "重新生成未执行：原轮、模型或会话状态已变化。原记录保留。")
                 return
         compact_flag = False  # /compact 命令:不短路,走下方 converse 的压缩轮
@@ -374,7 +383,7 @@ class GatewayRunner:
                             compact=compact_flag, source_access=inc.source_access,
                             allow_agy_trial=allow_agy_trial,
                             codex_session_refs=inc.codex_session_refs, allow_interrupt=inc.retry_turn is None,
-                            manual_web=inc.manual_web,
+                            manual_web=inc.manual_web, restart_retry_of=restart_retry_of,
                         )
                 except TimeoutError:
                     return "目标执行超时，请先核对已有结果，不要直接重发。"
@@ -407,14 +416,29 @@ class GatewayRunner:
                 print(f"[gateway] adapter {adapter.platform} 异常,5s 后重启: {e}")
                 await anyio.sleep(5)
 
+    def _recover_interrupted_turns(self) -> None:
+        interrupted = session_store.recover_interrupted_turns()
+        queue_retry = getattr(self.adapters.get("web"), "queue_restart_retry", None)
+        queued = 0
+        if queue_retry is not None:
+            for key, turn_id in session_store.pending_restart_retries():
+                try:
+                    if queue_retry(key, turn_id):
+                        queued += 1
+                    else:
+                        session_store.discard_restart_retry(key, turn_id)
+                except Exception as exc:
+                    print(f"[gateway] 中断轮次 {turn_id} 未能入队，保留原记录: {exc}", flush=True)
+        if interrupted or queued:
+            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复，自动重发入队 {queued} 条", flush=True)
+
     async def _resume_after_restart(self) -> None:
-        """自我重启后只向原会话回放明确保存的验证计划，不重放其他中断任务。"""
+        """向发起自我重启的会话发送明确保存的验证计划。"""
         task = selfops.consume_resume()
         rolled_back = selfops.consume_rollback_flag()  # 无遗书也消费,清掉陈旧标记
         if task is None:
             return
         await anyio.sleep(3)  # 等 adapter 起好(web 端口绑定 / TG 轮询就绪)
-        # 其他中断轮次保留历史，由用户核对执行结果后决定是否重试。
 
         # 语音模式:GatewayRunner 没有 voice adapter, 暂存给 _handle_send 消费
         if task.get("platform") == "voice":
@@ -473,9 +497,7 @@ class GatewayRunner:
         # active_sessions 是上个进程留给外部重启脚本的尽力标记，新进程不存在那些任务。
         clarify.clear_active_sessions_after_restart()
         notice_actions.startup()
-        interrupted = session_store.recover_interrupted_turns()
-        if interrupted:
-            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复", flush=True)
+        self._recover_interrupted_turns()
         try:
             n = await asyncio.wait_for(worktree.prune_orphans(), timeout=15)
         except TimeoutError:

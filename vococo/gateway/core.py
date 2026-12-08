@@ -263,6 +263,7 @@ async def converse(
     codex_session_refs: frozenset[str] = frozenset(),
     allow_interrupt: bool = True,
     manual_web: bool = False,
+    restart_retry_of: int | None = None,
 ) -> AgentReply | None:
     from ..core import task_runner, tasks
 
@@ -278,7 +279,7 @@ async def converse(
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
-                codex_session_refs, manual_web,
+                codex_session_refs, manual_web, restart_retry_of,
             )
 
 
@@ -299,6 +300,7 @@ async def _converse(
     allow_agy_trial: bool = False,
     codex_session_refs: frozenset[str] = frozenset(),
     manual_web: bool = False,
+    restart_retry_of: int | None = None,
 ) -> AgentReply | None:
     """跑一轮:载入历史 → 流式 → 喂 sink → 落库。
 
@@ -345,7 +347,6 @@ async def _converse(
     else:
         # Git 项目必须先拿到独立 worktree。创建失败就中止本轮,不能把 Agent 放回主检出目录。
         cwd = await worktree.execution_cwd(session_key)
-    cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     agy_path = bool(agy_model)
     stored_user = store_user if store_user is not None else user_text
     if agy_path or codex_path:
@@ -356,7 +357,11 @@ async def _converse(
     retry_model = model if manual_web and not (agy_path or codex_path or source_access or replay_excluded
                                                or images or audios or files or videos) else None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
-                                       replay_excluded=replay_excluded, retry_model=retry_model)
+                                       replay_excluded=replay_excluded, retry_model=retry_model,
+                                       restart_retry_of=restart_retry_of)
+    if not turn_id:
+        return None
+    cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     from ..core import dispatch
 
     execution_id = None
@@ -442,7 +447,12 @@ async def _converse(
                 async for ev in events:
                     await shared.observe(ev)
         else:
-            if task and not compact:
+            if restart_retry_of is not None:
+                execution_options["task_context"] = (
+                    "这是服务重启后自动重发的原消息。上轮可能已执行写入、发布、外发等操作，"
+                    "请先核对已有结果；无法确认某项会产生副作用的操作尚未执行时，不要重复执行，请用户核对。"
+                )
+            elif task and not compact:
                 from ..core.task_runner import continuation_context
 
                 if original := continuation_context(task, session_key, user_text):
