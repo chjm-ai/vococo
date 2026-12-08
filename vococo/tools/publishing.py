@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import fcntl
 from html.parser import HTMLParser
 import os
@@ -18,6 +18,7 @@ from pathlib import Path
 from .. import config
 from ..deployment_settings import kimmy_target, require_target_binding, target_fingerprint
 from . import danger
+from .file_snapshot import check_parts, open_directory, read_regular
 
 _LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -205,6 +206,7 @@ _DENIED_NAMES = {".git", ".env", ".ssh", ".aws", "node_modules", ".venv", "__pyc
                  "credentials.json", "credentials.txt", "service-account.json", "secrets.json"}
 _SECRET_CONTENT = re.compile(rb"-----BEGIN (?:[A-Z ]*PRIVATE KEY|OPENSSH PRIVATE KEY)-----|"
                              rb'[\"\'](?:private_key|client_secret|aws_secret_access_key|api_key)[\"\']\s*[:=]', re.I)
+_OAUTH_CREDENTIAL = re.compile(rb'''["'](?:refresh_token|access_token)["']\s*:\s*["'][^"'\s]+''', re.I)
 _PUBLIC_EXTENSIONS = {".html", ".css", ".js", ".mjs", ".json", ".svg", ".png", ".jpg", ".jpeg",
                       ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".txt", ".xml",
                       ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".pdf"}
@@ -221,74 +223,94 @@ def _public_file(path: Path, remaining: int, *, dir_fd: int | None = None) -> by
         return data
 
 
-def _manifest(source: Path) -> dict[str, str]:
-    entries, size = {}, 0
-    for path in source.rglob("*"):
-        if path.is_symlink():
-            raise ValueError(f"发布目录不能包含软链接：{path.name}")
-        if any(part in _DENIED_NAMES or part.startswith(".env.") for part in path.relative_to(source).parts):
-            raise ValueError(f"发布目录包含私密文件或依赖目录：{path.name}；请准备干净的静态产物目录")
-        if path.is_dir():
-            continue
-        if not path.is_file() or path.suffix.lower() not in _PUBLIC_EXTENSIONS:
-            raise ValueError("发布目录只能包含白名单静态文件；不允许密钥、数据库或可执行脚本")
-        if len(entries) >= _MAX_FILES:
-            raise ValueError("发布目录超过 100MB 或 2000 个文件")
-        content = _public_file(path, _MAX_BYTES - size)
-        size += len(content)
-        if _SECRET_CONTENT.search(content):
-            raise ValueError(f"发布目录包含疑似凭据：{path.name}；请移除后重试")
-        entries[path.relative_to(source).as_posix()] = hashlib.sha256(content).hexdigest()
-    return entries
+def _denied_source_name(name: str) -> bool:
+    name = name.lower()
+    return name in _DENIED_NAMES or name.startswith('.env.') or name == '.gnupg'
 
 
-def _source_dir(raw: str) -> Path:
-    path = Path(raw).expanduser()
-    if not raw or not path.is_absolute() or path.is_symlink():
-        raise ValueError("source_dir 必须是已有目录的绝对路径，不能是软链接")
-    path = path.resolve()
-    if path in {Path("/"), Path.home(), Path(danger.current_cwd() or Path.cwd()).resolve()}:
-        raise ValueError("不能发布根目录、家目录或整个当前仓库；请准备静态产物子目录")
-    if not path.is_dir() or not (path / "index.html").is_file():
-        raise ValueError("静态发布目录必须包含 index.html")
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _manifest_file(name: str, fd: int, *, external: bool) -> Path | None:
+    mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"发布目录不能包含软链接：{name}")
+    # 已登记站点仍按旧规则核对；更严格的来源检查只用于新发布。
+    denied = _denied_source_name(name) if external else name in _DENIED_NAMES or name.startswith('.env.')
+    if denied:
+        raise ValueError(f"发布目录包含私密文件或依赖目录：{name}；请准备干净的静态产物目录")
+    path, directory = Path(name), stat.S_ISDIR(mode)
+    if external and (directory or path.suffix.lower() in {'.json', '.txt', '.xml'}):
+        check_parts((name,), allow_hidden=True)
+    if directory:
+        return None
+    if not stat.S_ISREG(mode) or path.suffix.lower() not in _PUBLIC_EXTENSIONS:
+        raise ValueError("发布目录只能包含静态文件；不允许密钥、数据库或可执行脚本")
     return path
 
 
-def _read_repository_entry(raw: str) -> bytes:
-    from . import repository_gate
+def _contains_source_secret(content: bytes, known: tuple[bytes, ...]) -> bool:
+    return bool(_OAUTH_CREDENTIAL.search(content)) or any(secret in content for secret in known)
+
+
+def _manifest(source: Path, *, check_directory=None, copy_to: Path | None = None) -> dict[str, str]:
+    entries, size = {}, 0
+    external = check_directory is not None
+    known = danger.known_secret_bytes() if external else ()
+    with open_directory(source, check_directory=check_directory) as root:
+        for relative, directories, files, fd in os.fwalk('.', dir_fd=root, onerror=_raise_walk_error):
+            if check_directory is not None:
+                check_directory(source / relative, fd)
+            if copy_to is not None:
+                (copy_to / relative).mkdir(exist_ok=True)
+            for name in (*directories, *files):
+                path = _manifest_file(name, fd, external=external)
+                if path is None:
+                    continue
+                if len(entries) >= _MAX_FILES:
+                    raise ValueError("发布目录超过 100MB 或 2000 个文件")
+                content = _public_file(path, _MAX_BYTES - size, dir_fd=fd)
+                size += len(content)
+                if _SECRET_CONTENT.search(content) or (external and _contains_source_secret(content, known)):
+                    raise ValueError(f"发布目录包含疑似凭据：{name}；请移除后重试")
+                relfile = Path(relative) / name
+                entries[relfile.as_posix()] = hashlib.sha256(content).hexdigest()
+                if copy_to is not None:
+                    (copy_to / relfile).write_bytes(content)
+    return entries
+
+
+def _check_source_path(path: Path) -> None:
+    if '..' in path.parts or path.resolve(strict=True) != path:
+        raise ValueError('发布来源不能经过软链接或上级路径')
+    parts = path.parts[1:]
+    if any(_denied_source_name(part) for part in parts):
+        raise ValueError('发布来源不能位于凭据、Git 元数据或依赖目录')
+    check_parts(parts, allow_hidden=True)
+
+
+def _source_dir(raw: str) -> Path:
+    path = Path(raw)
+    if path.anchor != '/':
+        raise ValueError("source_dir 必须是静态产物目录的绝对路径")
+    if Path.home().resolve().is_relative_to(path):
+        raise ValueError("不能发布根目录、家目录或其上级目录；请指定静态产物目录")
+    _check_source_path(path)
+    if not path.is_dir():
+        raise ValueError("source_dir 必须是静态产物目录")
+    return path
+
+
+def _read_publish_entry(raw: str) -> bytes:
+    from .artifacts import protected_source_guard
 
     path = Path(raw)
-    if not path.is_absolute() or path.suffix.lower() not in {'.html', '.htm'}:
-        raise ValueError('entry_file 必须是当前会话工作树内的 HTML 绝对路径')
-    if path.resolve(strict=True) != path:
-        raise ValueError('入口文件不能经过软链接或上级路径')
-    root_name = repository_gate.repository_for_location(raw, '/')
-    if not root_name:
-        raise ValueError('入口文件不在当前会话已准备的工作树内')
-    root = Path(root_name)
-    relative = path.relative_to(root)
-    parts = relative.parts
-    # 只豁免固定构建目录的首段；产物内部仍不接受隐藏路径或依赖目录。
-    checked_parts = parts[1:] if parts[:3] == ('.tmp-build', 'current', 'publish') else parts
-    if any(part.startswith('.') or part.lower() in _DENIED_NAMES for part in checked_parts):
-        raise ValueError('不能从仓库私有路径打包发布')
-    # 先打开工作树并保留目录描述符；校验和读取之间不重新解析入口路径。
-    with ExitStack() as stack:
-        checkout = _open_publish_directory(stack, root.parts)
-        if not repository_gate.is_prepared_write(danger.repository_session_key(), raw, None):
-            raise ValueError('入口文件不在当前会话已准备的工作树内')
-        parent = _open_publish_directory(stack, relative.parts[:-1], checkout)
-        content = _public_file(Path(path.name), _MAX_BYTES, dir_fd=parent)
-        if not os.path.samestat(os.fstat(checkout), root.stat(follow_symlinks=False)):
-            raise ValueError('工作树在打包期间发生变化，请重新检查')
-        return content
-
-
-def _open_publish_directory(stack: ExitStack, parts: tuple[str, ...], parent: int | None = None) -> int | None:
-    for part in parts:
-        parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        stack.callback(os.close, parent)
-    return parent
+    if path.anchor != '/' or path.suffix.lower() not in {'.html', '.htm'}:
+        raise ValueError('entry_file 必须是待公开 HTML 的绝对路径')
+    _check_source_path(path)
+    guard = protected_source_guard(path, danger.repository_session_key())
+    return read_regular(path.parent, (path.name,), _MAX_BYTES, check_directory=guard)
 
 
 class _StandaloneHTML(HTMLParser):
@@ -331,31 +353,46 @@ class _StandaloneHTML(HTMLParser):
 
 
 def _validate_single_html(content: bytes):
-    if _SECRET_CONTENT.search(content):
+    if _SECRET_CONTENT.search(content) or _contains_source_secret(content, danger.known_secret_bytes()):
         raise ValueError('入口文件包含疑似凭据')
     parser = _StandaloneHTML()
     parser.feed(content.decode('utf-8-sig'))
     parser.close()
 
 
+def _directory_manifest(raw: str, copy_to: Path | None = None) -> dict[str, str]:
+    from .artifacts import protected_source_guard
+
+    source = _source_dir(raw)
+    if source.is_relative_to(config.PUBLISHED_DIR.resolve()):
+        raise ValueError('source_dir 不能位于发布目录内')
+    guard = protected_source_guard(source, danger.repository_session_key())
+    manifest = _manifest(source, check_directory=guard, copy_to=copy_to)
+    if 'index.html' not in manifest:
+        raise ValueError('静态发布目录必须包含 index.html')
+    return manifest
+
+
 @asynccontextmanager
 async def _publication_input(args: dict):
     if ('entry_file' in args) == ('source_dir' in args):
         raise ValueError('必须且只能指定 entry_file 或 source_dir')
-    if 'source_dir' in args:
-        source = _source_dir(args['source_dir'])
-        yield source, str(source)
-        return
-    entry = args['entry_file']
-    try:
-        content = await asyncio.to_thread(_read_repository_entry, entry)
-        _validate_single_html(content)
-    except (OSError, ValueError) as exc:
-        raise ValueError(f'发布打包失败：{exc}') from exc
-    with tempfile.TemporaryDirectory(prefix='entry-', dir=_private_path('publish_inputs')) as work:
-        source = Path(work)
-        (source / 'index.html').write_bytes(content)
-        yield source, f'{entry} → index.html'
+    with tempfile.TemporaryDirectory(prefix='input-', dir=_private_path('publish_inputs')) as work:
+        snapshot = Path(work)
+        if 'source_dir' in args:
+            origin = args['source_dir']
+            manifest = await asyncio.to_thread(_directory_manifest, origin, snapshot)
+        else:
+            entry = args['entry_file']
+            try:
+                content = await asyncio.to_thread(_read_publish_entry, entry)
+                _validate_single_html(content)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'发布打包失败：{exc}') from exc
+            (snapshot / 'index.html').write_bytes(content)
+            origin = f'{entry} → index.html'
+            manifest = {'index.html': hashlib.sha256(content).hexdigest()}
+        yield snapshot, origin, manifest
 
 
 def _check_existing(destination: Path, manifest_file: Path) -> None:
@@ -460,14 +497,26 @@ async def publish(args: dict) -> dict:
         raise ValueError("当前仅可靠支持 static；Node/Python 的端口和激活契约尚未接入")
     if target == "site":
         raise ValueError("未支持 site：现有脚本会清理旧 release，且缺少在线目录未登记改动保护；不会切换部署系统")
-    async with _publication_input(args) as (source, origin):
-        return await _publish_snapshot(args, target, slug, source, origin)
+    async with _publication_input(args) as (snapshot, origin, manifest):
+        return await _publish_snapshot(args, target, slug, snapshot, origin, manifest)
 
 
-async def _publish_snapshot(args: dict, target: str, slug: str, source: Path, origin: str) -> dict:
-    approved_manifest = _manifest(source)
-    if source == config.PUBLISHED_DIR.resolve() or source.is_relative_to(config.PUBLISHED_DIR.resolve()):
-        raise ValueError("source_dir 不能位于发布目录内")
+def _recheck_source(args: dict, approved_manifest: dict[str, str]) -> None:
+    try:
+        if 'entry_file' in args:
+            content = _read_publish_entry(args['entry_file'])
+            _validate_single_html(content)
+            current = {'index.html': hashlib.sha256(content).hexdigest()}
+        else:
+            current = _directory_manifest(args['source_dir'])
+    except (OSError, ValueError) as exc:
+        raise EntryChangedError(f'发布来源在审批期间发生改动：{exc}') from exc
+    if current != approved_manifest:
+        raise EntryChangedError('发布来源在审批期间发生改动，请按新版重新发起发布审批')
+
+
+async def _publish_snapshot(args: dict, target: str, slug: str, source: Path, origin: str,
+                            approved_manifest: dict[str, str]) -> dict:
     deployment = kimmy_target() if target == 'kimmy' else {'root': str(config.PUBLISHED_DIR.resolve()), 'port': config.WEB_PORT}
     if target == 'local':
         # 明知不会执行的发布不弹卡；激活时仍重复核验，不能相信审批前的快照。
@@ -483,10 +532,7 @@ async def _publish_snapshot(args: dict, target: str, slug: str, source: Path, or
     if not await danger.require_approval(danger.PUBLISH_REASON, detail):
         return {"activation": "denied", "error": "发布未获批准，未改动站点"}
     async with _site_lock(target, slug):
-        if entry := args.get('entry_file'):
-            current = await asyncio.to_thread(_read_repository_entry, entry)
-            if hashlib.sha256(current).hexdigest() != approved_manifest['index.html']:
-                raise EntryChangedError('入口文件在审批期间发生改动，请按新版重新发起发布审批')
+        await asyncio.to_thread(_recheck_source, args, approved_manifest)
         previous = publication_state(f'publish:{target}:{slug}')
         if previous and previous.get('status') == 'publishing':
             previous = previous.get('previous')
