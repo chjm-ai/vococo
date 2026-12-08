@@ -164,7 +164,7 @@ def _command_reason(words: list[str], base: Path, key: str, *, native_workspace:
         if (_source(Path(raw)) or _source(target) or app_html
                 or (native_workspace and _git_root(target) is not None)) and not _prepared(key, target):
             if _native_publish_entry(target, native_workspace):
-                return '发布打包失败：不要手动覆盖发布入口；请将已准备工作树里的单文件 HTML 作为 publish_website 的 entry_file。'
+                return '发布打包失败：不要手动覆盖发布入口；请将待公开的单文件 HTML 作为 publish_website 的 entry_file。'
             return f'仓库写入门槛：{target}。' + _GUIDANCE
     return None
 

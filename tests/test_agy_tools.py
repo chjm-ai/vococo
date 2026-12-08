@@ -69,28 +69,39 @@ async def test_builtin_mcp_is_turn_scoped_and_preserves_approval(isolated, monke
 
 
 @pytest.mark.anyio
-async def test_publish_only_accepts_turn_workspace_and_keeps_actual_approval(isolated, monkeypatch):
+async def test_publish_static_directory_outside_workspace_with_approval(isolated, monkeypatch):
     import os
 
+    from vococo import config
     from vococo.gateway import settings_store
+    from vococo.tools import website_preview
 
     work = isolated / 'workspace'
     deck = work / 'deck'
-    outside = isolated / 'outside'
+    outside = isolated / '.outside'
     hardlink = work / 'hardlink'
-    for folder in (deck, outside, work / 'context'):
-        folder.mkdir(parents=True)
+    for folder in (deck, outside, work / 'context', config.DATA_DIR):
+        folder.mkdir(parents=True, exist_ok=True)
         (folder / 'index.html').write_text('<p>虚构演示</p>')
+    (outside / 'assets').mkdir()
+    (outside / 'assets/style.css').write_text('body { color: red; }')
     (work / 'link').symlink_to(outside, target_is_directory=True)
     hardlink.mkdir()
-    os.link(outside / 'index.html', hardlink / 'index.html')
+    shared_file = isolated / 'shared.html'
+    shared_file.write_text('<p>硬链接</p>')
+    os.link(shared_file, hardlink / 'index.html')
     approvals = []
 
-    async def deny(reason, detail):
+    async def approve(reason, detail):
         approvals.append((reason, detail))
-        return False
+        return len(approvals) == 2
 
-    monkeypatch.setattr(danger, 'require_approval', deny)
+    async def cover(*args):
+        return {'cover_status': 'pending'}
+
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    monkeypatch.setattr(config, 'PUBLISHED_DIR', isolated / 'published')
+    monkeypatch.setattr(website_preview, 'generate_cover', cover)
     monkeypatch.setattr(settings_store, 'vococo_enabled', lambda: True)
     monkeypatch.setattr(agents, 'runtime_for_session', lambda _: {})
     key = 'session:publish-test'
@@ -110,21 +121,28 @@ async def test_publish_only_accepts_turn_workspace_and_keeps_actual_approval(iso
                 })
                 return (await response.json())['result']
 
-            for path in (outside, work / 'context', work / 'link', work / 'deck/../../outside'):
+            for path in (work, work / 'context', work / 'link', work / 'deck/../../.outside', config.DATA_DIR):
                 assert (await publish(path))['isError']
             blocked = await publish(hardlink.resolve())
             assert blocked['isError'] and '硬链接' in blocked['content'][0]['text']
             assert not approvals
             result = await publish(deck.resolve())
             assert result['isError'] and '发布未获批准' in result['content'][0]['text']
-            assert len(approvals) == 1 and approvals[0][0].startswith('发布网站')
+            assert not config.PUBLISHED_DIR.exists()
+            result = await publish(outside.resolve())
+            assert not result['isError'], result
+            css = config.PUBLISHED_DIR / 'synthetic-ppt/assets/style.css'
+            assert css.read_text() == 'body { color: red; }'
+            assert len(approvals) == 2 and all(reason == danger.PUBLISH_REASON for reason, _ in approvals)
     finally:
         clarify.reset_current(context)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize('entry_name', ['demo.html', '.tmp-build/current/publish/index.html'])
-async def test_two_releases_read_current_session_checkout_without_shell_packaging(isolated, monkeypatch, entry_name):
+@pytest.mark.parametrize('entry_name', [
+    'demo.html', '.tmp-build/current/publish/index.html', '.other-build/release/index.html',
+])
+async def test_two_releases_publish_explicit_html_without_shell_packaging(isolated, monkeypatch, entry_name):
     import subprocess
     from vococo import config
     from vococo.core import business_repositories
@@ -143,7 +161,10 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
     for session in (key, other):
         session_store.bind_session(session, agent_id=owner['id'])
     binding = business_repositories.prepare_for_session(key, str(source), 'approved')
-    entry = binding.checkout / entry_name
+    checkout_entry = binding.checkout / 'demo.html'
+    checkout_entry.write_text('<h1>当前会话的仓库文件</h1>')
+    entry_root = isolated if entry_name.startswith('.other-build/') else binding.checkout
+    entry = entry_root / entry_name
     entry.parent.mkdir(parents=True, exist_ok=True)
     work = isolated / 'handoff'
     work.mkdir()
@@ -154,7 +175,7 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
         approvals.append(detail)
         if len(approvals) == 3:
             entry.write_text('<h1>审批期间改成新版</h1>')
-        return True
+        return len(approvals) != 5
 
     async def cover(*args):
         return {'cover_status': 'pending'}
@@ -200,7 +221,7 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
         entry.write_text('<h1>待审批</h1>')
         assert not (await run_turn(client, key, 3, args, retry=True))['isError']
         assert await (await client.get('/pub/test-demo/')).text() == '<h1>审批期间改成新版</h1>'
-        assert (await run_turn(client, other, 4, args))['isError']
+        assert (await run_turn(client, other, 4, {**args, 'entry_file': str(checkout_entry)}))['isError']
         linked = entry.with_name('linked.html')
         linked.symlink_to(entry)
         assert (await run_turn(client, key, 5, {**args, 'entry_file': str(linked)}))['isError']
@@ -211,9 +232,17 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
         entry.write_text('<script>const settings = {"api_key": "synthetic"};</script>')
         secret = await run_turn(client, key, 8, args)
         assert secret['isError'] and '疑似凭据' in secret['content'][0]['text']
-    assert len(approvals) == len(set(approvals)) == 4
+        entry.write_text('<h1>用户拒绝这版</h1>')
+        denied = await run_turn(client, key, 9, args)
+        assert denied['isError'] and '未获批准' in denied['content'][0]['text']
+        assert await (await client.get('/pub/test-demo/')).text() == '<h1>审批期间改成新版</h1>'
+        context_file = work / 'context/index.html'
+        context_file.parent.mkdir()
+        context_file.write_text('<p>内部上下文</p>')
+        blocked = await run_turn(client, key, 10, {**args, 'entry_file': str(context_file)})
+        assert blocked['isError'] and '会话上下文' in blocked['content'][0]['text']
+    assert len(approvals) == len(set(approvals)) == 5
     assert all(f'{entry} → index.html' in detail for detail in approvals)
-    assert not list(work.iterdir())
 
 
 @pytest.mark.anyio

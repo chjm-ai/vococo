@@ -132,43 +132,47 @@ def test_agy_manual_publish_packaging_denial_does_not_trigger_repository_choice(
 
 
 @pytest.mark.parametrize('entry_name', [
-    '.private/index.html',
-    '.tmp-build/current/index.html',
-    '.tmp-build/current/publish-private/index.html',
-    '.tmp-build/current/publish/.private/index.html',
-    '.tmp-build/current/publish/node_modules/index.html',
+    '.ssh/index.html', '.env.production/index.html', '.git/index.html',
+    '.hidden/credentials/index.html', '.hidden/node_modules/index.html',
 ])
-def test_publish_entry_rejects_private_paths(checkout, monkeypatch, entry_name):
-    from vococo.tools import danger, publishing
+def test_publish_entry_rejects_sensitive_paths(isolated, entry_name):
+    from vococo.tools import publishing
 
-    _, wt = checkout
-    entry = wt / entry_name
+    entry = isolated / entry_name
     entry.parent.mkdir(parents=True)
     entry.write_text('<p>不应该打包</p>')
-    monkeypatch.setattr(danger, 'repository_session_key', lambda: 'web:one')
-    with pytest.raises(ValueError, match='不能从仓库私有路径打包发布'):
-        publishing._read_repository_entry(str(entry))
+    with pytest.raises(ValueError, match='凭据'):
+        publishing._read_publish_entry(str(entry))
 
 
-def test_publish_entry_rejects_checkout_replacement_after_validation(checkout, monkeypatch):
-    from vococo.tools import danger, publishing
+def test_publish_entry_rejects_service_runtime_data(isolated):
+    from vococo import config
+    from vococo.tools import publishing
 
-    _, wt = checkout
-    entry = wt / 'demo.html'
-    entry.write_text('<p>本会话文件</p>')
-    check = gate.is_prepared_write
+    entry = config.DATA_DIR / 'internal.html'
+    entry.parent.mkdir(exist_ok=True)
+    entry.write_text('<p>内部文件</p>')
+    with pytest.raises(ValueError, match='运行数据'):
+        publishing._read_publish_entry(str(entry))
 
-    def replace_directory(*args):
-        assert check(*args)
-        wt.rename(wt.with_name('saved-checkout'))
-        wt.mkdir()
-        entry.write_text('<p>替换文件</p>')
-        return True
 
-    monkeypatch.setattr(gate, 'is_prepared_write', replace_directory)
-    monkeypatch.setattr(danger, 'repository_session_key', lambda: 'web:one')
-    with pytest.raises(ValueError, match='工作树在打包期间发生变化'):
-        publishing._read_repository_entry(str(entry))
+def test_publish_entry_rejects_parent_symlink_swapped_after_validation(isolated, monkeypatch):
+    from vococo.tools import publishing
+
+    parent = isolated / 'release'
+    parent.mkdir()
+    entry = parent / 'demo.html'
+    entry.write_text('<p>普通成果</p>')
+    read = publishing.read_regular
+
+    def replace_directory(*args, **kwargs):
+        saved = parent.rename(parent.with_name('saved-release'))
+        parent.symlink_to(saved, target_is_directory=True)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(publishing, 'read_regular', replace_directory)
+    with pytest.raises(OSError):
+        publishing._read_publish_entry(str(entry))
 
 
 def test_html_edit_uses_existing_document(isolated):

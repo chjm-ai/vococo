@@ -526,7 +526,8 @@ def test_publish_rejects_source_mutation_during_approval(isolated, publish_dirs,
     monkeypatch.setattr(publishing.danger, "require_approval", approve)
     assert "发布未完成" in run(builtin.publish_website, publish_dirs)
     assert not (config.PUBLISHED_DIR / publish_dirs["slug"]).exists()
-    assert not list((config.DATA_DIR / "publish_staging").iterdir())
+    assert not (config.DATA_DIR / "publish_staging").exists()
+    assert not list((config.DATA_DIR / "publish_inputs").iterdir())
 
 
 @pytest.mark.parametrize("name,content", [("credentials.json", '{"value":"secret"}'),

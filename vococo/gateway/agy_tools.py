@@ -410,16 +410,13 @@ def _result(text: str, *, error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": error}
 
 
-def _publish_source_in_workspace(source_dir: str, cwd: str | None) -> bool:
-    if not cwd or not source_dir:
+def _publishes_handoff_context(source: str, cwd: str | None, *, directory: bool) -> bool:
+    if not cwd:
         return False
-    try:
-        workspace, source = Path(cwd).resolve(strict=True), Path(source_dir)
-        relative = source.relative_to(workspace)
-        return (bool(relative.parts) and not any(part.startswith('.') for part in relative.parts)
-                and relative.parts[0] != 'context' and source.resolve(strict=True) == source)
-    except (OSError, ValueError, RuntimeError):
-        return False
+    context = Path(cwd) / 'context'
+    context_key, source_key = Path(str(context).casefold()), Path(source.casefold())
+    return source_key.is_relative_to(context_key) or (
+        directory and context.exists() and context_key.is_relative_to(source_key))
 
 
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
@@ -441,8 +438,10 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         if name == "publish_website":
             if ('entry_file' in args) == ('source_dir' in args):
                 return _result('必须且只能指定 entry_file 或 source_dir。', error=True)
-            if 'source_dir' in args and not _publish_source_in_workspace(args['source_dir'], danger.current_cwd()):
-                return _result('发布打包失败：静态目录须在本轮工作区；工作树里的单文件 Demo 请使用 entry_file。', error=True)
+            directory = 'source_dir' in args
+            source = args['source_dir' if directory else 'entry_file']
+            if _publishes_handoff_context(source, danger.current_cwd(), directory=directory):
+                return _result('发布打包失败：不允许发布会话上下文。', error=True)
     # 外部 schema 只用于展示；正则和远程引用由工具自己的服务器处理，不在网关运行。
     detail = json.dumps(args, ensure_ascii=False, sort_keys=True)
     values = binding.external.values if binding.external else ()

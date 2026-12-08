@@ -139,9 +139,9 @@ def _directory_rules(root: Path, session_key: str):
         yield path, False
 
 
-def _directory_guard(root: Path, session_key: str):
+def _directory_guard(root: Path, session_key: str, extra_rules=()):
     rules: dict[tuple[int, int], Path | None] = {}
-    for path, allowed in _directory_rules(root, session_key):
+    for path, allowed in (*_directory_rules(root, session_key), *extra_rules):
         try:
             info = path.stat()
         except (FileNotFoundError, NotADirectoryError):
@@ -159,6 +159,24 @@ def _directory_guard(root: Path, session_key: str):
             raise ValueError("不允许交付其他会话的私有目录或运行数据文件。")
 
     return check
+
+
+def protected_source_guard(candidate: Path, session_key: str):
+    """公开发布另有快照审批，此处只校验运行目录与会话归属。"""
+    from .. import config
+
+    managed = _managed_root(candidate, session_key)
+    workspace = Path(danger.current_cwd() or '/')
+    roots = tuple(config.AGENT_WORKSPACES_DIR.resolve() / name for name in ('agy-handoff', 'agy-native'))
+    extra = []
+    for root in roots:
+        owns_workspace = workspace.parent == root and candidate.is_relative_to(workspace)
+        if _inside_protected(candidate, root) and not owns_workspace:
+            raise ValueError('不允许发布其他会话的私有工作目录。')
+        extra.append((root, owns_workspace))
+        if owns_workspace:
+            extra.extend((workspace / name, False) for name in ('context', '.agents', '.antigravity', '.claude'))
+    return _directory_guard(managed if managed is not None else candidate.parent, session_key, extra)
 
 
 def _read_source(root: Path, parts: tuple[str, ...], session_key: str) -> bytes:

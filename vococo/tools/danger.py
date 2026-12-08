@@ -1116,6 +1116,12 @@ def _known_secret_values() -> list[str]:
     return [v for v in vals if v and len(v) >= 8]
 
 
+def known_secret_bytes() -> tuple[bytes, ...]:
+    """一次取得静态文件扫描所需的凭据字节，不逐文件读取设置。"""
+    return tuple(value.encode(encoding) for value in _known_secret_values()
+                 for encoding in ('utf-8', 'utf-16-le', 'utf-16-be'))
+
+
 def redact_secrets(text: str, *, preserve_lines: bool = False) -> str:
     """回复文本发出前打码；文件审计保留换行数，引用行号仍对应原件。"""
     if not text:
