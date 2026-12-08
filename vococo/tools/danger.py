@@ -1784,6 +1784,26 @@ def _lark_policy_source_allowed(key: str, *sources: dict) -> bool:
                 and not any(_is_group_session(session) for session in [key, *(s.get("session") or "" for s in sources)]))
 
 
+async def _approve_continuation(reason: str, detail: str, tool: str, operation_key, done) -> bool:
+    from ..gateway import clarify
+    from ..gateway.core import Choice
+
+    ctx = clarify.current()
+    if not ctx or ctx.turn_id is None or _is_group_session(ctx.session_key):
+        return done("scoped_no_approval", False)
+    choices = [_OPT_ONCE, _OPT_DENY]
+    prompt = f"⚠️ 跨会话续接需要单次批准:{reason}\n{detail}"
+    notice = _notice(prompt, reason, detail, tool, None, operation_key)
+    p = clarify.register(ctx.session_key, choices, notice=notice)
+    try:
+        await ctx.adapter.present_choice(ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices)))
+    except Exception:
+        clarify.abandon(p.clarify_id)
+        return done("error", False)
+    answer = await clarify.wait(p.clarify_id, config.CLARIFY_TIMEOUT)
+    return done("approved_once", True) if answer == _OPT_ONCE else done("timeout" if answer is None else "denied", False)
+
+
 async def _approve(
     reason: str,
     detail: str,
@@ -1811,6 +1831,15 @@ async def _approve(
         _audit(tool, "escalate", reason, detail, decision)
         return ok
 
+    from ..memory import session_store
+
+    key = _current_session_key()
+    try:
+        scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
+    except Exception:
+        return done("remote_check_error", False)
+    if scoped:
+        return await _approve_continuation(reason, detail, tool, operation_key, done)
     source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
     if source_decision is not None:
         return source_decision

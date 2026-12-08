@@ -105,8 +105,8 @@ async def spawn_cli(args, cwd, stdin):
         raise
 
 
-async def _prepare_handoff(prepare, *args):
-    operation = asyncio.create_task(asyncio.to_thread(prepare, *args))
+async def _prepare_handoff(prepare, *args, **kwargs):
+    operation = asyncio.create_task(asyncio.to_thread(prepare, *args, **kwargs))
     try:
         return await asyncio.shield(operation)
     except asyncio.CancelledError:
@@ -806,6 +806,16 @@ class _MissingNativeWorkspace(ValueError):
     pass
 
 
+def continuation_binding(key: str) -> dict | None:
+    from ..memory import session_store
+
+    bound = session_store.agy_native_session(key)
+    if (bound and bound.get("acp") is True and _valid_native_id(bound.get("id"))
+            and bound.get("segment") == session_store.engine_context(key).get("segment")):
+        return bound
+    return None
+
+
 def _native_workspace(bound):
     from .. import config
 
@@ -952,7 +962,7 @@ _NATIVE_RESTRICTIONS = {**_NATIVE_GATED, "read_file": ("read_file", "Read"),
                         "read_url": ("read_url", "WebFetch"), "execute_url": ("execute_url", "WebFetch")}
 
 
-def _native_policy(denied, brain_tools=()):
+def _native_policy(denied, brain_tools=(), *, scoped=False):
     from .agy_tools import _matches_denied, brain_denied
 
     denied_native = {name for name, (rule, sdk) in _NATIVE_RESTRICTIONS.items()
@@ -964,7 +974,12 @@ def _native_policy(denied, brain_tools=()):
     deny_rules.update(f"mcp(vococo-local/{tool})" for tool in brain_blocked)
     if deny_rules:
         permissions["deny"] = sorted(deny_rules)
-    ask_rules = {f"{rule}(*)" for rule, _ in _NATIVE_GATED.values()} - deny_rules
+    guarded = _NATIVE_RESTRICTIONS if scoped else _NATIVE_GATED
+    ask_rules = {f"{rule}(*)" for rule, _ in guarded.values()}
+    if scoped:
+        settings["allowNonWorkspaceAccess"] = False
+        settings["toolPermission"] = "strict"
+        ask_rules.add("mcp(*)")
     permissions["ask"] = sorted((set(permissions["ask"]) | ask_rules) - deny_rules)
     return json.dumps(settings), denied_native | {"schedule"}, brain_blocked
 
@@ -996,6 +1011,8 @@ async def _approve_native_tool(name, call, cwd, key):
 
 
 def _dispatch_receipt_text(task: dict) -> str:
+    if task.get("status") in {"settled", "unknown"}:
+        return f"目标会话 `{task['id']}` 的原续接回执：{task['message']} 没有重复投递。"
     status = {"queued": "排队中", "running": "进行中", "done": "已完成", "failed": "失败", "cancelled": "已取消"}
     info = f"（{status[task['status']]}，执行模型：`{task['model']}`）"
     if task.get("returns_here"):
@@ -1003,16 +1020,20 @@ def _dispatch_receipt_text(task: dict) -> str:
     return f"指令已入队{info}。请到目标会话 `{task['id']}` 查看进度和结果。"
 
 
-async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal: str = "", *, images=None, files=()):
+async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal: str = "", *,
+                        images=None, files=(), source_scope=None):
     from ..core import engine_replay, model_preferences
     from ..core.agent import (
         AgentReply, ContextUsage, Done, TextDelta, ThinkingDelta, ToolFinished, ToolInput, ToolStarted,
     )
     from ..core.prompt import LOW_INTERRUPTION_GUIDANCE, load_reply_preferences
     from ..memory import agents, session_store
-    from ..tools import danger, repository_gate
+    from ..tools import danger, repository_gate, sessions
     from . import agy_acp, agy_handoff, agy_repository, agy_tools
 
+    scoped = source_scope is not None
+    if scoped and not refusal and (_APPROVAL_SECRET.search(prompt) or _AUTH_HEADER.search(prompt)):
+        refusal = "续接内容可能包含凭据，本轮未发送。"
     chunks = []
     has_tool_results = has_tool_started = False
     has_successful_tool = False
@@ -1035,6 +1056,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             if hit is None:
                 raise UpstreamError("agy_unknown_native_model")
             entry_id, entry, suffix = hit
+            if scoped and (entry_id != model or not sessions.agy_delivery_matches(key, source_scope)):
+                raise UpstreamError("agy_session_mismatch")
             base, default_effort = entry["base"], entry["default_effort"]
             saved = model_preferences.for_model(key, entry_id)
             effort = saved.get("effort") or suffix or default_effort
@@ -1055,24 +1078,28 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 try:
                     cwd = _native_workspace(bound)
                 except _MissingNativeWorkspace:
-                    if not replay:
+                    if scoped or not replay:
                         raise
                     bound, recovered = None, True
+            scope_options = {"scoped_skills": (source_scope.get("capabilities") or {}).get("skills", [])} if scoped else {}
             if bound:
-                meta = await _prepare_handoff(agy_handoff.prepare_into, Path(cwd), key)
+                meta = await _prepare_handoff(agy_handoff.prepare_into, Path(cwd), key, **scope_options)
             else:
-                prepared = await asyncio.to_thread(agy_handoff.prepare, key)
+                prepared = await asyncio.to_thread(agy_handoff.prepare, key, **scope_options)
                 cwd, meta = prepared["workspace"], prepared
             if same_segment and same_segment.get("agent_id") and same_segment["agent_id"] != meta["agent_id"]:
                 raise UpstreamError("agy_session_mismatch")
-            receipt = agy_tools.DispatchReceipt()
-            brain_server = await stack.enter_async_context(agy_tools.mount(key, turn_id, cwd, dispatch=receipt))
+            receipt = agy_tools.DispatchReceipt(skills=tuple(meta.get("native_skills", ())))
+            brain_server = None if scoped else await stack.enter_async_context(
+                agy_tools.mount(key, turn_id, cwd, dispatch=receipt))
             brain_tools = (*VOCOCO_MCP_READ, *VOCOCO_MCP_WRITE)
             denied = set(agents.runtime_for_session(key).get("disallowed_tools") or ())
-            native_settings, denied_native, brain_blocked = _native_policy(denied, brain_tools)
+            if scoped:
+                denied.update(source_scope.get("denied", ()))
+            native_settings, denied_native, brain_blocked = _native_policy(denied, brain_tools, scoped=scoped)
             external = []
             prepared_external = []
-            selected = meta.get("unmapped_vococo_mcp", ())
+            selected = () if scoped else meta.get("unmapped_vococo_mcp", ())
             discovery = dict.fromkeys(selected, "not_eligible")
             for candidate in agy_tools.external_servers(selected, denied):
                 discovery[candidate.name] = "unavailable"
@@ -1090,11 +1117,14 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 reported = agy_handoff.record_external_mcp(Path(cwd), meta, discovery)
                 log.info("AGY 外部 MCP 发现结果: turn_id=%s status=%s", turn_id, reported)
             extra_servers = [brain_server, *external] if brain_server else external.copy()
+            mount_options = {"source_scope": source_scope} if scoped else {}
             builtin_server = await stack.enter_async_context(
-                agy_tools.mount(key, turn_id, cwd, repository_setup=repository_setup))
+                agy_tools.mount(key, turn_id, cwd, repository_setup=repository_setup, **mount_options))
             if builtin_server:
                 extra_servers.append(builtin_server)
             allowed_tools = agy_acp._tool_names(agy_tools.BRAIN_NAME, set(brain_tools) - brain_blocked) if brain_server else set()
+            if scoped and builtin_server:
+                allowed_tools |= agy_acp._tool_names(agy_tools.NAME, agy_tools.scoped_builtins(denied))
             dispatch_tools = ("vococo_create_task", "vococo_continue_task")
             dispatch_names = agy_acp._tool_names(agy_tools.BRAIN_NAME, dispatch_tools) | set(dispatch_tools)
             denied_tools = set()
@@ -1128,6 +1158,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             if is_write:
                                 failed_writes.add(write_target(path, tid))
                     return decision
+                if scoped and (not isinstance(name, str) or name not in _NATIVE_RESTRICTIONS):
+                    denied_tools.add(name if isinstance(name, str) else "unknown")
+                    return "deny"  # 只读上下文与已挂载的内置白名单由 ACP 单独核验。
                 # 未在本轮挂载/允许的同名工具不能退回到共享 MCP。
                 if isinstance(name, str) and any(tool in name.lower() for tool in brain_tools):
                     denied_tools.add(name)
@@ -1152,13 +1185,17 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                           "更新已有仓库的单文件 Demo 时复用当前会话已知的工作树，把完整 HTML 路径传为 `entry_file`，不复制到临时目录、不重复问仓库。"
                           "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
                           "以工具实际清单及审批回执为准。" if builtin_server else "")
+            if scoped:
+                tools_note = "\n本轮保留目标会话原有历史，仅按实际工具名单执行；不接力派单、不发布、不调用外部 MCP。"
             if builtin_server and not agy_tools._denied("prepare_repository", denied):
                 tools_note += await asyncio.to_thread(agy_repository.prompt_for_session, key)
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"
                                "已挂载的工具按实际清单调用；已配置但启动或发现失败的不应解释为没有配置。")
-            turn_prompt = (f"{_ACP_NOTE}{tools_note}\n\n{LOW_INTERRUPTION_GUIDANCE}"
-                           f"{style_note}{handoff_note}{attachment_note}\n\n用户消息：\n{prompt}")
+            origin_note = "受控跨会话续接" if scoped else "用户消息"
+            policy_note = "此轮由 vococo 转交，不是真人在目标会话新发的消息或审批答复。" if scoped else _ACP_NOTE
+            turn_prompt = (f"{policy_note}{tools_note}\n\n{LOW_INTERRUPTION_GUIDANCE}"
+                           f"{style_note}{handoff_note}{attachment_note}\n\n{origin_note}：\n{prompt}")
             attachment_options = {"image_blocks": image_blocks} if image_blocks else {}
 
             context_usage = (0, 0)
@@ -1169,12 +1206,17 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                     native["segment"] = segment
                 return session_store.save_agy_native_session(key, entry_id, turn_id, native, previous=saved_bound)
 
+            acl_options = {}
+            if scoped:
+                checkouts = () if "read_file" in denied_native else await asyncio.to_thread(agy_repository.scoped_checkouts, key)
+                acl_options = {"scoped": True, "workspace_dirs": checkouts}
+
             async def consume_once(sid, replay_options):
                 nonlocal session_id, has_tool_results, has_tool_started, has_successful_tool, context_usage, agy_usage
                 context_usage = (0, 0)
                 async with aclosing(agy_acp.stream_turn(
                         cwd, NATIVE_TURN_TIMEOUT, base, turn_prompt, effort=effort, session_id=sid,
-                        **attachment_options, **replay_options,
+                        **attachment_options, **replay_options, **acl_options,
                         extra_servers=extra_servers, allowed_tools=allowed_tools, approve=approve, settings=native_settings,
                         max_timeout=NATIVE_MAX_TIMEOUT, progress_window=NATIVE_PROGRESS_WINDOW,
                         started_at=started_at, turn_id=turn_id, dispatch_accepted=receipt.accepted)) as events:
@@ -1243,6 +1285,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             raise
                         await asyncio.sleep(0.3)
 
+            if scoped and (not enabled() or not sessions.agy_delivery_matches(key, source_scope)):
+                raise UpstreamError("agy_session_mismatch")
             try:
                 async for delta in consume(bound["id"] if bound else None):
                     yield delta
@@ -1250,7 +1294,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 if receipt.task:
                     pass  # 可信派单回执已经落库；原生流关闭或逾时不能把它改成失败。
                 # 旧文本会话保留兼容；完整回放段若无法载入，可从本机历史重建。
-                elif (bound and (replay or not bound.get("acp")) and session_id is None
+                elif (not scoped and bound and (replay or not bound.get("acp")) and session_id is None
                       and exc.code == "agy_session_mismatch"):
                     recovered = True
                     async for delta in consume(None):

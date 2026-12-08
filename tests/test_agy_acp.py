@@ -378,7 +378,8 @@ async def test_extra_mcp_write_tool_uses_approval_callback(tmp_path, monkeypatch
 
 
 @pytest.mark.anyio
-async def test_denied_write_tool_does_not_abort_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize('scoped', [False, True])
+async def test_denied_write_tool_does_not_abort_turn(tmp_path, monkeypatch, scoped):
     sid = '3596d05e-5d0e-47a7-b5a8-77aee32011d2'
     workspace = tmp_path / 'workspace'
     (workspace / '.agents').mkdir(parents=True)
@@ -388,12 +389,18 @@ async def test_denied_write_tool_does_not_abort_turn(tmp_path, monkeypatch):
         {'jsonrpc': '2.0', 'id': 1, 'result': {}},
         {'jsonrpc': '2.0', 'id': 2, 'result': {'sessionId': sid}},
         {'jsonrpc': '2.0', 'id': 3, 'result': {}},
-        permission(0, 'mcp_vococo-local_vococo_create_task', sid),
-        update('已取消派发', sid),
+        permission(0, 'run_command' if scoped else 'mcp_vococo-local_vococo_create_task', sid),
+        update('操作未执行', sid),
         {'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'end_turn'}},
     ])
 
-    async def spawn(*args, **kwargs):
+    async def spawn(args, *other):
+        assert ('--sandbox' in args) is scoped
+        assert ('--add-dir' in args) is scoped
+        if scoped:
+            assert args[args.index('--add-dir') + 1] == str(tmp_path / 'prepared')
+        options = json.loads(args[args.index('--settings') + 1])
+        assert (options['toolPermission'] == 'strict') is scoped
         return proc
 
     async def terminate(_proc):
@@ -405,10 +412,15 @@ async def test_denied_write_tool_does_not_abort_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_acp.agy_trial, 'spawn_cli', spawn)
     monkeypatch.setattr(agy_acp.agy_trial, 'terminate', terminate)
     monkeypatch.setattr(agy_acp.agy_trial, 'cli_binary', lambda: Path('/bin/true'))
-    events = await collect(agy_acp.stream_turn(workspace, 10, 'gemini-x', '派发任务', session_id=sid,
-                                               approve=approve))
-    assert ('delta', '已取消派发') in events
-    replies = [item['result']['outcome'] for item in requests(proc) if 'result' in item and item.get('id') == 0]
+    settings, *_ = agy_trial._native_policy([], scoped=scoped)
+    events = await collect(agy_acp.stream_turn(workspace, 10, 'gemini-x', '继续处理', session_id=sid,
+                                               approve=approve, settings=settings, scoped=scoped,
+                                               workspace_dirs=(str(tmp_path / 'prepared'),)))
+    assert ('delta', '操作未执行') in events
+    sent = requests(proc)
+    assert any(item.get('method') == 'session/load' and item['params']['sessionId'] == sid for item in sent)
+    assert not any(item.get('method') == 'session/new' for item in sent)
+    replies = [item['result']['outcome'] for item in sent if 'result' in item and item.get('id') == 0]
     assert replies == [{'outcome': 'selected', 'optionId': 'r'}]
 
 

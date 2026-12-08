@@ -193,6 +193,33 @@ def test_scoped_continuation_cannot_schedule_an_unscoped_restart_or_decision(res
     anyio.run(scenario)
 
 
+def test_live_cross_session_approval_requires_fresh_single_turn_answer(resumed):
+    from vococo.memory import session_store
+
+    async def scenario():
+        key, reason = "web:scoped-live", "外部写"
+        danger.grant_round(key, reason)
+        danger.grant_once(key, reason)
+        turn = session_store.start_turn(key, "跨会话指令", source_access={"cross_session_delivery": True})
+
+        class Adapter:
+            async def present_choice(self, chat_id, choice):
+                assert len(choice.options) == 2 and "允许一次" in choice.options[0][1]
+                _, cid, index = choice.options[1][0].split()
+                assert clarify.resolve_button(cid, index) is not None
+
+        ctx = clarify.set_current(key, Adapter(), key)
+        token = clarify.bind_turn(key, turn, model="fake")
+        try:
+            assert not await danger.require_approval(reason, "单次操作")
+            assert danger._take_one_shot(key, danger._category(reason))  # 旧许可未被消费
+        finally:
+            clarify.unbind_turn(key, turn, token)
+            clarify.reset_current(ctx)
+
+    anyio.run(scenario)
+
+
 def test_late_cross_session_approval_does_not_start_unscoped_turn(resumed):
     from vococo.memory import session_store
 

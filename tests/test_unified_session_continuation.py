@@ -95,7 +95,7 @@ async def send(env, key, instruction="继续核对原始结果"):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("model", ["agy-native:test", "agy-trial:test", "codex-native:gpt-6-luna"])
+@pytest.mark.parametrize("model", ["agy-trial:test", "codex-native:gpt-6-luna"])
 async def test_native_target_rejected_before_queue(env, model):
     key = config.new_session_key()
     session_store.bind_session(key, agent_id=env.owner["id"])
@@ -103,6 +103,67 @@ async def test_native_target_rejected_before_queue(env, model):
     session_store.set_chosen_model(key, model, handoff="fresh")
     result = await send(env, key)
     assert "网页手动发送" in result["error"] and env.adapter._inbox.empty()
+
+
+@pytest.mark.anyio
+async def test_native_continuation_requires_an_existing_acp_binding(env, monkeypatch):
+    from vococo.gateway import agy_trial
+
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id=env.owner["id"])
+    session_store.set_chosen_model(key, "agy-native:gemini-4-neon", handoff="fresh")
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    result = await send(env, key)
+    assert "没有可恢复" in result["error"] and env.adapter._inbox.empty()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("switch_after_queue", [False, True])
+async def test_queued_native_continuation_uses_only_bound_acp_session(env, monkeypatch, switch_after_queue):
+    from vococo.gateway import agy_acp, agy_handoff, agy_trial, settings_store
+
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id=env.owner["id"])
+    chosen = "agy-native:gemini-4-neon"
+    session_store.set_chosen_model(key, chosen, handoff="fresh")
+    original_turn = session_store.start_turn(key, "原问题")
+    workspace = agy_handoff.prepare(key)["workspace"]
+    bound = {"id": "aabbccdd-1111-4444-8888-111122223333", "cwd": workspace, "agent_id": env.owner["id"], "acp": True,
+             "segment": session_store.engine_context(key).get("segment")}
+    assert session_store.save_agy_native_session(key, chosen, original_turn, bound, previous=None)
+    session_store.finish_turn(original_turn, "原回复")
+    spec = {"models": {chosen: {"base": "gemini-4-neon", "efforts": ["high"], "default_effort": "high"}}}
+    monkeypatch.setattr(agy_trial, "native_spec", AsyncMock(return_value=spec))
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    seen = []
+
+    async def acp(cwd, timeout, model, prompt, **options):
+        assert cwd == workspace and options["session_id"] == bound["id"]
+        assert "受控跨会话续接" in prompt and "继续核对原始结果" in prompt
+        assert [server["name"] for server in options["extra_servers"]] == ["vococo-web"]
+        settings = json.loads(options["settings"])
+        assert options["scoped"] and settings["toolPermission"] == "strict"
+        assert not settings["allowNonWorkspaceAccess"]
+        assert await options["approve"]("unmounted", {}) == "deny"
+        seen.append(model)
+        yield "session", bound["id"]
+        yield "delta", "原生续接完成"
+        yield "done", None
+
+    monkeypatch.setattr(agy_acp, "stream_turn", acp)
+    assert (await send(env, key))["status"] == "queued"
+    if switch_after_queue:
+        session_store.set_chosen_model(key, "fake-model", handoff="fresh")
+    await env.runner._dispatch(env.adapter, env.adapter._inbox.get_nowait())
+    if switch_after_queue:
+        assert not seen and not env.calls
+        assert "上下文已变化" in session_store.load_recent(env.source)[-1].assistant
+        return
+    assert seen == ["gemini-4-neon"] and not env.calls
+    assert session_store.load_recent(key)[-1].assistant == "原生续接完成"
+    assert session_store.agy_native_session(key)["id"] == bound["id"]
+    assert "目标已生成回复" in session_store.load_recent(env.source)[-1].assistant
 
 
 @pytest.mark.anyio

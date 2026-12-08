@@ -569,8 +569,10 @@ def _turn_failure_code(exc, deadline):
 async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session_id=None,
                       extra_servers=(), allowed_tools=(), approve=None, max_timeout=None,
                       progress_window=0, started_at=None, turn_id=None, image_blocks=(), replay_blocks=(),
-                      settings=None, dispatch_accepted=None):
+                      settings=None, dispatch_accepted=None, scoped=False, workspace_dirs=()):
     """原生 ACP 一轮；所有尝试共享同一个起点和硬上限。"""
+    if scoped and not agy_trial._valid_native_id(session_id):
+        raise AcpError('agy_session_mismatch')  # 受控续接不得退回 session/new。
     loop = asyncio.get_running_loop()
     start = loop.time() if started_at is None else started_at
     soft_end, hard_end = start + timeout, start + max(timeout, max_timeout or timeout)
@@ -583,9 +585,11 @@ async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session
         servers = _mcp_servers(workspace / '.agents/mcp_config.json')
         allowed = {name for s in servers for name in _tool_names(s['name'], _CONTEXT_TOOLS)}
         trace.enter('spawn')
+        scope_args = [item for path in workspace_dirs for item in ('--add-dir', path)] if scoped else []
         async with deadline:
             proc = await agy_trial.spawn_cli(
                 (str(agy_trial.cli_binary()), '--mode', 'accept-edits',
+                 *(('--sandbox', *scope_args) if scoped else ()),
                  '--settings', settings or agy_trial.SETTINGS_ACP, 'acp', '--stdio'),
                 workspace, asyncio.subprocess.PIPE)
             client = _Client(proc, allowed.union(allowed_tools or ()), approve=approve, trace=trace)

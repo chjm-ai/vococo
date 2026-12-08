@@ -283,8 +283,9 @@ async def test_recovery_backfills_terminal_without_reviving_deleted_chat(dispatc
 
 
 @pytest.mark.anyio
-async def test_web_history_continuation_inherits_source_restrictions(dispatch_env, monkeypatch):
-    from vococo.gateway import web_bridge
+@pytest.mark.parametrize("to_native", [False, True])
+async def test_web_history_continuation_inherits_source_restrictions(dispatch_env, monkeypatch, to_native):
+    from vococo.gateway import agy_trial, web_bridge
     from vococo.tools import sessions
 
     source = "session:restricted-source"
@@ -295,14 +296,23 @@ async def test_web_history_continuation_inherits_source_restrictions(dispatch_en
     session_store.bind_session(source, agent_id="abcdef1234")
     session_store.bind_session(target, agent_id="123456abcd")
     session_store.append(target, "旧问题", "已有结果")
+    if to_native:
+        session_store.set_chosen_model(target, MODEL, handoff="fresh")
+        turn = session_store.start_turn(target, "选定原生模型")
+        bound = {"id": "aabbccdd-1111-4444-8888-111122223333", "acp": True,
+                 "segment": session_store.engine_context(target).get("segment")}
+        assert session_store.save_agy_native_session(target, MODEL, turn, bound, previous=None)
+        session_store.finish_turn(turn, "原生已就绪")
+        monkeypatch.setattr(agy_trial, "enabled", lambda: True)
     accepted = []
     monkeypatch.setattr(sessions, "_queued", {})
     monkeypatch.setattr(web_bridge, "_busy_fn", None)
     monkeypatch.setattr(web_bridge, "_inject_key_fn", lambda key, text, **kw: accepted.append(kw["source_access"]))
     result = await brain_routes.call_web_tool("continue_task", {
         "id": target, "instruction": "继续整理", "idempotency_key": "history-resume",
-    }, source)
+    }, source, skills=("pdf",))
     assert result["continuation"] == "accepted" and not result["returns_here"]
     access, = accepted
     assert access["session"] == source and {"Bash", "WebFetch"} <= set(access["denied"])
-    assert access["capabilities"] == {"skills": [], "mcp": []}
+    assert access["capabilities"] == {"skills": ["pdf"] if to_native else [], "mcp": []}
+    assert (access.get("agy_continuation", {}).get("model") == MODEL) is to_native

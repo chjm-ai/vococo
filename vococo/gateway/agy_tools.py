@@ -39,6 +39,7 @@ _APPROVE = (
     "generate_image", "collect_library_item", "rename_workbench_project", "move_workbench_task",
     "update_workbench_task", "delete_workbench_task",
 )
+_SCOPED_BUILTINS = frozenset({"prepare_repository", "send_image", "send_file"})
 _OTHER = (
     "send_image", "send_file", "send_video", "show_html", "publish_website", "prepare_repository",
     "create_workbench_project", "create_workbench_task", "archive_workbench_project",
@@ -64,6 +65,12 @@ def _denied(name: str, denied: set[str]) -> bool:
                             "mcp__vococo", f"mcp__{NAME}"), denied)
 
 
+def scoped_builtins(denied) -> set[str]:
+    read_denied = _matches_denied(("Read", "read_file"), denied)
+    return {name for name in _SCOPED_BUILTINS if not _denied(name, denied)
+            and (not read_denied or name == "prepare_repository")}
+
+
 def brain_denied(name: str, denied) -> bool:
     from .agy_trial import VOCOCO_MCP_WRITE
 
@@ -77,18 +84,21 @@ class DispatchReceipt:
     task: dict | None = None
     denied_note: str = ""
     creation_blocked: bool = False
+    skills: tuple[str, ...] = ()
 
     def accept(self, task: dict) -> None:
         self.task = task
         self.accepted.set()
 
 
-async def _brain_tools(session_key: str, denied) -> dict:
+async def _brain_tools(session_key: str, denied, skills=()) -> dict:
     from . import brain_mcp, brain_routes
 
     async def call(operation, data):
         try:
-            return await brain_routes.call_web_tool(operation, {k: v for k, v in data.items() if v is not None}, session_key)
+            options = {"skills": skills} if skills else {}
+            return await brain_routes.call_web_tool(
+                operation, {k: v for k, v in data.items() if v is not None}, session_key, **options)
         except web.HTTPException as exc:
             raise brain_mcp.BridgeError(json.loads(exc.text)["error"]) from None
 
@@ -230,7 +240,7 @@ _bindings: dict[str, _Binding] = {}
 @asynccontextmanager
 async def mount(session_key: str, turn_id: int, workspace: str, *, external: _External | None = None,
                 discovery: dict[str, str] | None = None, dispatch: DispatchReceipt | None = None,
-                repository_setup: agy_repository.Setup | None = None):
+                repository_setup: agy_repository.Setup | None = None, source_scope: dict | None = None):
     from ..memory import agents
     from ..tools import danger
     from .settings_store import vococo_enabled
@@ -241,13 +251,20 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
         yield None
         return
     denied = set(agents.runtime_for_session(session_key).get("disallowed_tools") or ())
+    if source_scope is not None:
+        if external or dispatch is not None:
+            yield None  # 受控续接不能接力派单，亦不挂共享外部 MCP。
+            return
+        denied.update(source_scope.get("denied", ()))
     server_name = external.name if external else BRAIN_NAME if dispatch is not None else NAME
     if external:
         tools = await _external_tools(external, discovery=discovery) if external_is_enabled(session_key, external) else {}
     elif vococo_enabled() and dispatch is not None:
-        tools = await _brain_tools(session_key, denied)
+        tools = await _brain_tools(session_key, denied, dispatch.skills)
     elif vococo_enabled():
-        tools = {name: tool for name, tool in _registry().items() if not _denied(name, denied)}
+        allowed = scoped_builtins(denied) if source_scope is not None else None
+        tools = {name: tool for name, tool in _registry().items()
+                 if (allowed is None or name in allowed) and not _denied(name, denied)}
     else:
         tools = {}
     if not tools:

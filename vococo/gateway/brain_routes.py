@@ -20,6 +20,7 @@ from ..tools import danger
 
 _request_agent_id: ContextVar[str | None] = ContextVar("brain_request_agent_id", default=None)
 _web_dispatch_source: ContextVar[str | None] = ContextVar("brain_web_dispatch_source", default=None)
+_web_dispatch_skills: ContextVar[tuple[str, ...]] = ContextVar("brain_web_dispatch_skills", default=())
 
 
 def bridge_agent_id() -> str:
@@ -520,6 +521,8 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
     from . import settings_store, web_bridge
 
     session_key, agent_id = _history_target(data, target)
+    if _web_dispatch_source.get() == session_key:
+        _reject(409, "不能续接当前会话自身，请直接在当前会话继续。")
     task = tasks.task_for_session(session_key)
     if task and tasks.is_agy_web_dispatch(task):
         _owned_task(task["id"])  # 不能用完整会话 key 绕过网页任务归属校验。
@@ -542,10 +545,16 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
             if not sessions.is_queued_instruction(session_key, text):
                 return {**result, "status": "unknown", "message": "未确认执行结果，请核对原会话，不要重发。"}
             return result
-        if current.startswith("codex-native:") or (model and current.startswith("agy-native:")):
-            _reject(409, "目标会话是原生通道，不能自动续接；请在网页手动发送或确认模型交接。")
-        if error := sessions.native_delivery_error(session_key, model):
-            _reject(409, error)
+        if current.startswith("codex-native:") or (model and current.startswith("agy-native:") and model != current):
+            _reject(409, "不能通过续接变更原生通道，请在网页确认模型交接。")
+        web_source = _web_dispatch_source.get()
+        access = _access(agent, connection, web_source=web_source)
+        native_skills = _web_dispatch_skills.get() if web_source and current.startswith("agy-native:") else ()
+        access["capabilities"] = {"skills": list(native_skills), "mcp": []}
+        try:
+            access = sessions.delivery_access(session_key, access, model, allow_agy_native=bool(web_source))
+        except ValueError as exc:
+            _reject(409, str(exc))
         _claim_history_delivery(conn, session_key, agent_id, key, digest, instruction, text)
     if model:
         session_store.set_chosen_model(session_key, model)
@@ -553,8 +562,6 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
             sessions.release_queue_slot(session_key, text)
             _reject(409, "该会话未能切换到指定模型，本次未发送")
     # 先持久化 pending；投递或最终落库结果不确定时拒绝重放，不能重复执行。
-    access = _access(agent, connection, web_source=_web_dispatch_source.get())
-    access["capabilities"] = {"skills": [], "mcp": []}
     try:
         web_bridge.deliver(session_key, text, source_access=access)
     except BaseException:
@@ -887,11 +894,12 @@ async def _run(operation: str, data: dict, agent: dict, connection: str = "") ->
     return _HANDLERS[operation](data, agent, connection)
 
 
-async def call_web_tool(operation: str, data: dict, session_key: str) -> dict:
+async def call_web_tool(operation: str, data: dict, session_key: str, *, skills: tuple[str, ...] = ()) -> dict:
     """只供已绑定网页轮次的本机 MCP 使用；外部 HTTP 不接收来源会话。"""
     agent = _agent()
     agent_token = _request_agent_id.set(agent["id"])
     source_token = _web_dispatch_source.set(session_key)
+    skills_token = _web_dispatch_skills.set(skills)
     try:
         result = await _run(operation, data, agent)
         if operation in {"create_task", "continue_task"}:
@@ -900,6 +908,7 @@ async def call_web_tool(operation: str, data: dict, session_key: str) -> dict:
                                           and task["source_session_key"] == session_key)
         return result
     finally:
+        _web_dispatch_skills.reset(skills_token)
         _web_dispatch_source.reset(source_token)
         _request_agent_id.reset(agent_token)
 

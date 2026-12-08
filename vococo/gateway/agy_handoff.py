@@ -230,7 +230,7 @@ def _memory_docs(runtime):
     return docs
 
 
-def _context(key, draft_owner=None):
+def _context(key, draft_owner=None, scoped_skills=None):
     from .. import config
     from ..memory import agents, session_store
     from . import settings_store
@@ -249,8 +249,12 @@ def _context(key, draft_owner=None):
         skill_names = settings_store.effective_skills(str(source), is_explicit_project=bool(owner['workdir']))
     if not isinstance(skill_names, list):
         skill_names = [item['name'] for item in settings_store.list_skills() if item['enabled']]
-    mcp_names = set(runtime['mcp'] or ()) | set(session_store.get_external_mcp_names(key))
-    mcp_names = sorted(settings_store.effective_external_mcp(mcp_names))
+    if scoped_skills is not None:
+        skill_names = [name for name in skill_names if name in scoped_skills]
+        mcp_names = []  # 原生受控续接暂不装载外部 MCP。
+    else:
+        requested = set(runtime['mcp'] or ()) | set(session_store.get_external_mcp_names(key))
+        mcp_names = sorted(settings_store.effective_external_mcp(requested))
     docs, shared, unavailable = _portable_skills(skill_names)
     memory = _memory_docs(runtime)
     docs.update(memory)
@@ -301,7 +305,7 @@ def _cli_settings(server_name):
     return settings
 
 
-def prepare(key: str, *, draft_owner: dict | None = None):
+def prepare(key: str, *, draft_owner: dict | None = None, scoped_skills=None):
     from .. import config
 
     root = config.AGENT_WORKSPACES_DIR.resolve() / 'agy-handoff'
@@ -313,7 +317,8 @@ def prepare(key: str, *, draft_owner: dict | None = None):
         raise ValueError('交接目录权限必须仅属于当前用户')
     workspace = Path(mkdtemp(prefix='session-', dir=root))
     try:
-        meta = prepare_into(workspace, key, draft_owner=draft_owner)
+        options = {"scoped_skills": scoped_skills} if scoped_skills is not None else {}
+        meta = prepare_into(workspace, key, draft_owner=draft_owner, **options)
     except Exception:
         # 准备失败时不留下空快照目录；只删刚创建且仍为空的那一层。
         with suppress(OSError):
@@ -362,12 +367,13 @@ def _write_skills(workspace: Path, files: dict[str, _SkillFile]):
         os.close(agents_fd)
 
 
-def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None):
+def prepare_into(workspace: Path, key: str, *, draft_owner: dict | None = None, scoped_skills=None):
     """把当前 Agent 的规则、技能、记忆索引和只读 MCP 写进既有工作区。
 
     网页 ACP 会话每轮都调用它，让技能/记忆索引跟随 vococo 最新配置；
     只写 vococo 自己的交接目录，不读会话正文、不改原项目。"""
-    owner, source, docs, meta = _context(key, draft_owner)
+    scope = {"scoped_skills": scoped_skills} if scoped_skills is not None else {}
+    owner, source, docs, meta = _context(key, draft_owner, **scope)
     workspace = Path(workspace)
     if (workspace.is_symlink() or not workspace.is_dir()
             or workspace.resolve().is_relative_to(Path(source).resolve())
