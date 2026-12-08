@@ -131,6 +131,25 @@ def test_agy_manual_publish_packaging_denial_does_not_trigger_repository_choice(
     assert not gate.is_setup_denial(reason)
 
 
+@pytest.mark.parametrize('entry_name', [
+    '.private/index.html',
+    '.tmp-build/current/index.html',
+    '.tmp-build/current/publish-private/index.html',
+    '.tmp-build/current/publish/.private/index.html',
+    '.tmp-build/current/publish/node_modules/index.html',
+])
+def test_publish_entry_rejects_private_paths(checkout, monkeypatch, entry_name):
+    from vococo.tools import danger, publishing
+
+    _, wt = checkout
+    entry = wt / entry_name
+    entry.parent.mkdir(parents=True)
+    entry.write_text('<p>不应该打包</p>')
+    monkeypatch.setattr(danger, 'repository_session_key', lambda: 'web:one')
+    with pytest.raises(ValueError, match='不能从仓库私有路径打包发布'):
+        publishing._read_repository_entry(str(entry))
+
+
 def test_publish_entry_rejects_checkout_replacement_after_validation(checkout, monkeypatch):
     from vococo.tools import danger, publishing
 

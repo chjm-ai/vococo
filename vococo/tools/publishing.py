@@ -267,7 +267,10 @@ def _read_repository_entry(raw: str) -> bytes:
         raise ValueError('入口文件不在当前会话已准备的工作树内')
     root = Path(root_name)
     relative = path.relative_to(root)
-    if any(part.startswith('.') or part.lower() in _DENIED_NAMES for part in relative.parts):
+    parts = relative.parts
+    # 只豁免固定构建目录的首段；产物内部仍不接受隐藏路径或依赖目录。
+    checked_parts = parts[1:] if parts[:3] == ('.tmp-build', 'current', 'publish') else parts
+    if any(part.startswith('.') or part.lower() in _DENIED_NAMES for part in checked_parts):
         raise ValueError('不能从仓库私有路径打包发布')
     # 先打开工作树并保留目录描述符；校验和读取之间不重新解析入口路径。
     with ExitStack() as stack:

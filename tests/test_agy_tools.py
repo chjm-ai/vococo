@@ -123,7 +123,8 @@ async def test_publish_only_accepts_turn_workspace_and_keeps_actual_approval(iso
 
 
 @pytest.mark.anyio
-async def test_two_releases_read_current_session_checkout_without_shell_packaging(isolated, monkeypatch):
+@pytest.mark.parametrize('entry_name', ['demo.html', '.tmp-build/current/publish/index.html'])
+async def test_two_releases_read_current_session_checkout_without_shell_packaging(isolated, monkeypatch, entry_name):
     import subprocess
     from vococo import config
     from vococo.core import business_repositories
@@ -142,7 +143,8 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
     for session in (key, other):
         session_store.bind_session(session, agent_id=owner['id'])
     binding = business_repositories.prepare_for_session(key, str(source), 'approved')
-    entry = binding.checkout / 'demo.html'
+    entry = binding.checkout / entry_name
+    entry.parent.mkdir(parents=True, exist_ok=True)
     work = isolated / 'handoff'
     work.mkdir()
     approvals = []
@@ -199,13 +201,16 @@ async def test_two_releases_read_current_session_checkout_without_shell_packagin
         assert not (await run_turn(client, key, 3, args, retry=True))['isError']
         assert await (await client.get('/pub/test-demo/')).text() == '<h1>审批期间改成新版</h1>'
         assert (await run_turn(client, other, 4, args))['isError']
-        linked = binding.checkout / 'linked.html'
+        linked = entry.with_name('linked.html')
         linked.symlink_to(entry)
         assert (await run_turn(client, key, 5, {**args, 'entry_file': str(linked)}))['isError']
         assert (await run_turn(client, key, 6, {**args, 'source_dir': ''}))['isError']
         entry.write_text('<script src="app.js"></script>')
         missing = await run_turn(client, key, 7, args)
         assert missing['isError'] and '外部资源' in missing['content'][0]['text']
+        entry.write_text('<script>const settings = {"api_key": "synthetic"};</script>')
+        secret = await run_turn(client, key, 8, args)
+        assert secret['isError'] and '疑似凭据' in secret['content'][0]['text']
     assert len(approvals) == len(set(approvals)) == 4
     assert all(f'{entry} → index.html' in detail for detail in approvals)
     assert not list(work.iterdir())
