@@ -762,18 +762,49 @@ def grant_turn_repository(session_key: str, turn: tuple[int, float], agent_id: s
     return result.rowcount == 1
 
 
+_RESTART_PENDING = 1
+_RESTART_RETRIED = 2
+
+
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
-               replay_excluded: bool = False, retry_model: str | None = None) -> int:
-    """入库并标记轮次进行中；返回 row id 供 finish_turn/cancel_turn 配对。"""
+               replay_excluded: bool = False, retry_model: str | None = None,
+               restart_retry_of: int | None = None) -> int:
+    """入库并返回轮次 ID；重发原轮已失效时返回 0，不创建新轮。"""
     c = _conn()
-    cur = c.execute(
-        "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,replay_excluded,retry_model) "
-        "VALUES (?,?,?,'',?,1,?,?)",
-        (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
-         int(replay_excluded), retry_model),
-    )
-    c.commit()
+    with c:
+        if restart_retry_of is not None:
+            # 消费重发请求和创建新轮必须同时提交，否则启动中再次退出会丢失请求。
+            if retry_text(session_key, restart_retry_of, retry_model or "") != user_text:
+                return 0
+            if not _discard_restart_retry(c, session_key, restart_retry_of):
+                return 0
+        cur = c.execute(
+            "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
+            "replay_excluded,retry_model,restart_recovery) VALUES (?,?,?,'',?,1,?,?,?)",
+            (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
+             int(replay_excluded), retry_model, _RESTART_RETRIED if restart_retry_of is not None else 0),
+        )
     return cur.lastrowid  # type: ignore[return-value]
+
+
+def _discard_restart_retry(c, session_key: str, turn_id: int) -> bool:
+    return bool(c.execute(
+        "UPDATE turns SET restart_recovery=0 WHERE id=? AND session_key=? AND restart_recovery=?",
+        (turn_id, session_key, _RESTART_PENDING),
+    ).rowcount)
+
+
+def discard_restart_retry(session_key: str, turn_id: int) -> None:
+    c = _conn()
+    with c:
+        _discard_restart_retry(c, session_key, turn_id)
+
+
+def pending_restart_retries() -> list[tuple[str, int]]:
+    return _conn().execute(
+        "SELECT session_key,id FROM turns WHERE restart_recovery=? ORDER BY id DESC",
+        (_RESTART_PENDING,),
+    ).fetchall()
 
 
 def finish_turn(
@@ -883,8 +914,7 @@ def _interrupted_events(raw: str | None) -> str:
 def recover_interrupted_turns() -> list[dict]:
     """将进程重启遗留的进行中回合收尾，避免前端永久显示加载中。
 
-    前端根据 interrupted 标记提示用户先核对结果，再自行决定是否重试。
-    返回受影响的 [{"turn_id", "session_key", "user_text"}, ...] 供启动日志使用。
+    保留中断标记，由网关决定是否重发。不再自动重发已经由重启触发的轮次。
     """
     c = _conn()
     rows = c.execute(
@@ -892,10 +922,12 @@ def recover_interrupted_turns() -> list[dict]:
     ).fetchall()
     if not rows:
         return []
-    message = "⚠️ 服务重启导致本轮回复中断，请重新发送。"
+    message = "⚠️ 服务重启导致本轮回复中断。"
     c.executemany(
-        "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0 WHERE id=?",
-        [(message, _interrupted_events(row[3]), time.time(), row[0]) for row in rows],
+        "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0, "
+        "restart_recovery=CASE WHEN restart_recovery=0 AND retry_model IS NOT NULL THEN ? "
+        "ELSE restart_recovery END WHERE id=?",
+        [(message, _interrupted_events(row[3]), time.time(), _RESTART_PENDING, row[0]) for row in rows],
     )
     c.commit()
     return [

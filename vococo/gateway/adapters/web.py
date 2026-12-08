@@ -1065,6 +1065,31 @@ class WebAdapter:
         self._inbox.put_nowait(incoming)
         self._queued_sessions[incoming.session_key] += 1
 
+    def queue_restart_retry(self, key: str, turn_id: int) -> bool:
+        """在 Web 监听前登记待重发轮，沿用手动重试的来源与模型校验。"""
+        from ...core import tasks
+        from ...cron.scheduler import model_for_session
+
+        if not (key.startswith(("web:", "session:")) or key == config.SESSION_KEY):
+            return False
+        if tasks.task_for_session(key) is not None or model_for_session(key) is not None:
+            return False
+        conv = _conv_id_for_key(key)
+        if config.resolve_session_key("web", conv) != key or self.session_closing(key) or self.has_queued(key):
+            return False
+        model = _retry_model(key)
+        if not _can_regenerate(key, turn_id) or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
+            return False
+        text = session_store.retry_text(key, turn_id, model)
+        if not text or is_command(text):
+            return False
+        segment = session_store.engine_context(key).get("segment")
+        self._queue_incoming(Incoming(
+            platform="web", chat_id=conv, text=text, retry_turn=(turn_id, model, segment),
+            manual_web=True, restart_retry=True,
+        ))
+        return True
+
     def session_closing(self, session_key: str) -> bool:
         return session_key in self._closing_sessions or session_store.is_deleted_web_session(session_key)
 

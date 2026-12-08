@@ -34,7 +34,8 @@ class Incoming:
     publish_key: str = ""  # 仅已认证网页对上一轮具体发布的答复可携带
     codex_session_refs: frozenset[str] = frozenset()  # 仅从网页本轮原始正文提取，不从附件提取。
     retry_turn: tuple[int, str, str | None] | None = None  # 服务端绑定的旧轮、模型和通道段
-    manual_web: bool = False  # 只有已认证的网页文本入口能标注来源
+    manual_web: bool = False  # 已认证的网页文本来源（含对该原文的受控重试）
+    restart_retry: bool = False  # 仅网关启动恢复设置，避免连续崩溃时循环重发
 
     @property
     def session_key(self) -> str:
