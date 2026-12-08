@@ -315,6 +315,23 @@ def test_search_sessions_title_first_includes_archived(isolated):
     assert res[1]["archived"] and "名古屋" in res[1]["snippet"]
 
 
+def test_search_body_uses_only_slots_left_after_title_matches(isolated):
+    from vococo.memory import session_store
+
+    session_store.append("web:body", "搜索词在正文", "好")
+    session_store.set_title("web:title", "搜索词在标题")
+    session_store.append("web:title", "搜索词也在正文", "好")
+    db = session_store._conn()
+    queries = []
+    db.set_trace_callback(queries.append)
+    try:
+        assert [r["key"] for r in session_store.search_sessions("搜索词", limit=1)] == ["web:title"]
+        assert not any("user_text LIKE" in sql for sql in queries)
+        assert [r["key"] for r in session_store.search_sessions("搜索词", limit=2)] == ["web:title", "web:body"]
+    finally:
+        db.set_trace_callback(None)
+
+
 def test_search_sessions_excludes_deleted_and_foreign_keys(isolated):
     """删除的会话物理消失搜不到;非侧边栏前缀(cli)不进结果。"""
     from vococo.memory import session_store

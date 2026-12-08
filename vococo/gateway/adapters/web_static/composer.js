@@ -43,6 +43,11 @@ function restoreComposerState(conv){
 function postComposerTurn(payload){
   return api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
 }
+function showSidebarSendFeedback(conv, agentId, requestId, text){
+  // 与后端 is_command 口径一致：/Users/... 等路径开头仍是普通消息。
+  if(/^\/[^/\s]*(?:\s|$)/.test((text||"").trim()) || isChatConversation(findConv(conv)||{})) return;
+  beginSidebarSend(conv,agentId,requestId);
+}
 // /send 已入队但 HTTP 回执在代理/网络层丢失时，服务端会先广播带同一 id 的 user SSE
 // 事件。该事件是唯一可靠的"已接收"凭据，不能用同会话的任意 start/user 事件猜测。
 function newClientRequestId(){
@@ -233,6 +238,7 @@ async function send(text, display, opts){
       if(typeof retagConvNodes==="function") retagConvNodes(oldConv, sendConv);
     }
   }
+  if(!choice && !publishReply) showSidebarSendFeedback(sendConv,ownership.agent_id,clientRequestId,text);
   let sendError=null;
   try{
     const r=await postComposerTurn(payload);
@@ -265,6 +271,7 @@ async function send(text, display, opts){
 
     return;
   }
+  endSidebarSend(sendConv,clientRequestId);
   delete S.sending[oldConv]; delete S.sending[sendConv];
   delete S.localSent[oldConv]; delete S.localSent[sendConv];
   delete S.sendAcks[clientRequestId];
@@ -543,6 +550,7 @@ async function sendPendingSnapshot(conv,item){
     files:(item.files||[]).filter(x=>x.kind!=="video").map(x=>({id:x.id})),
     videos:(item.files||[]).filter(x=>x.kind==="video").map(x=>({id:x.id})),
   };
+  showSidebarSendFeedback(conv,convOwnership(conv).agent_id,requestId,item.text);
   try{
     const response=await postComposerTurn(payload);
     if(!response.ok){
@@ -553,6 +561,7 @@ async function sendPendingSnapshot(conv,item){
     loadConvs();
   }catch(error){
     if((error.httpStatus && error.httpStatus<500) || !await waitForSendAck(requestId)){
+      endSidebarSend(conv,requestId);
       if(visible){
         visible.row.remove(); delete S.localSent[conv];
         if(conv===S.conv && S.stream===visible.stream) discardStream();
