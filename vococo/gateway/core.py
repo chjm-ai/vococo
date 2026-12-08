@@ -418,15 +418,24 @@ async def _converse(
         elif agy_path:
             from contextlib import aclosing
 
+            from ..tools import sessions
+
+            scoped_native = (agy_trial.is_native_model(agy_model)
+                             and sessions.is_queued_instruction(session_key, user_text)
+                             and sessions.agy_delivery_matches(session_key, source_access)
+                             and not any((images, audios, files, videos)) and store_user is None and not compact)
             refusal = ""
-            if (not allow_agy_trial or source_access or store_user is not None or compact
-                    or (not manual_native and any((images, audios, files, videos)))):
-                refusal = "Antigravity 只支持在网页手动发送；旧版通道仅支持文字。"
+            if not scoped_native and (not allow_agy_trial or source_access or store_user is not None or compact
+                                      or (not manual_native and any((images, audios, files, videos)))):
+                refusal = ("Antigravity 原生仅支持网页手动发送或受控续接。" if agy_trial.is_native_model(agy_model)
+                           else "Antigravity 只支持在网页手动发送；旧版通道仅支持文字。")
             elif danger.redact_secrets(user_text) != user_text:
                 refusal = "这段文字可能含凭据，未发送给 Antigravity。"
             if agy_trial.is_native_model(agy_model):
+                scope_args = {"source_scope": source_access} if scoped_native else {}
                 stream = agy_trial.stream_native(session_key, turn_id, agy_model, user_text, refusal,
-                                                 images=images if manual_native else None, files=prompt_files)
+                                                 images=images if manual_native else None, files=prompt_files,
+                                                 **scope_args)
             else:
                 stream = agy_trial.stream_trial(agy_model or model, user_text, refusal)
             async with aclosing(stream) as events:

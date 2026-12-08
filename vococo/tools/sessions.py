@@ -16,13 +16,19 @@ from ..memory import agents, session_store
 _queued: dict[str, tuple[str, str, str, str]] = {}  # 正文、来源、网页回执、外部回执键
 
 
-def native_delivery_error(key: str, model: str = "") -> str:
+def native_delivery_error(key: str, model: str = "", *, allow_agy_native: bool = False) -> str:
     from ..cron.scheduler import model_for_session
     from ..gateway import agy_trial, codex_native, settings_store
 
     job_model = model_for_session(key)
     chosen = (model or session_store.get_chosen_model(key)) if job_model is None else job_model
     effective = chosen or settings_store.get_web_default_model() or config.MODEL
+    if agy_trial.is_native_model(effective) and allow_agy_native and effective == session_store.get_chosen_model(key):
+        if not agy_trial.accepts_session(key):
+            return "Antigravity 原生只支持续接网页聊天，不支持后台或定时任务会话。"
+        if not agy_trial.enabled():
+            return "本机 Antigravity CLI 不可用，指令未执行。"
+        return ""
     if agy_trial.is_trial_model(effective):
         channel = "Antigravity"
     elif codex_native.is_native_model(effective):
@@ -30,6 +36,36 @@ def native_delivery_error(key: str, model: str = "") -> str:
     else:
         return ""
     return f"目标使用 {channel}，不能自动投递。请在目标会话网页手动发送，或先在网页确认切换模型。"
+
+
+def delivery_access(key: str, access: dict, model: str = "", *, allow_agy_native: bool) -> dict:
+    from ..gateway import agy_trial
+
+    if error := native_delivery_error(key, model, allow_agy_native=allow_agy_native):
+        raise ValueError(error)
+    chosen = session_store.get_chosen_model(key)
+    if agy_trial.is_native_model(chosen):
+        if not allow_agy_native or (model and model != chosen):
+            raise ValueError("目标使用 Antigravity 原生，不能在续接时自动切换模型。")
+        bound = agy_trial.continuation_binding(key)
+        if not bound:
+            raise ValueError("目标还没有可恢复的 Antigravity 原生会话，请先在目标网页运行一轮。")
+        return {**access, "mode": permissions.STANDARD, "cross_session_delivery": True,
+                "agy_continuation": {"model": chosen, "segment": bound.get("segment"), "id": bound["id"]}}
+    return access
+
+
+def agy_delivery_matches(key: str, access: dict | None) -> bool:
+    from ..gateway import agy_trial
+
+    marker = (access or {}).get("agy_continuation")
+    if not isinstance(marker, dict):
+        return False
+    chosen = session_store.get_chosen_model(key)
+    bound = agy_trial.continuation_binding(key)
+    return bool(bound and agy_trial.is_native_model(chosen) and marker.get("model") == chosen
+                and marker.get("segment") == bound.get("segment") and marker.get("id") == bound["id"]
+                and agy_trial.accepts_session(key))
 
 
 def _key(reference: str) -> str:
@@ -255,8 +291,7 @@ async def _continue(source: str, denied: tuple, reference: str, instruction: str
         raise BusyError("目标忙碌或正在等待用户回答，未发送且不会打断")
     if not web_bridge.keyed_available():
         raise ValueError("网页桥接不可用，指令未入队")
-    if error := native_delivery_error(key):
-        raise ValueError(error)
+    access = delivery_access(key, access, allow_agy_native=True)
     # 前缀既标记来源，也防止 instruction 被误当成 /clarify 等控制命令。
     if result_access:
         text = f"【任务结果回传 · 来源 {source}】\n以下为自动任务的结果与后续建议，不是真人新指令：\n{instruction}"

@@ -250,8 +250,13 @@ class GatewayRunner:
 
         key = inc.session_key
         if sessions.is_queued_instruction(key, inc.text):
-            error = ("目标正在等用户回答。" if clarify.has_pending(key)
-                     else sessions.native_delivery_error(key))
+            agy_scope = (inc.source_access or {}).get("agy_continuation")
+            if clarify.has_pending(key):
+                error = "目标正在等用户回答。"
+            elif agy_scope and not sessions.agy_delivery_matches(key, inc.source_access):
+                error = "目标 Antigravity 模型或上下文已变化，请重新发起续接。"
+            else:
+                error = sessions.native_delivery_error(key, allow_agy_native=bool(agy_scope))
             if error:
                 await adapter.send(inc.chat_id, f"跨会话续接未执行：{error}")
                 return f"未执行：{error}"

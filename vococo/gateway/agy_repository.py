@@ -22,6 +22,24 @@ _PROMPT = (
 )
 
 
+def scoped_checkouts(key: str) -> tuple[str, ...]:
+    """允许沙箱进入会话已准备的隔离副本，不加入原仓或临时授权目录。"""
+    from ..memory import session_store
+    from ..tools import repository_gate
+
+    owner = agents.agent_for_session(key)
+    copies = repos.copies_for_session(owner, key) if owner else ()
+    candidates = [session_store.get_worktree(key), *(str(copy.checkout) for copy in copies)]
+    allowed = []
+    for path in dict.fromkeys(candidates):
+        try:
+            if path and Path(path).is_dir() and not Path(path).is_symlink() and repository_gate.is_prepared_write(key, path, None):
+                allowed.append(path)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+    return tuple(allowed)
+
+
 def prompt_for_session(key: str) -> str:
     """只展示会话已知的来源，不用宿主默认项目当作客户项目。"""
     owner = agents.agent_for_session(key)
