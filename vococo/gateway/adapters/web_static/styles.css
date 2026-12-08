@@ -1921,6 +1921,7 @@
   :is(.projgrp.agrow,.conv) .agavwrap{position:relative;display:block;flex-shrink:0}
   :is(.projgrp.agrow,.conv) .agjump{position:relative;display:block}
   :is(.projgrp.agrow,.conv) .agav{transform-origin:50% 100%}
+  :is(.projgrp.agrow,.conv)[data-state="sending"] .agjump{animation:agjump .9s cubic-bezier(.3,.7,.4,1)}
   :is(.projgrp.agrow,.conv)[data-state="working"] .agjump{animation:agjump .9s cubic-bezier(.3,.7,.4,1) infinite}
   :is(.projgrp.agrow,.conv)[data-state="working"] .agav{animation:agsquash .9s cubic-bezier(.3,.7,.4,1) infinite}
   .projgrp.agrow[data-state="working"] .pgname{color:var(--text)}

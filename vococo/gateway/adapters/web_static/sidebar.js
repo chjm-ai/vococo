@@ -702,6 +702,21 @@ function bindRowSwipeActions(row, body, conv, archived){
   row.append(act);
   bindSwipe(row, body, act);
 }
+// 短动画只确认本页的发送动作，不冒充排队/工作状态，也不依赖其他轮次的 SSE。
+const sidebarPendingSends=new Map();
+function beginSidebarSend(conv, agentId, requestId){
+  endSidebarSend(conv);
+  const timer=setTimeout(()=>endSidebarSend(conv,requestId),1200);
+  sidebarPendingSends.set(conv,{agentId,requestId,timer});
+  scheduleConvsRender();
+}
+function endSidebarSend(conv, requestId){
+  const pending=sidebarPendingSends.get(conv);
+  if(!pending || (requestId && pending.requestId!==requestId)) return;
+  clearTimeout(pending.timer);
+  sidebarPendingSends.delete(conv);
+  scheduleConvsRender();
+}
 function sidebarConvLive(conv){
   // user 是入队回显，不是开工；重连从正文/工具快照开始也是真实执行。
   const frames=S.live[conv];

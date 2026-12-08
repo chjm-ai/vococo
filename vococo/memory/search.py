@@ -99,18 +99,28 @@ def search_sessions(q: str, limit: int = 50) -> list[dict]:
             "key": key, "title": title, "archived": bool(arch),
             "last_ts": ts, "match": "title", "snippet": "",
         })
-    # 2) 正文命中:每个会话只取最近一条命中轮,截关键词上下文当摘要
+    _fill_content_matches(c, out, seen, q, like, key_where, key_params, limit)
+    for item in out:
+        item.update(_ownership_fields(item["key"]))
+    return out
+
+
+def _fill_content_matches(c, out, seen, q, like, key_where, key_params, limit):
+    # 标题已占满时不扫描历史正文；没满时先排除标题会话，再取剩余名额。
+    remaining = limit - len(out)
+    if remaining <= 0:
+        return
+    exclude = "AND session_key NOT IN (" + ",".join("?" for _ in seen) + ") " if seen else ""
     rows = c.execute(
         "SELECT t.session_key, t.user_text, t.assistant_text, t.ts FROM turns t "
         "JOIN (SELECT session_key, MAX(id) AS mid FROM turns "
-        "      WHERE (user_text LIKE ? ESCAPE '\\' OR assistant_text LIKE ? ESCAPE '\\') "
-        f"        AND {key_where} GROUP BY session_key) m ON t.id=m.mid "
+        f"      WHERE {key_where} {exclude}"
+        "      AND (user_text LIKE ? ESCAPE '\\' OR assistant_text LIKE ? ESCAPE '\\') "
+        "      GROUP BY session_key) m ON t.id=m.mid "
         "ORDER BY t.ts DESC LIMIT ?",
-        (like, like, *key_params, limit),
+        (*key_params, *seen, like, like, remaining),
     ).fetchall()
     for key, u, a, ts in rows:
-        if key in seen or len(out) >= limit:
-            continue
         meta = c.execute(
             "SELECT title, COALESCE(archived,0) FROM session_meta WHERE session_key=?",
             (key,),
@@ -123,6 +133,3 @@ def search_sessions(q: str, limit: int = 50) -> list[dict]:
             "match": "content",
             "snippet": _snippet(u, q) or _snippet(a, q),
         })
-    for item in out:
-        item.update(_ownership_fields(item["key"]))
-    return out[:limit]

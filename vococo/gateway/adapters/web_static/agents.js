@@ -184,8 +184,9 @@ function renderAgentGroup(box, a, inCall){
   // 展开时高亮落在下面的「主会话」行上,Agent 行只在收起时代它高亮
   const h=el("div","projgrp agrow"+(!inCall && !open && S.conv===a.main_conv?" active":""));
   const working=agentWorking(a), unread=agentUnread(a);
-  if(working) h.dataset.state="working";
-  const tips=[working?"AI 正在工作中":"", unread?unread+" 个会话有未读结果":""].filter(Boolean);
+  const waiting=!working && [...sidebarPendingSends.values()].some(send=>send.agentId===a.id);
+  if(working || waiting) h.dataset.state=working ? "working" : "sending";
+  const tips=[working?"AI 正在工作中":waiting?"发送消息":"", unread?unread+" 个会话有未读结果":""].filter(Boolean);
   if(tips.length) h.title=tips.join(" · ");
   // 头像外包两层:外层 .agavwrap 挂未读角标(不跟着跳);内层 .agjump 带着头像和「···」气泡一起跳
   const av=el("span","agavwrap");
@@ -229,8 +230,9 @@ function convAgentAvatar(row, conv, busy){
   const a=agentForConv(conv) || agentById("general");
   const av=el("span","agavwrap");
   av.innerHTML='<span class="agjump">'+avatarSvg(a&&a.avatar)+(busy?'<span class="agbub"><i></i><i></i><i></i></span>':'')+'</span>';
-  if(a) av.title=a.name+(busy?" · 工作中":"");
-  if(busy) row.dataset.state="working";
+  const waiting=!busy && sidebarPendingSends.has(conv);
+  if(a) av.title=a.name+(busy?" · 工作中":waiting?" · 发送消息":"");
+  if(busy || waiting) row.dataset.state=busy ? "working" : "sending";
   return av;
 }
 // 展开后的第一行:主会话,和子会话列在同一层,结构上一眼看出「Agent = 主会话 + 若干子会话」。

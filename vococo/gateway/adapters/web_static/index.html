@@ -2352,10 +2352,14 @@ function setSidebarCollapsed(v){
 
 // ── 会话搜索(⌘F / 侧栏放大镜)─────────────────────────────────────────
 // 标题命中排前、正文其次,含归档会话;删除的会话已物理删除,天然搜不到。
-// 输入 200ms 防抖走 /conv/search(个人规模 LIKE 全表扫描毫秒级,见 session_store)。
-const SM = { seq:0, timer:null, results:[], sel:-1 };
+// 只提交停顿后的最终输入；中文输入法的拼音候选不发搜索请求。
+const SM = { seq:0, timer:null, request:null, results:[], sel:-1 };
+function cancelConvSearch(){
+  clearTimeout(SM.timer); ++SM.seq;
+  SM.request?.abort(); SM.request=null;
+}
 function openSearchModal(){
-  clearTimeout(SM.timer);
+  cancelConvSearch();
   $("#searchModal").hidden = false;
   const inp = $("#smInput");
   inp.value = ""; SM.results = []; SM.sel = -1;
@@ -2364,7 +2368,7 @@ function openSearchModal(){
   runConvSearch();
 }
 function closeSearchModal(){
-  clearTimeout(SM.timer); ++SM.seq;
+  cancelConvSearch();
   $("#searchModal").hidden = true;
 }
 // 手动拼 HTML:先转义再把命中段包 <b>,避免把会话内容当 HTML 注入
@@ -2412,8 +2416,9 @@ async function runConvSearch(){
   const q = $("#smInput").value.trim();
   const seq = ++SM.seq;   // 迟到的旧响应按序号丢弃,避免快速输入时结果错乱
   SM.results=[]; SM.sel=-1;
+  const request=SM.request=new AbortController();
   try{
-    const r = await api("/conv/search?q="+encodeURIComponent(q));
+    const r = await api("/conv/search?q="+encodeURIComponent(q),{signal:request.signal});
     if(!r.ok) throw new Error("search failed");
     const d = await r.json();
     if(seq !== SM.seq) return;
@@ -2422,22 +2427,32 @@ async function runConvSearch(){
   }catch(e){
     if(seq !== SM.seq) return;
     $("#smList").innerHTML = '<div class="smempty">加载失败，请重新打开搜索重试</div>';
+  }finally{
+    if(SM.request===request) SM.request=null;
   }
 }
-$("#smInput").oninput = ()=>{
-  clearTimeout(SM.timer); ++SM.seq;
+function scheduleConvSearch(e){
+  if($("#searchModal").hidden) return;  // 关闭弹窗导致失焦时可能迟到一个 compositionend。
+  cancelConvSearch();
   SM.results=[]; SM.sel=-1;
-  $("#smList").innerHTML = '<div class="smempty">正在加载…</div>';
+  const list=$("#smList");
+  if(!list.firstElementChild?.classList.contains("smempty")) list.replaceChildren();
+  if(e.isComposing) return;
+  list.innerHTML = '<div class="smempty">正在加载…</div>';
   SM.timer = setTimeout(runConvSearch, 200);
-};
+}
+$("#smInput").oninput = scheduleConvSearch;
+$("#smInput").addEventListener("compositionend",scheduleConvSearch);
 $("#smInput").onkeydown = e=>{
+  if(e.isComposing || e.keyCode===229) return;
   if(e.key==="ArrowDown" || e.key==="ArrowUp"){
     e.preventDefault();
     if(!SM.results.length) return;
+    const rows=$("#smList").children;
+    rows[SM.sel]?.classList.remove("sel");
     SM.sel = (SM.sel + (e.key==="ArrowDown"?1:-1) + SM.results.length) % SM.results.length;
-    renderSearchResults($("#smInput").value.trim());
-    const selEl = $("#smList").children[SM.sel];
-    if(selEl) selEl.scrollIntoView({block:"nearest"});
+    rows[SM.sel]?.classList.add("sel");
+    rows[SM.sel]?.scrollIntoView({block:"nearest"});
   } else if(e.key==="Enter"){
     e.preventDefault();
     const r = SM.results[SM.sel]; if(r){ closeSearchModal(); openSearchResult(r, $("#smInput").value.trim()); }
@@ -2465,7 +2480,7 @@ document.addEventListener("keydown", e=>{
     // ⌘[ / ⌘] 前进后退,跟浏览器/Finder 一致;输入框里也生效(这俩组合本来就不输入字符)
     if($("#app").hidden) return;
     e.preventDefault(); navGo(e.key==="[" ? -1 : 1);
-  } else if(e.key==="Escape" && !$("#searchModal").hidden){ closeSearchModal(); }
+  } else if(e.key==="Escape" && !e.isComposing && e.keyCode!==229 && !$("#searchModal").hidden){ closeSearchModal(); }
 });
 
 

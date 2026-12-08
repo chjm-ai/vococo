@@ -906,9 +906,52 @@ def test_agent_row_state_covers_main_children_and_tasks():
     assert "!c.archived" in unread   # 归档的不算,否则数字对不上列表
 
     row = js[js.index("function renderAgentGroup(") : js.index("function buildAgentMainRow(")]
-    assert 'h.dataset.state="working"' in row
+    assert 'h.dataset.state=working ? "working" : "sending"' in row
     assert 'el("span","agbadge")' in row and '"9+"' in row
     assert 'el("span","livedot")' not in row and 'el("span","reviewdot")' not in row
+
+
+def test_sidebar_send_feedback_precedes_request_without_claiming_work_started():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 验证发送反馈")
+    sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
+    agents = STATIC_AGENTS.read_text(encoding="utf-8")
+    composer = STATIC_SIDEBAR.with_name("composer.js").read_text(encoding="utf-8")
+    send = composer[composer.index("async function send("):composer.index("async function sendCmd(")]
+    assert send.index("showSidebarSendFeedback(sendConv,") < send.index("await postComposerTurn(payload)")
+    assert send.index("endSidebarSend(sendConv,clientRequestId)") > send.index("if(!sendError)")
+    queued = composer[composer.index("async function sendPendingSnapshot("):composer.index('$("#composer").onsubmit')]
+    assert queued.index("showSidebarSendFeedback(conv,") < queued.index("await postComposerTurn(payload)")
+    assert "endSidebarSend(conv,requestId)" in queued
+    script = sidebar[sidebar.index("const sidebarPendingSends="):sidebar.index("function buildVoiceTaskRow(")]
+    script += agents[agents.index("function convAgentAvatar("):agents.index("function buildAgentMainRow(")]
+    script += r'''
+const assert=require('node:assert/strict');
+const S={live:{}}, agentForConv=()=>({name:'Agent'}), avatarSvg=()=>'', el=()=>({});
+let renders=0;
+const scheduleConvsRender=()=>renders++;
+const timers=new Map(); let next=0;
+const setTimeout=fn=>{timers.set(++next,fn);return next;}, clearTimeout=id=>timers.delete(id);
+const row={dataset:{}};
+beginSidebarSend('c','owner','first');
+assert.equal(renders,1);
+const initial=convAgentAvatar(row,'c',sidebarConvLive('c'));
+assert.equal(row.dataset.state,'sending'); assert.match(initial.title,/发送消息/);
+assert.doesNotMatch(initial.innerHTML,/agbub/);
+S.live.c=[{type:'user'}];
+assert.equal(sidebarConvLive('c'),false); assert.ok(sidebarPendingSends.has('c'));
+S.live.c.push({type:'start'});
+assert.match(convAgentAvatar(row,'c',sidebarConvLive('c')).innerHTML,/agbub/);
+assert.equal(row.dataset.state,'working');
+beginSidebarSend('x','owner','old'); const expiry=timers.get(next);
+beginSidebarSend('x','owner','new'); expiry(); endSidebarSend('x','old');
+assert.equal(sidebarPendingSends.get('x').requestId,'new');
+endSidebarSend('x','new'); assert.equal(sidebarPendingSends.has('x'),false);
+beginSidebarSend('y','owner','pending'); timers.get(next)();
+assert.equal(sidebarPendingSends.has('y'),false);
+'''
+    subprocess.run([node, "-e", script], check=True)
 
 
 def test_agent_expanded_lists_main_conversation_first():
@@ -934,6 +977,55 @@ def test_agent_expanded_lists_main_conversation_first():
     # 默认露 5 行 = 主会话 + 4 个子会话,其余折进「展开更多」
     assert "const AGENT_CONV_SHOW_MAX = 4;" in js
     assert "||AGENT_CONV_SHOW_MAX" in row and "rows.slice(0,want)" in row
+
+
+def test_sidebar_search_aborts_stale_queries_and_does_not_redraw_on_arrow():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 验证搜索输入")
+    html = _shell()
+    script = html[html.index("const SM ="):html.index("function smHl(")]
+    script += html[html.index("async function runConvSearch("):html.index('$("#searchModal").onclick')]
+    shortcuts = html.index('document.addEventListener("keydown", e=>{\n  // ⌘F/Ctrl+F')
+    script += html[shortcuts:html.index("\n});", shortcuts) + len("\n});")]
+    setup = r'''
+const assert=require('node:assert/strict');
+const cls=()=>new Set();
+const row=()=>{const c=cls(); c.remove=c.delete.bind(c); c.contains=c.has.bind(c);return {classList:c,scrollIntoView(){}};};
+const input={value:'',focus(){},addEventListener(name,fn){this[name]=fn;}};
+const list={children:[],replaceChildren(){this.children=[];},get firstElementChild(){return this.children[0];}};
+const modal={hidden:true};
+const document={addEventListener(name,fn){this[name]=fn;}};
+const $=id=>({'#smInput':input,'#smList':list,'#searchModal':modal}[id]);
+const requests=[]; let nextRun=null,renders=0;
+const setTimeout=fn=>{nextRun=fn;},clearTimeout=()=>{nextRun=null;};
+const api=(url,{signal})=>new Promise(resolve=>requests.push({url,signal,resolve}));
+function renderSearchResults(){renders++; list.children=SM.results.map(row);}
+'''
+    checks = r'''
+(async()=>{
+  openSearchModal(); assert.equal(requests.length,1);
+  input.value='ren'; input.oninput({isComposing:true});
+  assert.equal(nextRun,null); assert.equal(requests[0].signal.aborted,true);
+  input.value='任务'; input.compositionend({});
+  const latest=nextRun(); assert.match(requests[1].url,/%E4%BB%BB/);
+  requests[1].resolve({ok:true,json:async()=>({results:[{conv:'new'},{conv:'next'}]})}); await latest;
+  requests[0].resolve({ok:true,json:async()=>({results:[{conv:'old'}]})});
+  await new Promise(setImmediate);
+  assert.equal(SM.results[0].conv,'new');
+  const before=list.children[1];
+  input.onkeydown({key:'ArrowDown',preventDefault(){}});
+  assert.equal(renders,1); assert.equal(list.children[1],before); assert.ok(before.classList.has('sel'));
+  const closing=runConvSearch();
+  document.keydown({key:'Escape',isComposing:true}); assert.equal(modal.hidden,false);
+  document.keydown({key:'Escape'}); assert.equal(modal.hidden,true);
+  assert.equal(requests[2].signal.aborted,true);
+  input.compositionend({}); assert.equal(nextRun,null);
+  requests[2].resolve({ok:false}); await closing;
+  assert.equal(renders,1);
+})().catch(error=>{console.error(error);process.exitCode=1});
+'''
+    subprocess.run([node, "-e", setup + script + checks], check=True)
 
 
 def test_conversation_find_bar_is_wired():
