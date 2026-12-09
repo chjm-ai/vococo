@@ -390,6 +390,12 @@ SETTINGS_ACP = json.dumps({
 _ACP_NOTE = (
     "本会话由 vococo 网页代理，运行在本机；可以读写文件、执行命令、联网和调用 MCP，"
     "命令和文件写入受 vococo 审批与 Agent 禁用工具约束。修改文件或执行不可逆操作前，先用文字说明你要做什么。"
+)
+_ACP_CHAT_NOTE = (
+    "当前为聊天模式：仅讨论、检索与读取，不修改文件、不运行命令、不创建分支或工作树。"
+    "需要改代码时，用 vococo_create_task 派发独立任务，不在当前会话执行。"
+)
+_ACP_COMMON_NOTE = (
     "可用只读 MCP 读取交接上下文、记忆索引和 Skill；"
     "如挂载了 `vococo-local` MCP，可查历史会话和任务；用户问过去聊过什么时，"
     "用 `vococo_search_history`/`vococo_read_session` 查，不要凭空回忆；"
@@ -653,6 +659,24 @@ def resolve_native_choice(spec, model):
         return None
     first_id = next(iter(spec["models"]))
     return first_id, spec["models"][first_id], (match.group("effort") if match else None)
+
+
+async def native_spec_for_session(key: str) -> dict:
+    from .. import config
+    from ..core.engine_replay import is_gemini
+
+    spec = await native_spec()
+    if key != config.SESSION_KEY:
+        return spec
+    # 统一主聊天只新增 Gemini，不同时放开其他 Antigravity 模型。
+    return {**spec, "models": {mid: meta for mid, meta in spec["models"].items() if is_gemini(mid)}}
+
+
+def chat_session(key: str) -> bool:
+    from .. import config
+    from ..memory import chats
+
+    return key == config.SESSION_KEY or chats.mode(key) == "chat"
 
 
 def effort_choices(entry):
@@ -962,11 +986,16 @@ _NATIVE_RESTRICTIONS = {**_NATIVE_GATED, "read_file": ("read_file", "Read"),
                         "read_url": ("read_url", "WebFetch"), "execute_url": ("execute_url", "WebFetch")}
 
 
-def _native_policy(denied, brain_tools=(), *, scoped=False):
+_CHAT_NATIVE_READ = {"read_file", "search_web", "read_url"}
+
+
+def _native_policy(denied, brain_tools=(), *, scoped=False, chat=False):
     from .agy_tools import _matches_denied, brain_denied
 
     denied_native = {name for name, (rule, sdk) in _NATIVE_RESTRICTIONS.items()
                      if _matches_denied((name, rule, sdk), denied)}
+    if chat:
+        denied_native.update(_NATIVE_RESTRICTIONS.keys() - _CHAT_NATIVE_READ)
     brain_blocked = {tool for tool in brain_tools if brain_denied(tool, denied)}
     settings = json.loads(SETTINGS_ACP)
     permissions = settings["permissions"]
@@ -974,10 +1003,11 @@ def _native_policy(denied, brain_tools=(), *, scoped=False):
     deny_rules.update(f"mcp(vococo-local/{tool})" for tool in brain_blocked)
     if deny_rules:
         permissions["deny"] = sorted(deny_rules)
-    guarded = _NATIVE_RESTRICTIONS if scoped else _NATIVE_GATED
+    guarded = _NATIVE_RESTRICTIONS if scoped or chat else _NATIVE_GATED
     ask_rules = {f"{rule}(*)" for rule, _ in guarded.values()}
     if scoped:
         settings["allowNonWorkspaceAccess"] = False
+    if scoped or chat:
         settings["toolPermission"] = "strict"
         ask_rules.add("mcp(*)")
     permissions["ask"] = sorted((set(permissions["ask"]) | ask_rules) - deny_rules)
@@ -1021,7 +1051,7 @@ def _dispatch_receipt_text(task: dict) -> str:
 
 
 async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal: str = "", *,
-                        images=None, files=(), source_scope=None):
+                        images=None, files=(), source_scope=None, voice=False):
     from ..core import engine_replay, model_preferences
     from ..core.agent import (
         AgentReply, ContextUsage, Done, TextDelta, ThinkingDelta, ToolFinished, ToolInput, ToolStarted,
@@ -1032,6 +1062,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
     from . import agy_acp, agy_handoff, agy_repository, agy_tools
 
     scoped = source_scope is not None
+    chat = not refusal and (voice or chat_session(key))
     if scoped and not refusal and (_APPROVAL_SECRET.search(prompt) or _AUTH_HEADER.search(prompt)):
         refusal = "续接内容可能包含凭据，本轮未发送。"
     chunks = []
@@ -1051,9 +1082,9 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
         stack = AsyncExitStack()
         repository_setup = agy_repository.Setup()
         try:
-            spec = await native_spec()
+            spec = await native_spec_for_session(key)
             hit = resolve_native_choice(spec, model)
-            if hit is None:
+            if hit is None or (voice and not engine_replay.is_gemini(hit[0])):
                 raise UpstreamError("agy_unknown_native_model")
             entry_id, entry, suffix = hit
             if scoped and (entry_id != model or not sessions.agy_delivery_matches(key, source_scope)):
@@ -1096,10 +1127,10 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             denied = set(agents.runtime_for_session(key).get("disallowed_tools") or ())
             if scoped:
                 denied.update(source_scope.get("denied", ()))
-            native_settings, denied_native, brain_blocked = _native_policy(denied, brain_tools, scoped=scoped)
+            native_settings, denied_native, brain_blocked = _native_policy(denied, brain_tools, scoped=scoped, chat=chat)
             external = []
             prepared_external = []
-            selected = () if scoped else meta.get("unmapped_vococo_mcp", ())
+            selected = () if scoped or chat else meta.get("unmapped_vococo_mcp", ())
             discovery = dict.fromkeys(selected, "not_eligible")
             for candidate in agy_tools.external_servers(selected, denied):
                 discovery[candidate.name] = "unavailable"
@@ -1125,6 +1156,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             allowed_tools = agy_acp._tool_names(agy_tools.BRAIN_NAME, set(brain_tools) - brain_blocked) if brain_server else set()
             if scoped and builtin_server:
                 allowed_tools |= agy_acp._tool_names(agy_tools.NAME, agy_tools.scoped_builtins(denied))
+            elif chat and builtin_server:
+                allowed_tools |= agy_acp._tool_names(agy_tools.NAME, agy_tools.chat_builtins(denied))
             dispatch_tools = ("vococo_create_task", "vococo_continue_task")
             dispatch_names = agy_acp._tool_names(agy_tools.BRAIN_NAME, dispatch_tools) | set(dispatch_tools)
             denied_tools = set()
@@ -1158,7 +1191,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                             if is_write:
                                 failed_writes.add(write_target(path, tid))
                     return decision
-                if scoped and (not isinstance(name, str) or name not in _NATIVE_RESTRICTIONS):
+                if (scoped or chat) and (not isinstance(name, str) or name not in _NATIVE_RESTRICTIONS):
                     denied_tools.add(name if isinstance(name, str) else "unknown")
                     return "deny"  # 只读上下文与已挂载的内置白名单由 ACP 单独核验。
                 # 未在本轮挂载/允许的同名工具不能退回到共享 MCP。
@@ -1185,16 +1218,24 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                           "更新已有仓库的单文件 Demo 时复用当前会话已知的工作树，把完整 HTML 路径传为 `entry_file`，不复制到临时目录、不重复问仓库。"
                           "先核对是否含不宜公开的客户资料，再按工具原有审批发布；不要把预览说成已上线。"
                           "以工具实际清单及审批回执为准。" if builtin_server else "")
+            if chat:
+                tools_note = ""
             if scoped:
                 tools_note = ("\n本轮保留目标会话原有历史，仅按实际工具名单执行；不接力派单、不发布、不调用外部 MCP。"
                               "只能使用开轮前已挂载的工作树；需要准备其它仓库时，请用户在目标会话直接发起。")
-            if not scoped and builtin_server and not agy_tools._denied("prepare_repository", denied):
+            if not (scoped or chat) and builtin_server and not agy_tools._denied("prepare_repository", denied):
                 tools_note += await asyncio.to_thread(agy_repository.prompt_for_session, key)
             if discovery:
                 tools_note += ("\n外部 MCP 以本轮交接文件的 `mounted_external_mcp` 和 `external_mcp_status` 为准。"
                                "已挂载的工具按实际清单调用；已配置但启动或发现失败的不应解释为没有配置。")
             origin_note = "受控跨会话续接" if scoped else "用户消息"
-            policy_note = "此轮由 vococo 转交，不是真人在目标会话新发的消息或审批答复。" if scoped else _ACP_NOTE
+            if scoped:
+                policy_note = "此轮由 vococo 转交，不是真人在目标会话新发的消息或审批答复。"
+            elif voice:
+                policy_note = ("当前为语音聊天：只讨论、检索与读取，不修改文件或运行命令。"
+                               "回复将被朗读，用简短、自然的口语回答。需要改代码或派单时，请用户切换到文字聊天。")
+            else:
+                policy_note = (_ACP_CHAT_NOTE if chat else _ACP_NOTE) + _ACP_COMMON_NOTE
             turn_prompt = (f"{policy_note}{tools_note}\n\n{LOW_INTERRUPTION_GUIDANCE}"
                            f"{style_note}{handoff_note}{attachment_note}\n\n{origin_note}：\n{prompt}")
             attachment_options = {"image_blocks": image_blocks} if image_blocks else {}

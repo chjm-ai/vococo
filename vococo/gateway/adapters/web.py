@@ -1352,7 +1352,7 @@ class WebAdapter:
             native_marker = isinstance(expected, str) and agy_trial.is_native_model(expected)
             native_involved = not clarify_reply and (agy_trial.is_native_model(selected) or native_marker)
             if native_involved:
-                spec = await agy_trial.native_spec()
+                spec = await agy_trial.native_spec_for_session(key)
                 if session_store.get_chosen_model(key) != selected:
                     raise ModelChangedError
                 for value_name in ("selected", "expected"):
@@ -1644,9 +1644,9 @@ class WebAdapter:
                           and codex_native.cli_binary()):
             return web.json_response({"error": "该 Codex 原生模型或会话不可用"}, status=400)
         if native:
-            spec = await agy_trial.native_spec()
+            spec = await self._agy_web_spec(session_key)
             hit = agy_trial.resolve_native_choice(spec, model)
-            if not (self._agy_native_available(session_key) and hit):
+            if not hit or (session_key == config.SESSION_KEY and not engine_replay.is_gemini(model)):
                 return web.json_response({"error": "该 Antigravity 模型或会话不可用"}, status=400)
             norm_id, _meta, suffix = hit
             if norm_id != model:
@@ -2537,7 +2537,7 @@ class WebAdapter:
         conv = request.query.get("conv", "")
         key = config.resolve_session_key("web", conv) if conv else ""
         handoff = self._agy_handoff_available(key)
-        spec = await agy_trial.native_spec() if self._agy_native_available(key) else {"models": {}}
+        spec = await self._agy_web_spec(key)
         native_models = spec["models"]
         hidden = settings_store.hidden_native_models(native_models) if native_models else set()
         native_choices = {mid: meta for mid, meta in native_models.items() if mid not in hidden}
@@ -2724,11 +2724,12 @@ class WebAdapter:
 
     @classmethod
     def _agy_native_available(cls, key: str) -> bool:
-        """网页 Antigravity 会话的可用范围：普通 Web 会话和已归属 Agent 的会话，
-        排除统一主会话(main)与后台任务；新任务草稿也可直接选择。"""
-        if not key or key == config.SESSION_KEY:
-            return False
         return cls._agy_handoff_available(key)
+
+    async def _agy_web_spec(self, key: str) -> dict:
+        if not self._agy_native_available(key):
+            return {"models": {}}
+        return await agy_trial.native_spec_for_session(key)
 
     @_authed
     @_json_body

@@ -389,27 +389,90 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
 
 
 @pytest.mark.anyio
-async def test_antigravity_models_available_in_draft_but_not_main(isolated, monkeypatch):
+async def test_chat_uses_same_gemini_session_for_text_and_voice(isolated, monkeypatch):
+    from vococo.gateway import agy_tools
+    from vococo.voice import routes as voice_routes
+
     monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "test-web")
+    monkeypatch.setattr(settings_store, "_PATH", isolated / "settings.json")
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
     monkeypatch.setattr(agy_trial, "cli_binary", lambda: Path("/bin/sh"))
     monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    other = "agy-native:claude-sonnet-4-6"
 
     async def spec():
-        return native_spec_for((HIGH,))
+        data = native_spec_for((HIGH,))
+        data["models"][other] = {**data["models"][HIGH], "label": "Claude Sonnet", "base": "claude-sonnet-4-6"}
+        return data
+
+    called = []
+
+    async def stream_turn(cwd, timeout, model, prompt, *, approve, settings, allowed_tools, session_id, **kwargs):
+        called.append(session_id)
+        assert model == "gemini-4-neon" and "可以读写文件" not in prompt
+        options = json.loads(settings)
+        assert options["toolPermission"] == "strict"
+        assert {"command(*)", "write_file(*)", "edit_file(*)"} <= set(options["permissions"]["deny"])
+        for name in ("run_command", "write_file", "edit_file", "unknown_tool"):
+            assert await approve(name, {}) == "deny"
+        assert await approve("read_file", {}) == "allow"
+        if session_id is None:
+            assert "当前为聊天模式" in prompt
+            assert allowed_tools & agy_acp._tool_names(agy_tools.BRAIN_NAME, {"vococo_create_task"})
+            assert allowed_tools & agy_acp._tool_names(agy_tools.NAME, {"search_library"})
+            assert not allowed_tools & agy_acp._tool_names(
+                agy_tools.NAME, {"prepare_repository", "delete_cron_job", "delete_workbench_task"})
+        else:
+            assert "回复将被朗读" in prompt and not allowed_tools
+        yield "session", NATIVE_ID
+        yield "delta", "Gemini 测试通过。"
+        yield "done", None
 
     monkeypatch.setattr(agy_trial, "native_spec", spec)
+    monkeypatch.setattr(agy_acp, "stream_turn", stream_turn)
     adapter = WebAdapter()
+
+    async def no_server():
+        pass
+
+    monkeypatch.setattr(adapter, "_start_server", no_server)
+    runner = GatewayRunner([adapter])
     app = web.Application()
-    app.add_routes([web.get("/models", adapter._handle_models), web.post("/model", adapter._handle_model_switch)])
+    app.add_routes([web.get("/models", adapter._handle_models), web.post("/model", adapter._handle_model_switch),
+                    web.post("/send", adapter._handle_send), web.post("/chats/open", adapter._handle_chat_open)])
+    voice_routes.register_routes(app, turn_lock=adapter.voice_turn_lock)
 
     async with TestClient(TestServer(app), headers={"X-Auth-Token": "test-web"}) as client:
         draft = "local-" + uuid.uuid4().hex
         data = await (await client.get("/models", params={"conv": draft})).json()
-        assert any(item[2] == "agy-native" for item in data["choices"])
-        assert (await client.post("/model", json={"conv": draft, "model": HIGH})).status == 200
+        assert {mid for mid, _, group in data["choices"] if group == "agy-native"} == {HIGH, other}
         main = await (await client.get("/models", params={"conv": "main"})).json()
-        assert not any(item[2] == "agy-native" for item in main["choices"])
-        assert (await client.post("/model", json={"conv": "main", "model": HIGH})).status == 400
+        assert {mid for mid, _, group in main["choices"] if group == "agy-native"} == {HIGH}
+        assert (await client.post("/model", json={"conv": "main", "model": other})).status == 400
+        assert (await client.post("/model", json={"conv": "main", "model": HIGH})).status == 200
+
+        chat = await (await client.post("/chats/open", json={"new": True})).json()
+        conv = chat["conv"]
+        assert (await client.post("/model", json={"conv": conv, "model": HIGH})).status == 200
+        body = {"conv": conv, "text": "你好"}
+        assert (await client.post("/send", json=body)).status == 409
+        assert (await client.post("/send", json={**body, "agy_trial_model": HIGH})).status == 200
+        await runner._handle(adapter, await anext(adapter.receive()))
+
+        async def speak(text):
+            response = await client.post("/voice/send", params={"conv": conv}, json={"text": text, "tts": False})
+            assert response.status == 200
+            return await response.text()
+
+        answer = await speak("继续说")
+        assert "event: sentence" in answer and "Gemini 测试通过" in answer
+        assert called == [None, NATIVE_ID]
+        assert "Gemini 测试通过" in str(session_store.load_recent(conv)[-1])
+        assert "未发送给 Gemini" in await speak("password=synthetic_example_1234")
+        monkeypatch.setattr(agy_trial, "enabled", lambda: False)
+        assert "Gemini 暂不可用" in await speak("不要换模型")
+        assert called == [None, NATIVE_ID]
+        assert session_store.get_chosen_model(conv) == HIGH
 
 
 @pytest.mark.anyio

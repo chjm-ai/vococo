@@ -17,10 +17,10 @@ from anyio import WouldBlock
 from aiohttp import web
 
 from .. import config, providers
-from ..core import task_runner, tasks
+from ..core import engine_replay, task_runner, tasks
 from ..core.agent import Done, TextDelta, ToolInput, ToolStarted
 from . import notify, omni_realtime, prompts, session, stt, task_tools, tts
-from ..gateway import clarify, settings_store, task_routes
+from ..gateway import agy_trial, clarify, codex_native, settings_store, task_routes
 from ..memory import session_store
 from ..tools import selfops
 from .adapter import VoiceAdapter
@@ -239,7 +239,7 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
     user_text = ""
     synth_tts = True
     has_attachments = False
-    attachment_turn_id = None
+    stored_turn_id = None
     if is_audio:
         audio, filename, actype = await stt.read_audio(request)
         if not audio:
@@ -261,14 +261,14 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
         # TTS——sentence 事件照发(前端拿它做逐句朗读的切分),只是不带音频,
         # 省掉每句几百毫秒的合成耗时和 Qwen-TTS 的并发限流风险。
         synth_tts = bool(body.get("tts", True))
-        print(f"[voice/send] 收到文字直发: {user_text[:50]!r} tts={synth_tts}", flush=True)
+        print(f"[voice/send] 收到文字直发: {len(user_text)} 字 tts={synth_tts}", flush=True)
     # 文本累积:两段文字直发(VAD 腰斩)在 3 秒窗口内连续到达时,后段拼回前段再送
     # Claude。2026-07-22 晚修正:合并不再限定"锁还被占着"——前段那轮如果收尾特别
     # 快,锁已释放,后段就会作为全新一轮独立发出,Claude 缺前文,答非所问。窗口从
     # 前段请求"启动时刻"起算,真人两句独立的话极难挤进 3 秒,误拼风险可忽略;
     # 音频请求(带完整整句)不参与合并;干净收尾的轮次会清掉 _prev_text(见 Done 分支)。
     if not is_audio and not has_attachments and _prev_key == session.current_key() and _prev_text and (time.monotonic() - _prev_ts) < _TEXT_MERGE_WINDOW:
-        print(f"[voice/send] 文本累积合并: prev={_prev_text[-30:]!r} + {user_text[:30]!r}", flush=True)
+        print(f"[voice/send] 文本累积合并: {len(_prev_text)} + {len(user_text)} 字", flush=True)
         user_text = _prev_text + user_text
     key = session.current_key()
     conversation_lock = turn_lock(key) if turn_lock else None
@@ -351,6 +351,7 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
         first_audio_ts: list = []
         sender_task = asyncio.ensure_future(_sentence_sender(resp, sentence_queue, first_audio_ts))
         seq = 0
+        gemini_stream = None
         try:
             if is_audio:
                 text, err = await stt.transcribe(audio, filename, actype)
@@ -359,16 +360,23 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
                     return resp
                 user_text = text
                 await _sse(resp, "transcript", {"text": user_text})
-            # 语音重启后还魂:优先从 GatewayRunner 桥取(见 selfops.save_voice_resume),
-            # 再退到文件(纯语音模式无 GatewayRunner)。
+            # 语音通话跟文字聊天走同一套模型选择:本会话已选 > 网页默认 > 全局默认。
+            model = session_store.get_chosen_model(key)
+            if not model:
+                model = settings_store.get_web_default_model() or config.MODEL
+                session_store.set_chosen_model(key, model)
+            gemini = engine_replay.is_gemini(model)
+            # 语音重启续接是 SDK 的能力；Gemini 不消费其恢复记录。
             _stored_user: str | None = None
-            _voice_bridge = selfops.take_voice_resume()
-            if _voice_bridge is not None:
-                _resume_data = _voice_bridge["task"]
-                _resume_rolled = _voice_bridge["rolled_back"]
-            else:
-                _resume_data = selfops.consume_resume()
-                _resume_rolled = selfops.consume_rollback_flag()
+            _resume_data, _resume_rolled = None, False
+            if not gemini:
+                _voice_bridge = selfops.take_voice_resume()
+                if _voice_bridge is not None:
+                    _resume_data = _voice_bridge["task"]
+                    _resume_rolled = _voice_bridge["rolled_back"]
+                else:
+                    _resume_data = selfops.consume_resume()
+                    _resume_rolled = selfops.consume_rollback_flag()
             if _resume_data is not None:
                 _resume_prompt = selfops.build_resume_prompt(_resume_data, _resume_rolled)
                 _stored_user = selfops.build_resume_store_text(_resume_data, _resume_rolled)
@@ -378,30 +386,39 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
                     user_text_for_prompt += "\n\n---\n\n用户新消息:\n" + user_text
             else:
                 user_text_for_prompt = user_text or ""
-            attachment_options = {}
-            if message is not None:
+            stored_text = _stored_user if _stored_user is not None else user_text
+            refusal = ""
+            if gemini:
+                if codex_native.contains_credentials(user_text_for_prompt):
+                    refusal = "这段文字可能含凭据，未发送给 Gemini。"
+                    stored_text = "[含疑似凭据的消息未发送]"
+                elif not agy_trial.enabled() or not agy_trial.accepts_session(key):
+                    refusal = "Gemini 暂不可用，请稍后重试或手动切换模型。"
+            images, prompt_files = None, []
+            if message is not None or gemini:
+                stored_turn_id = session_store.start_turn(key, stored_text)
+                if not stored_turn_id:
+                    raise ValueError("当前聊天已关闭，本轮未发送。")
+            if message is not None and not refusal:
                 from ..gateway.core import prepare_turn_attachments
 
-                attachment_turn_id = session_store.start_turn(
-                    session.current_key(), _stored_user if _stored_user is not None else user_text,
-                )
+                images = message.images
                 user_text_for_prompt, prompt_files = prepare_turn_attachments(
-                    attachment_turn_id, user_text_for_prompt, images=message.images,
+                    stored_turn_id, user_text_for_prompt, images=images,
                     audios=message.audios, files=message.files, videos=message.videos,
                 )
-                attachment_options = {"attachments": {"images": message.images, "files": prompt_files}}
-            prompt_text = prompts.build_prompt(user_text_for_prompt)
-            # 语音通话跟文字聊天走同一套模型选择:本会话已选 > 网页默认 > 全局默认。
-            # 语音长期不传 model 参数,导致永远锁死在 config.MODEL(Claude),设置页配了
-            # 第三方或文字聊天切过模型都不生效。
-            model = session_store.get_chosen_model(session.current_key())
-            if not model:
-                model = settings_store.get_web_default_model() or config.MODEL
-                session_store.set_chosen_model(session.current_key(), model)
+            if gemini:
+                gemini_stream = agy_trial.stream_native(
+                    key, stored_turn_id, model, user_text_for_prompt, refusal,
+                    images=images, files=prompt_files, voice=True,
+                )
+                events = gemini_stream
+            else:
+                attachment_options = {"attachments": {"images": images, "files": prompt_files}} if message is not None else {}
+                events = session.run_turn(prompts.build_prompt(user_text_for_prompt), model=model,
+                                          extra_mcp_servers=task_tools.build_server(), **attachment_options)
             filler_sent = False
-            async for ev in session.run_turn(
-                prompt_text, model=model, extra_mcp_servers=task_tools.build_server(), **attachment_options,
-            ):
+            async for ev in events:
                 if (
                     isinstance(ev, ToolStarted) and ev.parent_id is None
                     and not filler_sent and not full_text and not stop_event.is_set()
@@ -437,8 +454,9 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
                     await sender_task
                     t_first_audio = first_audio_ts[0] if first_audio_ts else 0.0
                     reply = ev.reply
-                    if attachment_turn_id is not None:
-                        session_store.finish_turn(attachment_turn_id, reply.text)
+                    if stored_turn_id is not None:
+                        session_store.finish_turn(stored_turn_id, reply.text, session_key=key,
+                                                  failed=reply.is_error, agy_usage=reply.agy_usage)
                         if session_store.get_title(session.current_key()) in (None, "", "新聊天"):
                             session_store.set_title(session.current_key(), user_text[:40])
                     else:
@@ -476,15 +494,15 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
             # 说过的话不能凭空消失,新一轮的历史里也该看得到"上一句只答了一半"。
             # Claude 侧的停止生成由 stream_turn 自己的取消分支负责(interrupt CLI)。
             print(f"[voice/send] 本轮中止({type(exc).__name__}),已生成 {len(full_text)} 字", flush=True)
-            if user_text:
+            if user_text or stored_turn_id:
                 try:
                     partial = (
                         full_text + " …(话没说完,被下一句打断了)"
                         if full_text.strip()
                         else "(这句还没来得及回答,就被下一句打断了)"
                     )
-                    if attachment_turn_id is not None:
-                        session_store.finish_turn(attachment_turn_id, partial)
+                    if stored_turn_id is not None:
+                        session_store.finish_turn(stored_turn_id, partial, session_key=key)
                     else:
                         session.append(user_text, partial)
                 except Exception:  # noqa: BLE001 —— 落库失败不该在取消路径上再抛
@@ -494,8 +512,8 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
             # ——语音场景用户根本不看屏幕,表现就是"发了消息没反应",日志还查无此轮。
             import traceback
             print(f"[voice/send] 本轮异常: {exc!r}\n{traceback.format_exc()}", flush=True)
-            if attachment_turn_id is not None:
-                session_store.finish_turn(attachment_turn_id, full_text or f"(本轮出错:{exc})")
+            if stored_turn_id is not None:
+                session_store.finish_turn(stored_turn_id, full_text or f"(本轮出错:{exc})", session_key=key, failed=True)
             try:
                 await _sse(resp, "done", {"full_text": full_text, "error": str(exc)})
             except (ConnectionResetError, RuntimeError):
@@ -507,6 +525,8 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
                 t.cancel()
             if _stop_event is stop_event:
                 _stop_event = None
+            if gemini_stream is not None:
+                await gemini_stream.aclose()
     finally:
         if clarify_token is not None:
             clarify.reset_current(clarify_token)

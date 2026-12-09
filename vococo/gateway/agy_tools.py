@@ -66,6 +66,10 @@ def _denied(name: str, denied: set[str]) -> bool:
                             "mcp__vococo", f"mcp__{NAME}"), denied)
 
 
+def chat_builtins(denied) -> set[str]:
+    return {name for name in (*_READ, *_SCOPED_BUILTINS) if not _denied(name, denied)}
+
+
 def scoped_builtins(denied) -> set[str]:
     read_denied = _matches_denied(("Read", "read_file"), denied)
     return set() if read_denied else {name for name in _SCOPED_BUILTINS if not _denied(name, denied)}
@@ -243,6 +247,7 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
                 repository_setup: agy_repository.Setup | None = None, source_scope: dict | None = None):
     from ..memory import agents
     from ..tools import danger
+    from .agy_trial import chat_session
     from .settings_store import vococo_enabled
 
     current = clarify.current()
@@ -262,9 +267,13 @@ async def mount(session_key: str, turn_id: int, workspace: str, *, external: _Ex
     elif vococo_enabled() and dispatch is not None:
         tools = await _brain_tools(session_key, denied, dispatch.skills)
     elif vococo_enabled():
-        allowed = scoped_builtins(denied) if source_scope is not None else None
-        tools = {name: tool for name, tool in _registry().items()
-                 if (allowed is None or name in allowed) and not _denied(name, denied)}
+        if source_scope is not None:
+            allowed = scoped_builtins(denied)
+        elif chat_session(session_key):
+            allowed = chat_builtins(denied)
+        else:
+            allowed = {name for name in _registry() if not _denied(name, denied)}
+        tools = {name: tool for name, tool in _registry().items() if name in allowed}
     else:
         tools = {}
     if not tools:
