@@ -1892,7 +1892,7 @@ class WebAdapter:
         fields = dict(job_id=job["id"], title=job.get("name") or "定时任务",
                       schedule_desc=scheduler.describe_schedule(job.get("schedule", {})),
                       enabled=bool(job.get("enabled")), last_status=job.get("last_status"),
-                      reminders_enabled=job.get("reminders_enabled") is not False,
+                      reminders_enabled=job.get("reminders_enabled"),
                       model=job.get("model"), agent_id=job.get("agent_id"))
         if not summary:
             # 只有旧客户端和单条详情需要原始配置（schedule 可能含 Webhook 密钥）。
@@ -2047,10 +2047,10 @@ class WebAdapter:
     async def _handle_cron_reminders(self, request: web.Request, body: dict) -> web.Response:
         from ...cron import scheduler
 
-        if not isinstance(body, dict):
+        if not isinstance(body, dict) or "reminders_enabled" not in body:
             return web.json_response({"error": "提醒设置格式无效"}, status=400)
-        job_id, enabled = body.get("id"), body.get("reminders_enabled")
-        if not isinstance(job_id, str) or not job_id.strip() or type(enabled) is not bool:
+        job_id, enabled = body.get("id"), body["reminders_enabled"]
+        if not isinstance(job_id, str) or not job_id.strip() or (enabled is not None and type(enabled) is not bool):
             return web.json_response({"error": "缺少任务 ID 或提醒开关无效"}, status=400)
         if not await asyncio.to_thread(scheduler.set_job_reminders, job_id.strip(), enabled):
             return web.json_response({"error": "任务不存在"}, status=404)

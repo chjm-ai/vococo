@@ -794,8 +794,8 @@ const menu=()=>cronReminderMenuItems(job)[0];
 (async()=>{
   const b={isConnected:true};
   assert.deepEqual(cronReminderMenuItems({job_id:'old'}),[]);
-  assert.equal(menu().label,'关闭提醒');
-  assert.equal(cronReminderMenuItems(summary)[0].label,'开启提醒');
+  assert.equal(menu().label,'关闭主动提醒');
+  assert.equal(cronReminderMenuItems(summary)[0].label,'设为完成也提醒');
   const first=menu().run(b); void menu().run(b);
   assert.equal(calls.length,1); assert.equal(b.disabled,true);
   finish({}); await first;
@@ -803,12 +803,17 @@ const menu=()=>cronReminderMenuItems(job)[0];
   const off=menu().run(b);
   convMenuEl=null; apMenuEl=matching; b.isConnected=false;
   finish({reminders_enabled:false}); await off;
-  assert.equal(calls[1].body.reminders_enabled,false); assert.equal(menu().label,'开启提醒');
+  assert.equal(calls[1].body.reminders_enabled,false); assert.equal(menu().label,'设为完成也提醒');
   assert.equal(apMenuEl,null); assert.equal(closes,1);
   convMenuEl=matching;
   const on=menu().run(b); finish({reminders_enabled:true}); await on;
-  assert.equal(calls[2].body.reminders_enabled,true); assert.equal(menu().label,'关闭提醒');
+  assert.equal(calls[2].body.reminders_enabled,true); assert.equal(menu().label,'关闭主动提醒');
   assert.equal(summary.reminders_enabled,true); assert.equal(refresh,2); assert.equal(closes,2);
+  const restore=cronReminderMenuItems(job).find(item=>item.label==='恢复默认提醒').run(b);
+  assert.equal(calls[3].body.reminders_enabled,null);
+  finish({reminders_enabled:null}); await restore;
+  assert.equal(summary.reminders_enabled,null);
+  assert.deepEqual(cronReminderMenuItems(job).map(item=>item.label),['设为完成也提醒','关闭主动提醒']);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)

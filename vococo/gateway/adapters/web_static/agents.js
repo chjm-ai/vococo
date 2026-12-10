@@ -913,9 +913,13 @@ function renderAgentEmpty(a){
 function refreshAgentPanelIf(tabs){
   if(!$("#agentPanel").hidden && tabs.includes(S.agentPanelTab)) renderAgentPanel();
 }
-// 服务端推 agent_run:某 Agent 的主会话刚写进一条定时结果
+// 动态更新不写主会话；旧事件或委托结果仍按主会话新消息处理。
 const agentRunRevisions={};
 async function onAgentRun(e){
+  if(e.history_changed===false){
+    if(currentAgent()?.main_conv===e.conv) refreshAgentPanelIf(["feed"]);
+    return;
+  }
   const revision=agentRunRevisions[e.conv]=(agentRunRevisions[e.conv]||0)+1;
   delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
   setSidebarReview(e.conv,true);

@@ -143,6 +143,29 @@ async def test_reflect_push_failure_keeps_saved_message(cron_env, monkeypatch):
     assert session_store.load_history(scheduler.config.SESSION_KEY)[-1]["assistant"].endswith("可找回的摘要")
 
 
+@pytest.mark.anyio
+async def test_visible_memory_audit_persists_report_and_acknowledges(cron_env, monkeypatch):
+    job = scheduler.create_job(name="记忆复盘", prompt="", schedule={"kind": "cron", "expr": "0 23 * * *"},
+                               mode="script", command="python -m vococo.memory.audit_cli")
+    queued = {"id": "test-receipt", "text": "自动修复 2 处 · 待确认 1 项"}
+    audit.save_result(audit.AuditResult("", {"version": 1, "outbox": queued}))
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return f"{audit.REPORT_TITLE}\n\n{queued['text']}\n##CRON_SIGNAL:0##\n".encode(), None
+
+    async def start(*_args):
+        return Process()
+
+    monkeypatch.setattr(scheduler, "_start_script_process", start)
+    await scheduler._run_script_job(job, _noop_coro)
+    saved = session_store.load_history(job["conv"])
+    assert len(saved) == 1 and saved[0]["events"][0]["key"] == "memory-audit:test-receipt"
+    assert audit.pending_report() == {}
+
+
 # ── _run_job:触发后落进专属会话,job_id 与 task_id 独立映射 ───────────────────────
 
 
@@ -267,7 +290,7 @@ def _terminal_task(job, status="done", text=""):
 
 
 @pytest.mark.anyio
-async def test_completion_entry_persists_status_and_pushes_web(cron_env, monkeypatch):
+async def test_completion_entry_persists_status_without_default_success_push(cron_env, monkeypatch):
     job = scheduler.create_job(
         name="晨间简报", prompt="汇总今天安排", schedule={"kind": "cron", "expr": "0 8 * * *"}
     )
@@ -285,12 +308,11 @@ async def test_completion_entry_persists_status_and_pushes_web(cron_env, monkeyp
     assert updated["last_status"] == "success"
     assert updated["last_run_at"] is not None
 
-    assert pushes == [("web", job["conv"], pushes[0][2])]
-    assert "今天没什么特别的" in pushes[0][2]
+    assert pushes == []
 
 
 @pytest.mark.anyio
-async def test_completion_entry_also_pushes_extra_target(cron_env, monkeypatch):
+async def test_completion_entry_preserves_explicit_extra_target(cron_env, monkeypatch):
     job = scheduler.create_job(
         name="每周复盘", prompt="回顾这周", schedule={"kind": "cron", "expr": "0 21 * * 0"},
         target={"platform": "web", "chat_id": "conv1"},
@@ -305,7 +327,7 @@ async def test_completion_entry_also_pushes_extra_target(cron_env, monkeypatch):
     task = _terminal_task(job, text="本周进展良好")
     await task_events.emit_terminal(task["id"])
 
-    assert pushes == [("web", job["conv"]), ("web", "conv1")]
+    assert pushes == [("web", "conv1")]
 
 
 @pytest.mark.anyio
@@ -640,8 +662,7 @@ async def test_different_error_or_success_resets_streak(cron_env, monkeypatch):
     await scheduler._push_job_result(job["id"], "success", "ok", fake_push)
     await scheduler._push_job_result(job["id"], "error", "PARSE_FAIL", fake_push)  # 成功过 → 从 1 算
 
-    assert len(pushes) == 4
-    assert not any("不再推送" in t for t in pushes)
+    assert pushes == ["BLOCKED", "PARSE_FAIL", "PARSE_FAIL"]
     updated = next(j for j in scheduler.load_jobs() if j["id"] == job["id"])
     assert updated["fail_streak"] == 1 and updated["enabled"] is True
 
@@ -728,7 +749,7 @@ async def test_run_script_job_no_signal_skips_llm(cron_env, monkeypatch):
     updated = next(j for j in scheduler.load_jobs() if j["id"] == job["id"])
     assert updated["last_status"] == "success"
     assert updated["last_run_at"] is not None
-    assert pushes and "没有新/改动的笔记" in pushes[0][2]
+    assert pushes == []
 
 
 @pytest.mark.anyio

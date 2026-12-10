@@ -9,17 +9,17 @@ job 结构:
   "schedule": {"kind": "cron", "expr": "0 8 * * *"}        # 或 {"kind":"interval","minutes":60} / {"kind":"once","run_at": <epoch>}
   # 事件触发(见 cron/events.py):{"kind":"webhook","secret":"..."} / {"kind":"watch","path":"/目录","glob":"*.m4a"}
   "conv": "session:<uuid>",   # 该任务专属会话,历次运行结果落在这里(侧栏可点开看)
-  "target": {"platform": "web", "chat_id": "conv1"},  # 额外推送目标(可选,不填就只落会话+系统推送)
+  "target": {"platform": "web", "chat_id": "conv1"},  # 显式额外投递目标（可选）
   "cwd": "/path/to/project",  # 项目根目录;执行时若为 git 仓库会开专属 worktree
   "model": null, "enabled": true,
-  "reminders_enabled": true,  # 只控制任务的主动提醒，不影响运行结果、未读和显式投递目标
+  "reminders_enabled": null,  # 默认仅提醒异常、一次性任务和有送达回执的巡检；true 也提醒常规完成；false 关闭主动提醒
   "next_run_at": null, "last_run_at": null, "last_status": null,
   "mode": "script",              # 可选,不填/其它值 = 默认 Agent 任务(下面走 task_runner)
   "command": "python xxx.py",    # mode=="script" 时必填:直接跑的 shell 命令
   "summarize_prompt": "...",     # mode=="script" 可选:命令输出有信号时才用它总结
   "failure_policy": "default",   # default / always_notify / always_notify_script
   "track_script_runs": false,    # 脚本运行编号、未确认通知与补播协议；脚本需配合
-  "agent_id": "b4f34820e8",      # 可选:所属 Agent(memory/agents.py),结果另复制一份到它的主会话
+  "agent_id": "b4f34820e8",      # 可选:所属 Agent(memory/agents.py),用于运行记录归属
 }
 
 2026-07-29 通用化:cron 触发的每一轮执行,不再自己起一个孤立的 run_turn(无历史、
@@ -41,7 +41,8 @@ job 结构:
 "有事"防止吞掉未知格式的输出)才用 providers.sidecar_chat 顺手总结一次
 (同样不是完整 Agent 会话,没有工具/系统提示开销)。
 特例:成功退出、信号 0 且除标记外没有任何输出 → 完全静默(不落会话、不推送),
-给"没事别打扰"的高频巡检用。
+给"没事别打扰"的高频巡检用。脚本成功运行但发现需要处理的问题时，可独占一行输出
+##CRON_ATTENTION##，触发异常通知但不把巡检本身算作执行失败。
 """
 from __future__ import annotations
 
@@ -115,12 +116,15 @@ def set_job_enabled(job_id: str, enabled: bool) -> dict | None:
 
 
 @_with_jobs_lock
-def set_job_reminders(job_id: str, enabled: bool) -> bool:
+def set_job_reminders(job_id: str, enabled: bool | None) -> bool:
     jobs = load_jobs(migrate=False)
     job = next((j for j in jobs if j["id"] == job_id), None)
     if job is None:
         return False
-    job["reminders_enabled"] = enabled
+    if enabled is None:
+        job.pop("reminders_enabled", None)
+    else:
+        job["reminders_enabled"] = enabled
     save_jobs(jobs)
     return True
 
@@ -262,7 +266,7 @@ def create_job(
     *, name: str, prompt: str, schedule: dict, target: dict | None = None,
     model: str | None = None, cwd: str | None = None, mode: str | None = None,
     command: str | None = None, summarize_prompt: str | None = None,
-    agent_id: str | None = None,
+    agent_id: str | None = None, reminders_enabled: bool | None = None,
 ) -> dict:
     """新建一个 cron 任务并落盘,返回该任务。接受建议(accept_suggestion)或管理界面
     直接新建都走这一个入口,不搞第二套引擎。每个任务自带一条专属会话(conv),
@@ -295,6 +299,8 @@ def create_job(
         job.update(mode=mode, command=command, summarize_prompt=summarize_prompt)
     if agent_id:
         job["agent_id"] = agent_id
+    if reminders_enabled is not None:
+        job["reminders_enabled"] = reminders_enabled
     _bind_job_session(job)
     jobs.append(job)
     save_jobs(jobs)
@@ -654,7 +660,7 @@ def run_now(job_id: str) -> dict | None:
 async def _push_job_result(
     job_id: str, status: str, text: str, push: PushFn, metrics: dict | None = None,
     silent: bool = False, run_id: str | None = None, session_key: str | None = None,
-    turn_id: int | None = None,
+    turn_id: int | None = None, *, needs_attention: bool = False,
 ) -> dict | None:
     """脚本结果进入统一完成入口；保留总览到实际结果轮次的关联。"""
     from ..core import completion
@@ -669,10 +675,20 @@ async def _push_job_result(
     event = completion.Completion(
         session_key or job["conv"], "failed" if status == "error" else "done", text,
         turn_id=turn_id, run_id=run_id or "", job_id=job_id, metrics=metrics, silent=silent,
+        needs_attention=needs_attention,
     )
     completion.register_policy(_prepare_completion)
     delivered = await completion.publish(event)
     return event.job if delivered or silent else None
+
+
+def _completion_reminder_enabled(job: dict, event) -> bool:
+    setting = job.get("reminders_enabled")
+    if setting is not None:
+        return setting is True
+    # 以本轮是否取得回执编号为准，避免途中编辑任务模式导致误确认。
+    return bool(event.run_id or event.needs_attention or event.status == "failed"
+                or (job.get("schedule") or {}).get("kind") == "once")
 
 
 def _prepare_completion(event) -> None:
@@ -697,17 +713,15 @@ def _prepare_completion(event) -> None:
     event.job = job
     if event.silent:
         return
-    reminders_enabled = job.get("reminders_enabled") is not False
-    # 已主动静音的任务仍可手动查看每次结果；重复错误不恢复对外推送。
-    event.silent = quiet and reminders_enabled
+    event.notify = _completion_reminder_enabled(job, event)
+    # 关闭提醒不影响结果未读；重复失败仍沿用通知去重与补播规则。
+    event.silent = quiet and event.notify
     if quiet:
         event.copies.clear()
+    # 运行记录保留源轮正文，任务转移归属后仍能定位原结果；附注只给通知。
+    _record_agent_run(job, status, event.text, event.metrics, source_turn_id=event.turn_id)
     event.text += notice
     event.title = job.get("name") or event.title
-    # 静音任务仍记运行记录，但不自动复制到 Agent 主会话制造额外未读。
-    _record_agent_run(job, status, event.text, event.metrics,
-                      to_main=not quiet and reminders_enabled,
-                      source_turn_id=event.turn_id)
     target = job.get("target") or {}
     if not quiet and target.get("platform") and target.get("chat_id") is not None:
         event.copies.append((target["platform"], str(target["chat_id"]), event.text))
@@ -760,21 +774,25 @@ def _track_failure(job: dict, status: str, text: str) -> tuple[bool, str]:
 
 
 def _record_agent_run(
-    job: dict, status: str, text: str, metrics: dict | None, *, to_main: bool = True,
-    source_turn_id: int | None = None,
+    job: dict, status: str, text: str, metrics: dict | None, *, source_turn_id: int | None = None,
 ) -> None:
-    """挂在某个 Agent 名下:记进动态;to_main 时再复制一份到它的主会话(只落库 + 刷新,不发系统推送)。"""
     if not job.get("agent_id"):
         return
     from ..memory import agents
 
     try:
-        agents.record_run(job["agent_id"], job, status, text, metrics=metrics, to_main=to_main, source_turn_id=source_turn_id)
-    except Exception as exc:  # noqa: BLE001 —— 复制失败不影响任务本身
-        print(f"[cron] 结果复制到 Agent 主会话失败:{exc}", flush=True)
+        agent = agents.get(job["agent_id"])
+        if agent is None:
+            return
+        agents.record_run(agent["id"], job, status, text, metrics=metrics,
+                          to_main=False, source_turn_id=source_turn_id)
+        task_events._bridge_event({"type": "agent_run", "conv": agent["main_conv"], "history_changed": False})
+    except Exception as exc:  # noqa: BLE001 —— 动态写入失败不影响任务本身
+        print(f"[cron] 写入 Agent 运行记录失败:{exc}", flush=True)
 
 
 _SIGNAL_RE = re.compile(r"[ \t]*##CRON_SIGNAL:([01])##[ \t]*\n?")
+_ATTENTION_RE = re.compile(r"^[ \t]*##CRON_ATTENTION##[ \t]*(?:\n|$)", re.MULTILINE)
 _script_running: set[str] = set()  # 脚本任务正在跑的 job_id,防同一任务并发触发
 _script_tasks: dict[str, asyncio.Task] = {}  # 包含尚未进入协程的脚本,删除时也能取消
 _script_processes: dict[str, asyncio.subprocess.Process] = {}
@@ -972,6 +990,7 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
             detail = str(exc) or type(exc).__name__
             raw, ok = f"脚本执行出错:{detail}", False
 
+        raw, attention_markers = _ATTENTION_RE.subn("", raw)
         m = _SIGNAL_RE.search(raw)
         has_signal = (m.group(1) == "1") if m else True
         stripped = _SIGNAL_RE.sub("", raw).strip()
@@ -981,7 +1000,7 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
             stripped = warning + ("\n\n" + stripped if stripped else "")
         # 静默约定:成功 + 信号 0 + 除标记外没有任何输出 = "没事别打扰"——只回填
         # last_run_at/last_status,不落会话、不推送(如询盘快扫无新回复时)。
-        if ok and m and not has_signal and not stripped:
+        if ok and m and not has_signal and not stripped and not attention_markers:
             silent = True
             await _push_job_result(job_id, "success", "", push, silent=True, run_id=run_id, session_key=conv)
             if run_id:
@@ -1005,7 +1024,8 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
             turn_id = session_store.start_turn(conv, f"[脚本任务] {job.get('name','')}")
             session_store.finish_turn(turn_id, text, session_key=conv)
         delivered = await _push_job_result(job_id, "success" if ok else "error", text, push,
-                                           run_id=run_id, session_key=conv, turn_id=turn_id)
+                                           run_id=run_id, session_key=conv, turn_id=turn_id,
+                                           needs_attention=bool(attention_markers or report_id))
         if report_id:
             from ..memory import audit
 

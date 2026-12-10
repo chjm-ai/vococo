@@ -329,6 +329,7 @@ def main():
 
     print(f"\n抓到 {len(all_jobs)} 条,新增 {len(new_jobs)} 条(★=方向关键词命中数)")
     if problems:
+        print("##CRON_ATTENTION##")
         print("部分来源异常:")
         for n, s in problems.items():
             print(f"  - {n}: {s} — {HINTS[s]}")

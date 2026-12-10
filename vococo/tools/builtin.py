@@ -462,8 +462,10 @@ def _resolve_job(ref: str, jobs: list[dict]) -> dict | None:
     "(如 iPhone 快捷指令、GitHub),链接在 Web 定时任务编辑页复制;trigger='watch' + watch_path"
     "(绝对路径目录)+ 可选 watch_glob(如 '*.m4a')→ 目录里出现新文件/文件改动时触发。"
     "事件内容会随指令一起交给任务(脚本任务经环境变量 VOCOCO_EVENT / VOCOCO_EVENT_FILES 拿到)。\n"
-    "agent_id:可选,任务归到哪个 Agent 名下(结果会进它的主会话);省略时归当前会话所属的 Agent,"
-    "传 'none' 表示不归任何 Agent。",
+    "agent_id:可选,任务归到哪个 Agent 的定时页;省略时归当前会话所属的 Agent,"
+    "传 'none' 表示不归任何 Agent。reminders_enabled:可选,用户明确要求每次提醒时传 true;"
+    "要求关闭提醒时传 false。默认周期任务仅提醒异常,一次性提醒正常送达。"
+    "脚本成功但发现需人工处理的异常,可单独输出一行 ##CRON_ATTENTION##。",
     {
         "type": "object",
         "properties": {
@@ -480,6 +482,7 @@ def _resolve_job(ref: str, jobs: list[dict]) -> dict | None:
             "command": {"type": "string"},
             "summarize_prompt": {"type": "string"},
             "agent_id": {"type": "string"},
+            "reminders_enabled": {"type": "boolean"},
         },
         "required": ["name", "prompt"],
     },
@@ -499,6 +502,9 @@ async def add_cron_job(args: dict) -> dict:
     mode = args.get("mode")
     command = args.get("command")
     summarize_prompt = args.get("summarize_prompt")
+    reminders_enabled = args.get("reminders_enabled")
+    if reminders_enabled is not None and type(reminders_enabled) is not bool:
+        return _ok("reminders_enabled 必须为布尔值。")
     requested_cwd = args.get("cwd")
     if requested_cwd is not None and not isinstance(requested_cwd, str):
         return _ok("cwd 必须是字符串。")
@@ -556,13 +562,15 @@ async def add_cron_job(args: dict) -> dict:
         detail += f" — 归属 Agent:{agent['name']}"
     if mode == "script":
         detail += f"\n脚本命令:\n{command}"
+    if reminders_enabled is not None:
+        detail += " — 每次完成提醒" if reminders_enabled else " — 关闭主动提醒"
     if not await danger.require_approval("创建定时任务", detail):
         return _ok(f"🛑 未批准创建任务「{name}」,已跳过。")
 
     job = scheduler.create_job(
         name=name, prompt=prompt, schedule=schedule, model=model, cwd=cwd,
         mode=mode, command=command, summarize_prompt=summarize_prompt,
-        agent_id=agent["id"] if agent else None,
+        agent_id=agent["id"] if agent else None, reminders_enabled=reminders_enabled,
     )
     msg = f"✅ 已创建任务「{name}」({_sched_desc(job['schedule'])}),id={job['id']}。"
     if job["schedule"].get("kind") == "webhook":

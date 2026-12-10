@@ -164,6 +164,7 @@ def test_result_push_releases_lock_before_await(cron_path, monkeypatch):
 
     job = scheduler.create_job(name="结果", prompt="x", agent_id="dead000001",
                                schedule={"kind": "interval", "minutes": 1})
+    scheduler.set_job_reminders(job["id"], True)
 
     def disable_during_push():
         if not scheduler.JOBS_LOCK.acquire(timeout=2):

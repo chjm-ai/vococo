@@ -129,9 +129,12 @@ async def test_dispatched_execution_uses_same_completion_after_saving_result(out
     key = tasks.session_key(row["id"])
     assert tasks.get(row["id"])["status"] == status
     assert session_store.load_history(key)[-1]["assistant"]
-    assert len(outbox) == 1
-    assert outbox[0]["conv"] == _conv_id_for_key(key)
-    assert outbox[0]["kind"] == {"done": "done", "failed": "error", "cancelled": "cancelled"}[status]
+    if origin == "cron" and status != "failed":
+        assert outbox == []
+    else:
+        assert len(outbox) == 1
+        assert outbox[0]["conv"] == _conv_id_for_key(key)
+        assert outbox[0]["kind"] == {"done": "done", "failed": "error", "cancelled": "cancelled"}[status]
     assert len([event for event in events if event["type"] == "done"]) == 1
     assert legacy_pushes == []
 
@@ -393,8 +396,32 @@ async def test_opted_out_script_is_acknowledged_without_phone_delivery(outbox):
 
 
 @pytest.mark.anyio
-async def test_muted_script_is_not_acknowledged_without_delivery(outbox, monkeypatch):
+async def test_in_flight_tracked_script_needs_receipt_even_after_job_mode_changes(outbox, monkeypatch):
     monkeypatch.setattr(config, "PUSH_ON_DONE", False)
     job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60})
+    # 已取得回执编号的脚本完成前，任务被改为 Agent 模式。
     assert await scheduler._push_job_result(job["id"], "success", "待补播结果", None, run_id="pending") is None
     assert outbox == []
+
+
+@pytest.mark.anyio
+async def test_once_job_reminds_by_default(outbox):
+    import time
+
+    job = scheduler.create_job(name="喝水提醒", prompt="提醒喝水", schedule={"kind": "once", "run_at": time.time() + 60})
+    await scheduler._push_job_result(job["id"], "success", "记得喝水", None)
+    assert [(push["conv"], push["body"]) for push in outbox] == [(job["conv"], "记得喝水")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reminders_enabled", [None, False])
+async def test_script_attention_alert_does_not_mark_run_failed(outbox, reminders_enabled):
+    job = scheduler.create_job(name="巡检", prompt="检查", schedule={"kind": "interval", "minutes": 60},
+                               mode="script", command="printf '需处理的异常\\n##CRON_ATTENTION##\\n##CRON_SIGNAL:1##\\n'",
+                               reminders_enabled=reminders_enabled)
+    await scheduler._run_script_job(job, None)
+    assert session_store.load_history(job["conv"])[-1]["assistant"] == "需处理的异常"
+    assert scheduler.load_jobs()[0]["last_status"] == "success"
+    assert [(push["conv"], push["kind"]) for push in outbox] == (
+        [(job["conv"], "error")] if reminders_enabled is None else []
+    )

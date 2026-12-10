@@ -24,6 +24,8 @@ class Completion:
     silent: bool = False
     copies: list[tuple[str, str, str]] = field(default_factory=list)
     job: dict | None = None
+    notify: bool = True
+    needs_attention: bool = False
     id: str = field(default_factory=lambda: uuid4().hex)
 
 
@@ -85,11 +87,10 @@ async def publish(event: Completion) -> bool:
 
 
 async def _deliver(event: Completion) -> bool:
-    phone_muted = (event.job or {}).get("reminders_enabled") is False
-    # 单任务主动静音是有意不投递，不应让有回执的巡检脚本反复补播。
-    receipts = [True] if phone_muted else []
+    # 有意不发系统推送不算投递失败；显式副本仍须单独确认。
+    receipts = [] if event.notify else [True]
     try:
-        if config.PUSH_ON_DONE and not phone_muted:
+        if config.PUSH_ON_DONE and event.notify:
             receipts.append(bool(await _send_push(event)))
     except Exception as error:
         print(f"[completion] {event.session_key} 系统推送失败:{error}", flush=True)
@@ -114,8 +115,10 @@ async def _send_push(event: Completion) -> int:
     conv = "main" if event.session_key == config.SESSION_KEY else config.conversation_id_for_key(event.session_key)
     title = session_store.get_title(event.session_key) or event.title or config.PERSONA_NAME
     prefix = {"done": "完成", "failed": "失败", "cancelled": "已取消"}[event.status]
+    kind = {"done": "done", "failed": "error", "cancelled": "cancelled"}[event.status]
+    if event.needs_attention and event.status == "done":
+        prefix, kind = "需要处理", "error"
     return await PUSH.notify(
-        title=f"{prefix}:{title}", body=event.text or prefix, conv=conv,
-        kind={"done": "done", "failed": "error", "cancelled": "cancelled"}[event.status],
+        title=f"{prefix}:{title}", body=event.text or prefix, conv=conv, kind=kind,
         tag=f"completion-{event.session_key}-{event.turn_id or event.run_id or event.id}",
     )
