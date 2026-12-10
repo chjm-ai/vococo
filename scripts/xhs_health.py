@@ -137,6 +137,7 @@ def main() -> None:
             print("- " + b)
         if ok:
             print("正常的:" + "、".join(ok))
+        print("##CRON_ATTENTION##")
         print("##CRON_SIGNAL:1##")
     else:
         print("✅ 小红书链路正常:" + "、".join(ok))

@@ -1417,9 +1417,14 @@ async function fetchCronJobDetail(id){
 const cronReminderSaves=new Set();
 function cronReminderMenuItems(job){
   const {job_id:id,reminders_enabled:current}=job;
-  if(typeof current!=="boolean") return [];
-  return [{icon:"bell",label:current?"关闭提醒":"开启提醒",keepOpen:true,cronReminderId:id,
-    run:button=>saveCronReminders(id,!current,button)}];
+  if(![null,true,false].includes(current)) return [];
+  const option=(value,label)=>({icon:"bell",label,keepOpen:true,cronReminderId:id,
+    run:button=>saveCronReminders(id,value,button)});
+  return [
+    ...(current!==true ? [option(true,"设为完成也提醒")] : []),
+    ...(current!==false ? [option(false,"关闭主动提醒")] : []),
+    ...(current!==null ? [option(null,"恢复默认提醒")] : []),
+  ];
 }
 function closeCronReminderMenus(id){
   const item=`[data-cron-reminder-id="${CSS.escape(id)}"]`;

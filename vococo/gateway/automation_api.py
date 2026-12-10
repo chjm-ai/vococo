@@ -43,7 +43,7 @@ async def overview(request):
                 active[task['job_id']] = task['status']
     for job in data['jobs']:
         raw = by_id[job['id']]
-        job['reminders_enabled'] = raw.get('reminders_enabled') is not False
+        job['reminders_enabled'] = raw.get('reminders_enabled')
         job['activity'] = ('running' if scheduler.script_session_busy(raw.get('conv') or 'task:' + job['id'])
                            else active.get(job['id'], ''))
         schedule = raw.get('schedule') or {}

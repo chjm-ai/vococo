@@ -10,9 +10,8 @@
     (新建 Agent 且没指定目录时,默认工作目录不在这里,而在 config.AGENT_WORKSPACES_DIR/<id>,
      避开 vococo 仓库;2026-10-12 之前建的可能还留着 workspace/)
 - 工作目录 = 项目文件夹(会话 key 里的 p<hash>);子会话就是这个项目下原有的会话,不搬数据。
-- 主会话固定为 web:p<hash>:main(通用 Agent 为全局主会话)。定时任务带 agent_id,
-  跑完后结果除了落任务自己的会话,还会复制一份到所属 Agent 的主会话(record_run),
-  并记进 agent_runs 表(右侧面板「动态」读它)。
+- 主会话固定为 web:p<hash>:main(通用 Agent 为全局主会话)。定时任务结果留在自己的会话，
+  所属 Agent 通过 agent_runs 表查看「动态」，不在主会话复制结果。
 - 这个 Agent 名下的会话和定时任务,每轮都把 AGENT.md / GOAL.md / PLAN.md / NOTES.md / 关联清单
   作为 system_prompt_extra 带进提示词(prompt_extra_for_session)。
 
