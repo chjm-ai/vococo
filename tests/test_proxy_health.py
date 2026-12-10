@@ -14,7 +14,9 @@
 """
 from __future__ import annotations
 
+import http.server
 import json
+import threading
 import time
 
 import anyio
@@ -32,6 +34,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy_health, "BOOT_TRIES", 2)
     want = ["gpt-6.1-sol", "gpt-6-astra"]
     monkeypatch.setattr(proxy_health, "target", lambda: (want, "http://127.0.0.1:8317", "sk-x"))
+    monkeypatch.setattr(proxy_health, "_mgmt_target", lambda w, b: "")
+    monkeypatch.setattr(proxy_health, "_last_cooldown_probe", 0.0)
     return want
 
 
@@ -299,3 +303,253 @@ def test_alert_blocking_does_not_hang_callers(sent, monkeypatch):
     t0 = time.time()
     assert alerts.alert_blocking("k4", "标题", "正文", timeout=1) is False
     assert time.time() - t0 < 5  # 报错链路不许拖住调用方(如假死看门狗的自杀线程)
+
+
+# ── 假冷却检测与自愈 ─────────────────────────────────────────────────────────
+
+
+def _codex_cred(name: str, *, disabled=False, unavailable=False, provider="codex", cooldowns=None):
+    if cooldowns is None:
+        cooldowns = [{"scope": "credential", "reason": "credential_quota"}] if unavailable else []
+    return {
+        "name": name,
+        "provider": provider,
+        "type": provider,
+        "account_type": "oauth",
+        "disabled": disabled,
+        "unavailable": unavailable,
+        "cooldowns": cooldowns,
+        "auth_index": f"idx-{name}",
+        "id_token": {"chatgpt_account_id": f"acc-{name}"},
+    }
+
+
+def _mock_cooldown(monkeypatch, files_seq, usage_body):
+    monkeypatch.setattr(proxy_health, "_mgmt_target", lambda w, b: "mgmt-k")
+    if hasattr(files_seq, "__next__"):
+        monkeypatch.setattr(proxy_health, "_fetch_codex_auth_files_sync", lambda b, k: next(files_seq))
+    else:
+        monkeypatch.setattr(proxy_health, "_fetch_codex_auth_files_sync", lambda b, k: files_seq)
+    monkeypatch.setattr(proxy_health, "_probe_codex_usage_sync", lambda b, k, c: usage_body)
+
+
+def test_stale_cooldown_restarts_and_recovers(env, monkeypatch):
+    """代理凭据全在冷却但上游额度已恢复 → 重启代理清锁并恢复，且不计缺档 strikes。"""
+    calls = _stub(monkeypatch, _resp(listed=env))
+    files_seq = iter([
+        [_codex_cred("a", unavailable=True)],
+        [_codex_cred("a", unavailable=False)],
+    ])
+    _mock_cooldown(monkeypatch, files_seq, {"rate_limit": {"allowed": True, "limit_reached": False}})
+
+    r = _check()
+    assert r["ok"] and r["action"] == "recovered" and calls == [1] and r["alert"] is None
+    assert "strikes" not in _state(env)
+
+
+def test_real_quota_exhaustion_does_not_restart(env, monkeypatch):
+    """上游额度真的还没恢复(limit_reached=True) → 冷却有效，禁止重启。"""
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(
+        monkeypatch,
+        [_codex_cred("a", unavailable=True)],
+        {"rate_limit": {"allowed": False, "limit_reached": True}},
+    )
+
+    r = _check()
+    assert r["ok"] and r["action"] == "" and not calls
+
+
+@pytest.mark.parametrize("extra", [None, {"allowed": True, "limit_reached": True}])
+def test_uncertain_or_exhausted_quota_does_not_restart(env, monkeypatch, extra):
+    calls = _stub(monkeypatch, _resp(listed=env))
+    body = {"rate_limit": {"allowed": True}}
+    if extra is not None:
+        body["rate_limit"]["limit_reached"] = False
+        body["additional_rate_limits"] = [{"rate_limit": extra}]
+    _mock_cooldown(monkeypatch, [_codex_cred("a", unavailable=True)], body)
+    assert _check()["ok"] and not calls
+
+
+def test_partial_cooldown_with_active_cred_does_not_restart(env, monkeypatch):
+    """同一档还有未锁定的账号时，哪怕另一个在冷却也不重启。"""
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(
+        monkeypatch,
+        [_codex_cred("a", unavailable=True), _codex_cred("b", unavailable=False)],
+        {"rate_limit": {"allowed": True, "limit_reached": False}},
+    )
+
+    r = _check()
+    assert r["ok"] and r["action"] == "" and not calls
+
+
+def test_stale_cooldown_doctor_mode_does_not_restart(env, monkeypatch):
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(
+        monkeypatch,
+        [_codex_cred("a", unavailable=True)],
+        {"rate_limit": {"allowed": True, "limit_reached": False}},
+    )
+
+    r = _check(heal=False)
+    assert not r["ok"] and r["stale_cooldown"] is True and not calls and r["alert"] is None
+
+
+def test_stale_cooldown_respects_restart_cooldown(env, monkeypatch):
+    proxy_health._STATE_PATH.write_text(json.dumps({"last_restart": time.time()}))
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(
+        monkeypatch,
+        [_codex_cred("a", unavailable=True)],
+        {"rate_limit": {"allowed": True, "limit_reached": False}},
+    )
+
+    r = _check()
+    assert r["action"] == "cooling" and not calls and r["alert"] is None
+
+
+def test_heal_stale_cooldown_throttles_burst_429(env, monkeypatch):
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(
+        monkeypatch,
+        [_codex_cred("a", unavailable=True)],
+        {"rate_limit": {"allowed": False, "limit_reached": True}},
+    )
+    probes: list[int] = []
+    orig = proxy_health._probe_codex_usage_sync
+
+    def counted(b, k, c):
+        probes.append(1)
+        return orig(b, k, c)
+
+    monkeypatch.setattr(proxy_health, "_probe_codex_usage_sync", counted)
+
+    r1 = anyio.run(proxy_health.heal_stale_cooldown)
+    r2 = anyio.run(proxy_health.heal_stale_cooldown)
+    assert r1["ok"] and r2["action"] == "throttled"
+    assert len(probes) == 1 and not calls
+
+
+def test_maybe_heal_codex_error_filters_and_schedules(env, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(proxy_health, "schedule_stale_cooldown_heal", lambda: scheduled.append(1))
+    msg = f"All credentials for model {env[0]} are cooling down via provider codex"
+
+    assert proxy_health.maybe_heal_codex_error(env[0], 429, msg) is True
+    assert proxy_health.maybe_heal_codex_error(env[0], 500, msg) is False
+    assert proxy_health.maybe_heal_codex_error(env[0], 429, "rate_limit_error") is False
+    assert proxy_health.maybe_heal_codex_error("remote-gpt", 429, msg) is False
+    assert scheduled == [1]
+
+
+def test_on_demand_missing_models_does_not_restart(env, monkeypatch):
+    calls = _stub(monkeypatch, _resp(code=503, why="HTTP 503"))
+    r = anyio.run(proxy_health.heal_stale_cooldown)
+    assert not r["ok"] and not calls and r["alert"] is None
+
+
+@pytest.mark.parametrize("reason", ["quota", "transient_error", None])
+def test_model_scoped_cooldown_requires_quota_evidence(env, monkeypatch, reason):
+    calls = _stub(monkeypatch, _resp(listed=env))
+    cred = _codex_cred("a")
+    cred["cooldowns"] = None if reason is None else [{"scope": "model", "model_key": env[0], "reason": reason}]
+    _mock_cooldown(monkeypatch, iter([[cred], [_codex_cred("a")]]),
+                   {"rate_limit": {"allowed": True, "limit_reached": False}})
+    if reason == "quota":
+        readonly = _check(heal=False)
+        assert readonly["blocked_models"] == [env[0]] and not calls
+        _mock_cooldown(monkeypatch, iter([[cred], [_codex_cred("a")]]),
+                       {"rate_limit": {"allowed": True, "limit_reached": False}})
+    r = _check()
+    assert r["ok"] and calls == ([1] if reason == "quota" else [])
+
+
+def test_management_unavailable_after_restart_is_not_recovered(env, monkeypatch):
+    calls = _stub(monkeypatch, _resp(listed=env))
+    _mock_cooldown(monkeypatch, iter([[_codex_cred("a", unavailable=True)], None, None]),
+                   {"rate_limit": {"allowed": True, "limit_reached": False}})
+    r = _check()
+    assert r["action"] == "still-broken" and calls == [1] and "未能确认" in r["alert"][0]
+
+
+@pytest.mark.parametrize("payload", [None, {}])
+def test_mgmt_does_not_follow_redirect(payload):
+    seen = []
+
+    class Redirect(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(302 if self.path == "/start" else 200)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        do_POST = do_GET
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}/start"
+        assert proxy_health._mgmt_request_sync(url, "fake-key", payload) is None
+        assert seen == ["/start"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join()
+
+
+def test_select_codex_oauth_credentials_skips_disabled():
+    from vococo import providers
+
+    files = [
+        _codex_cred("disabled-first", disabled=True),
+        _codex_cred("other-oauth", provider="gemini"),
+        _codex_cred("active-codex", disabled=False, unavailable=True),
+    ]
+    picked = providers.select_codex_oauth_credentials(files)
+    assert [c["name"] for c in picked] == ["active-codex"]
+
+
+def test_codex_usage_schedules_heal_on_stale_cooldown(monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from vococo import providers
+
+    scheduled = []
+    monkeypatch.setattr(proxy_health, "schedule_stale_cooldown_heal", lambda: scheduled.append(1))
+
+    async def _run(limit_reached: bool):
+        async def handle_auth(request):
+            return web.json_response({"files": [_codex_cred("a", unavailable=True)]})
+
+        async def handle_api_call(request):
+            return web.json_response({
+                "status_code": 200,
+                "body": {
+                    "plan_type": "prolite",
+                    "rate_limit": {
+                        "allowed": not limit_reached,
+                        "limit_reached": limit_reached,
+                        "primary_window": {"used_percent": 100 if limit_reached else 0, "reset_at": 1796889404},
+                    },
+                },
+            })
+
+        app = web.Application()
+        app.add_routes([
+            web.get("/v0/management/auth-files", handle_auth),
+            web.post("/v0/management/api-call", handle_api_call),
+        ])
+        async with TestServer(app) as srv:
+            base = str(srv.make_url("")).rstrip("/")
+            monkeypatch.setattr(proxy_health, "target", lambda: (["gpt-6.1-sol"], base, "sk-x"))
+            return await providers.codex_usage("mgmt-k", base)
+
+    res_exhausted = anyio.run(lambda: _run(True))
+    assert res_exhausted["limits"]["five_hour"]["status"] == "rejected"
+    assert scheduled == []
+
+    res_reset = anyio.run(lambda: _run(False))
+    assert res_reset["limits"]["five_hour"]["status"] == "allowed"
+    assert scheduled == [1]

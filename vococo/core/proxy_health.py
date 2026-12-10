@@ -38,6 +38,7 @@ PROBE_TIMEOUT = 10          # HTTP 探测超时(放线程里跑,不卡事件循�
 BOOT_WAIT = 10              # 重启后每轮核对的间隔
 BOOT_TRIES = 12             # 最多核对 12 轮(约 120 秒;代理起来约 60 秒后才拉清单,留够余量)
 RESTART_COOLDOWN = 30 * 60  # 两次自动重启至少隔 30 分钟
+COOLDOWN_PROBE_TTL = 30.0   # 并发 429 触发时的假冷却探测节流(秒)
 GIVE_UP_AFTER = 3           # 代理在线但连着几次重启都缺档 → 不再自动重启(不像刷新抖动)
 STRIKE_RESET = 6 * 3600     # 这么久没再动过手,旧账清零,重新给机会
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -48,7 +49,15 @@ _STATE_PATH = config.DATA_DIR / "proxy_health.json"
 _LOG_PATH = config.DATA_DIR / "logs" / "proxy_health.log"
 # 回环地址的探测必须绕开 http_proxy:本机 shell 里有 http_proxy=127.0.0.1:7890(VPN),
 # 走它的话连"端口没人听"都会被它答成 HTTP 502,判据全乱。
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # 不把本地代理的密钥带到重定向目标
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+_HEAL_LOCK = anyio.Lock()
+_last_cooldown_probe = 0.0
+_bg_tasks: set[asyncio.Task] = set()
 
 
 def _log(msg: str) -> None:
@@ -144,18 +153,150 @@ def _int(value, default: int = 0) -> int:
         return default
 
 
-async def _diagnose() -> dict:
-    """探一次,什么都不改。ok=该有的档都在。"""
+def _mgmt_target(want: list[str], base_url: str) -> str:
+    """找匹配 base_url 的本地代理管理钥匙；未配返回空串。"""
+    from .. import providers
+
+    norm_base = base_url.rstrip("/")
+    for mid in want:
+        mgmt = providers.codex_mgmt_for_model(mid)
+        if mgmt and mgmt[1].rstrip("/") == norm_base:
+            return mgmt[0]
+    return ""
+
+
+def _mgmt_request_sync(url: str, mgmt_key: str, payload: dict | None = None) -> dict | None:
+    """同步请求代理 Management API(绕开 http_proxy)，失败或格式异常返回 None。"""
+    headers = {"X-Management-Key": mgmt_key}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with _OPENER.open(req, timeout=PROBE_TIMEOUT) as resp:
+            raw = resp.read()
+        parsed = json.loads(raw)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _fetch_codex_auth_files_sync(base_url: str, mgmt_key: str) -> list[dict] | None:
+    data = _mgmt_request_sync(base_url.rstrip("/") + "/v0/management/auth-files", mgmt_key)
+    if not data or not isinstance(data.get("files"), list):
+        return None
+    return data["files"]
+
+
+def _probe_codex_usage_sync(base_url: str, mgmt_key: str, cred: dict) -> dict | None:
+    from .. import providers
+
+    req_body = providers.codex_wham_request(cred)
+    data = _mgmt_request_sync(base_url.rstrip("/") + "/v0/management/api-call", mgmt_key, payload=req_body)
+    if not data or data.get("status_code") != 200:
+        return None
+    body = data.get("body")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return None
+    return body if isinstance(body, dict) else None
+
+
+_QUOTA_REASONS = {"quota", "credential_quota"}
+
+
+def _cooldown_reasons(cred: dict, model: str) -> set[str] | None:
+    """只认代理明确报告的未过期冷却；null 或旧版缺字段不代表没有冷却。"""
+    cooldowns = cred.get("cooldowns")
+    if not isinstance(cooldowns, list):
+        return None
+    reasons = set()
+    for row in cooldowns:
+        if not isinstance(row, dict) or not isinstance(row.get("reason"), str):
+            return None
+        if row.get("scope") == "model":
+            model_key = row.get("model_key")
+            if not isinstance(model_key, str) or not model_key:
+                return None
+            if model_key.split("(", 1)[0].casefold() != model.casefold():
+                continue
+        elif row.get("scope") != "credential":
+            return None
+        reasons.add(row["reason"])
+    return reasons
+
+
+async def _codex_credentials(base_url: str, mgmt_key: str) -> list[dict]:
+    from .. import providers
+
+    if not mgmt_key:
+        return []
+    files = await asyncio.to_thread(_fetch_codex_auth_files_sync, base_url, mgmt_key)
+    return providers.select_codex_oauth_credentials(files or [])
+
+
+def _quota_blocked_models(want: list[str], creds: list[dict]) -> list[str]:
+    # 账号整体可用并不代表每个模型都可用；同一档要复核全部账号。
+    return [model for model in want if creds and all(
+        (reasons := _cooldown_reasons(cred, model)) and reasons <= _QUOTA_REASONS
+        for cred in creds
+    )]
+
+
+def maybe_heal_codex_usage(base_url: str, creds: list[dict]) -> None:
+    want, local_base, _ = target()
+    if base_url.rstrip("/") == local_base.rstrip("/") and _quota_blocked_models(want, creds):
+        schedule_stale_cooldown_heal()
+
+
+async def _diagnose_stale_cooldown(want: list[str], base_url: str) -> list[str]:
+    from .. import providers
+
+    mgmt_key = _mgmt_target(want, base_url)
+    creds = await _codex_credentials(base_url, mgmt_key)
+    blocked = _quota_blocked_models(want, creds)
+    if not blocked:
+        return []
+    for cred in creds:
+        body = await asyncio.to_thread(_probe_codex_usage_sync, base_url, mgmt_key, cred)
+        if providers.codex_quota_available(body):
+            return blocked
+    return []
+
+
+async def _confirmed_cooldown_clear(models: list[str], base_url: str) -> bool:
+    creds = await _codex_credentials(base_url, _mgmt_target(models, base_url))
+    return all(any(
+        cred.get("unavailable") is False and _cooldown_reasons(cred, model) == set()
+        for cred in creds
+    ) for model in models)
+
+
+async def _diagnose(*, probe_cooldown: bool = True) -> dict:
+    """探一次,什么都不改。ok=该有的档都在且未卡在假冷却。"""
     want, base_url, api_key = target()
     if not want or not base_url or not api_key:
         return {"configured": False, "ok": True, "want": [], "missing": [], "listed": None,
-                "code": 0, "answered": True, "detail": "没配本地 GPT 代理(或档位都被隐藏了)"}
+                "code": 0, "answered": True, "stale_cooldown": False,
+                "detail": "没配本地 GPT 代理(或档位都被隐藏了)"}
     got = await asyncio.to_thread(_fetch_sync, base_url, api_key)
     listed = got["listed"]
     missing = want if listed is None else [m for m in want if m not in listed]
+    blocked = await _diagnose_stale_cooldown(want, base_url) if probe_cooldown and not missing else []
+    if blocked:
+        return {
+            "configured": True, "ok": False, "want": want, "missing": [],
+            "listed": listed, "code": 0, "answered": True, "base_url": base_url,
+            "stale_cooldown": True, "blocked_models": blocked,
+            "detail": f"{'、'.join(blocked)} 仍有额度冷却锁，但上游额度已恢复",
+        }
     return {
         "configured": True, "ok": not missing, "want": want, "missing": missing,
         "listed": listed, "code": got["code"], "answered": got["answered"], "base_url": base_url,
+        "stale_cooldown": False,
         "detail": (f"代理{'在线' if listed is not None else '没给清单'}:" + (got["why"] or "")).strip(":"),
     }
 
@@ -181,27 +322,11 @@ async def _kickstart() -> tuple[bool, str]:
     return True, ""
 
 
-async def check(*, heal: bool = True) -> dict:
-    """体检一次。heal=True 时缺档/掉线就地重启代理并复核(patrol 用);
-    heal=False 只查不修(doctor 用)。
-
-    返回值里 alert=(标题, 正文) 表示"这件事该往外报",由调用方走 core/alerts.py
-    发出去——本模块不自己发,doctor 这种只查询的场景才不会顺带打扰人。
-    """
-    now = time.time()
-    state = _load_state()
-    r = await _diagnose()
-    r["action"], r["alert"] = "", None
-    if not r["configured"] or r["ok"]:
-        if state.get("strikes"):  # 好了,把缺档旧账清掉
-            state["strikes"] = 0
-            _save_state(state)
-        return r
-    if not heal:
-        return r
-
-    answered, want, listed, missing = r["answered"], r["want"], r["listed"], r["missing"]
-    if answered and r["code"] and r["code"] < 500:
+async def _heal_once(r: dict, now: float, state: dict) -> dict:
+    """在持有 _HEAL_LOCK 时执行重启与复核。"""
+    answered, missing = r["answered"], r["missing"]
+    stale_cooldown = bool(r.get("stale_cooldown"))
+    if not stale_cooldown and answered and r["code"] and r["code"] < 500:
         # 代理在、只是 4xx 拒了清单请求:重启救不了——它能应答说明进程活着,不认的是
         # 凭据或地址;而且白踢一次会掐断正好在飞的 GPT 请求。
         r["action"] = "rejected"
@@ -213,14 +338,13 @@ async def check(*, heal: bool = True) -> dict:
         )
         return r
 
-    # 只有"代理应答了"才累计放弃计数:应答了还不行(缺档/5xx/格式不认)踢几次就算了,
-    # 免得每 15 分钟空转;整个连不上时永远值得救,而且顺手把旧账清零——都掉过一次了,
-    # 说明不是"上游把档下线"。
-    strikes = _int(state.get("strikes")) if answered else 0
+    # 假冷却不计入缺档 strikes(它是内存冷却残留,不是上游把模型下线);
+    # 只有缺档/5xx 等应答异常才累计放弃计数。
+    strikes = _int(state.get("strikes")) if (answered and not stale_cooldown) else 0
     last_restart = float(_int(state.get("last_restart")))
-    if answered and now - last_restart > STRIKE_RESET:
+    if answered and not stale_cooldown and now - last_restart > STRIKE_RESET:
         strikes = 0  # 隔了这么久,旧账清零
-    if answered and strikes >= GIVE_UP_AFTER:
+    if answered and not stale_cooldown and strikes >= GIVE_UP_AFTER:
         r["action"] = "given-up"
         r["alert"] = (
             "⚠️ GPT 代理不对(缺档 / 响应异常),已停止自动重启",
@@ -238,38 +362,136 @@ async def check(*, heal: bool = True) -> dict:
     if not ok:
         # 重启根本没跑成(服务没加载/权限错):这不算"上游下线"的证据,既不记冷却也不
         # 记 strikes(否则 3 次失败的 kickstart 能把体检推成"不再自动重启")。
-        _log(f"清单缺档({'、'.join(missing)}),但重启没执行成功:{reason}")
+        issue = "处于假冷却" if stale_cooldown else f"清单缺档({'、'.join(missing)})"
+        _log(f"{issue},但重启没执行成功:{reason}")
         r["action"] = "restart-failed"
         r["alert"] = (
             "⚠️ GPT 代理有问题,而且自动重启没能执行",
-            f"缺的档:{'、'.join(missing) or '(全都没拿到)'};{r['detail']}。重启失败原因:{reason}。"
+            f"{issue};{r['detail']}。重启失败原因:{reason}。"
             "检查实例配置中的代理服务标签及对应 launchd 服务,急着用就先手动起代理。",
         )
         return r
 
     state["last_restart"] = now
-    state["strikes"] = strikes + 1 if answered else 0
+    if not stale_cooldown:
+        state["strikes"] = strikes + 1 if answered else 0
     _save_state(state)
-    _log(f"清单缺档({'、'.join(missing)}),已重启代理,等它重新拉清单")
+    if stale_cooldown:
+        _log("代理凭据处于假冷却(上游额度已恢复),已重启代理清锁")
+    else:
+        _log(f"清单缺档({'、'.join(missing)}),已重启代理,等它重新拉清单")
 
-    r["action"] = "restarted"
+    blocked = r.get("blocked_models", [])
+    base_url = r["base_url"]
     for _ in range(BOOT_TRIES):
         await anyio.sleep(BOOT_WAIT)
-        again = await _diagnose()
-        if again["ok"]:
+        again = await _diagnose(probe_cooldown=False)
+        if stale_cooldown:
+            if (again["ok"] and again.get("base_url") == base_url
+                    and set(blocked) <= set(again["listed"] or [])
+                    and await _confirmed_cooldown_clear(blocked, base_url)):
+                _log("重启后已确认额度冷却锁解除")
+                return {**again, "action": "recovered", "alert": None}
+        elif again["ok"] and again["configured"]:
             state["strikes"] = 0
             _save_state(state)
             _log("重启后已恢复")
             return {**again, "action": "recovered", "alert": None}
-        r = again
+        if not stale_cooldown:
+            r = again
     r["action"] = "still-broken"
-    r["alert"] = (
-        "⚠️ GPT 代理缺档,重启后仍不行",
-        f"缺的档:{'、'.join(r['missing'])};{r['detail']}。重启执行成功但起来后清单还是不对。"
-        "可能:①拉清单的网络还没通(它只在启动时拉一次,失败就退回内置旧表,3 小时后再试)"
-        " ②上游真把这档下线了。细节看 代理日志 的 model refresh。",
-    )
+    if stale_cooldown:
+        r["alert"] = (
+            "⚠️ GPT 代理重启后未能确认额度冷却锁解除",
+            f"涉及档位:{'、'.join(blocked)}。请检查代理管理接口与账号状态。",
+        )
+    else:
+        r["alert"] = (
+            "⚠️ GPT 代理缺档,重启后仍不行",
+            f"缺的档:{'、'.join(r['missing'])};{r['detail']}。重启执行成功但起来后清单还是不对。"
+            "可能:①拉清单的网络还没通(它只在启动时拉一次,失败就退回内置旧表,3 小时后再试)"
+            " ②上游真把这档下线了。细节看 代理日志 的 model refresh。",
+        )
     return r
+
+
+async def _check_unlocked(*, heal: bool = True, cooldown_only: bool = False) -> dict:
+    now = time.time()
+    state = _load_state()
+    r = await _diagnose()
+    r["action"], r["alert"] = "", None
+    if not heal or (cooldown_only and not r.get("stale_cooldown")):
+        return r
+    if not r["configured"] or r["ok"]:
+        if state.get("strikes"):  # 好了,把缺档旧账清掉
+            state["strikes"] = 0
+            _save_state(state)
+        return r
+    return await _heal_once(r, now, state)
+
+
+async def check(*, heal: bool = True) -> dict:
+    """体检一次。heal=True 时缺档/掉线/假冷却就地重启代理并复核(patrol 用);
+    heal=False 只查不修(doctor 用)。
+
+    返回值里 alert=(标题, 正文) 表示"这件事该往外报",由调用方走 core/alerts.py
+    发出去——本模块不自己发,doctor 这种只查询的场景才不会顺带打扰人。
+    """
+    if not heal:
+        return await _check_unlocked(heal=False)
+    async with _HEAL_LOCK:
+        return await _check_unlocked(heal=True)
+
+
+async def heal_stale_cooldown() -> dict:
+    """按需触发假冷却自愈(供 429 报错与 /api/usage 调用),带并发锁与探测节流。"""
+    global _last_cooldown_probe
+    from . import alerts
+
+    async with _HEAL_LOCK:
+        mono = time.monotonic()
+        if _last_cooldown_probe and mono - _last_cooldown_probe < COOLDOWN_PROBE_TTL:
+            return {"action": "throttled", "ok": True, "alert": None}
+        try:
+            r = await _check_unlocked(cooldown_only=True)
+        finally:
+            _last_cooldown_probe = time.monotonic()
+    if r.get("alert"):
+        await alerts.alert(ALERT_KEY, r["alert"][0], r["alert"][1])
+    return r
+
+
+def schedule_stale_cooldown_heal() -> None:
+    """合并并发触发，不让一串 429 排队重复检查。"""
+    if _bg_tasks:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _runner() -> None:
+        try:
+            await heal_stale_cooldown()
+        except Exception as exc:  # noqa: BLE001 —— 后台自愈异常不得拖垮主请求
+            _log(f"后台假冷却自愈出错:{type(exc).__name__}: {exc}")
+
+    task = loop.create_task(_runner())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+def maybe_heal_codex_error(model: str, status: int | None, error_text: str | None) -> bool:
+    """只让受巡检的本地模型的代理冷却报错触发检查。"""
+    if status not in (None, 429):
+        return False
+    if not re.search(r"all credentials for model \S+ are cooling down via provider codex\b",
+                     error_text or "", re.IGNORECASE):
+        return False
+    if model not in target()[0]:
+        return False
+    schedule_stale_cooldown_heal()
+    return True
 
 
 async def patrol_loop() -> None:
