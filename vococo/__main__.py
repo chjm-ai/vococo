@@ -174,6 +174,11 @@ def _cmd_doctor() -> None:
             pass  # 没配本地 GPT 代理,不占一行
         elif health["ok"]:
             oks.append(f"本地 GPT 代理档位齐({'、'.join(health['want'])})")
+        elif health.get("stale_cooldown"):
+            errs.append(
+                f"本地 GPT 代理冷却锁未解除({health['detail']})"
+                "—— serve 的常驻巡检会自动重启代理,持续不好看 data/logs/proxy_health.log"
+            )
         else:
             errs.append(
                 f"本地 GPT 代理缺档:{'、'.join(health['missing'])}({health['detail']})"

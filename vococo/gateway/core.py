@@ -504,11 +504,14 @@ async def _converse(
     # 流式异常(SDK/进程层面,连 ResultMessage 都没拿到)→ 构造一条错误回复,
     # 确保 sink.done() 始终能发(前端不会空泡)
     if reply is None and _err_msg:
+        from ..core import proxy_health
         from ..core.agent import AgentReply as _AR  # 懒加载,避免循环引用
         from ..core.agent import describe_llm_error
 
+        failed_model = model or shared.chosen_model or config.MODEL
+        proxy_health.maybe_heal_codex_error(failed_model, None, _err_msg)
         note = describe_llm_error(
-            None, _err_msg, model or shared.chosen_model or config.MODEL,
+            None, _err_msg, failed_model,
             preserving_history=bool(shared.replay),
         )
         if codex_path and shared.draft:
@@ -521,8 +524,11 @@ async def _converse(
         # 完全空的时候才补提示——但撞 max_turns 时往往已经流出一大段正文,text 非空,
         # 导致这段说明被跳过,用户看到的是"说到一半突然没了",既不知道发生了什么,
         # 也看不到已经做到哪一步。改成:有正文就接在后面附加说明,而不是覆盖掉。
+        from ..core import proxy_health
         from ..core.agent import describe_llm_error
 
+        failed_model = model or reply.model or shared.chosen_model or config.MODEL
+        proxy_health.maybe_heal_codex_error(failed_model, reply.api_error_status, reply.error)
         note = describe_llm_error(
             reply.api_error_status, reply.error, model or reply.model,
             preserving_history=bool(shared.replay),

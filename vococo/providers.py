@@ -900,6 +900,55 @@ def effort_levels_for_model(model: str) -> tuple[str, ...]:
     return tuple(level for level, _ in effort_choices_for_model(model))
 
 
+def select_codex_oauth_credentials(files: list) -> list[dict]:
+    """从代理 auth-files 列表中筛选已启用的 Codex OAuth 凭据。"""
+    if not isinstance(files, list):
+        return []
+    return [
+        f for f in files
+        if isinstance(f, dict)
+        and f.get("account_type") == "oauth"
+        and isinstance(f.get("auth_index"), str) and f["auth_index"]
+        and not f.get("disabled")
+        and str(f.get("provider") or f.get("type") or "").lower() == "codex"
+    ]
+
+
+def codex_quota_available(body: dict | None) -> bool:
+    """自愈只接受上游明确确认可用，不把未知或额外限流当成额度恢复。"""
+    if not isinstance(body, dict):
+        return False
+    additional = body.get("additional_rate_limits")
+    if additional is None:
+        additional = []
+    if not isinstance(additional, list) or any(not isinstance(item, dict) for item in additional):
+        return False
+    for limit in [body.get("rate_limit"), *(item.get("rate_limit") for item in additional)]:
+        if not isinstance(limit, dict) or limit.get("allowed") is not True or limit.get("limit_reached") is not False:
+            return False
+    return True
+
+
+def codex_wham_request(cred: dict) -> dict:
+    """构造经代理 /v0/management/api-call 查询 ChatGPT wham/usage 的请求体。"""
+    header = {
+        "Authorization": "Bearer $TOKEN$",
+        "Content-Type": "application/json",
+        # 带完整浏览器 UA 才能过 Cloudflare 挑战
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36",
+    }
+    id_token = cred.get("id_token")
+    account_id = id_token.get("chatgpt_account_id") if isinstance(id_token, dict) else None
+    if isinstance(account_id, str) and account_id:
+        header["Chatgpt-Account-Id"] = account_id
+    return {
+        "authIndex": cred["auth_index"],
+        "method": "GET",
+        "url": "https://chatgpt.com/backend-api/wham/usage",
+        "header": header,
+    }
+
+
 async def codex_usage(mgmt_key: str, base_url: str) -> dict:
     """查本地 Codex OAuth 代理背后的 GPT 订阅额度。
 
@@ -914,43 +963,26 @@ async def codex_usage(mgmt_key: str, base_url: str) -> dict:
     import aiohttp
 
     async with aiohttp.ClientSession() as session:
-        # 1) auth-files:拿第一个 oauth 账号的 auth_index + account_id
+        # 1) auth-files:拿第一个已启用的 oauth 账号(auth_index + account_id)
         async with session.get(
             f"{base_url}/v0/management/auth-files",
             headers={"X-Management-Key": mgmt_key},
             timeout=aiohttp.ClientTimeout(total=10),
+            allow_redirects=False,
         ) as resp:
             if resp.status != 200:
-                txt = await resp.text()
-                return {"provider": "codex", "error": f"auth-files HTTP {resp.status}: {txt[:200]}"}
+                return {"provider": "codex", "error": f"auth-files HTTP {resp.status}"}
             files = (await resp.json()).get("files", [])
-        auth_index = account_id = ""
-        for f in files:
-            if f.get("account_type") == "oauth" and f.get("auth_index"):
-                auth_index = f["auth_index"]
-                account_id = (f.get("id_token") or {}).get("chatgpt_account_id") or ""
-                break
-        if not auth_index:
+        creds = select_codex_oauth_credentials(files)
+        if not creds:
             return {"provider": "codex", "error": "代理里没有可用的 Codex oauth 账号"}
         # 2) api-call 转发 wham/usage
-        header = {
-            "Authorization": "Bearer $TOKEN$",
-            "Content-Type": "application/json",
-            # 带完整浏览器 UA 才能过 Cloudflare 挑战
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36",
-        }
-        if account_id:
-            header["Chatgpt-Account-Id"] = account_id
         async with session.post(
             f"{base_url}/v0/management/api-call",
             headers={"X-Management-Key": mgmt_key},
-            json={
-                "authIndex": auth_index,
-                "method": "GET",
-                "url": "https://chatgpt.com/backend-api/wham/usage",
-                "header": header,
-            },
+            json=codex_wham_request(creds[0]),
             timeout=aiohttp.ClientTimeout(total=15),
+            allow_redirects=False,
         ) as resp:
             if resp.status != 200:
                 return {"provider": "codex", "error": f"api-call HTTP {resp.status}"}
@@ -972,6 +1004,10 @@ async def codex_usage(mgmt_key: str, base_url: str) -> dict:
     primary = rl.get("primary_window") or {}
     used_pct = float(primary.get("used_percent") or 0)
     reached = bool(rl.get("limit_reached"))
+    if codex_quota_available(body):
+        from .core import proxy_health
+
+        proxy_health.maybe_heal_codex_usage(base_url, creds)
     five_hour = {
         "utilization": min(1.0, used_pct / 100),
         "resets_at": primary.get("reset_at"),
