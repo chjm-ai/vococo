@@ -375,8 +375,11 @@ async function tryEnter(){
     // 直接落地工作台内容区。sb-collapsed 把桌面侧边栏收起到宽度 0(跟手动收起是同一套
     // CSS/状态),但保留 wb-hamb 展开图标——收起不等于砍掉入口,想展开还是能点开。
     // wb-standalone 只用来藏"独立窗口"按钮本身,不做二次开窗。
+    // 通知冷启动没有已打开的页面接收 SW 消息，改由通知 URL 恢复任务会话。
+    const pushConv=new URLSearchParams(location.search).get("conv")||"";
     let primary;
     if(S.standaloneWorkbench){ document.body.classList.add("wb-standalone", "sb-collapsed"); primary=vococoLazy.run("workbench", ()=>openWorkbench()); }
+    else if(/^(session|task):[\w-]+$/.test(pushConv)) { primary=openConv(pushConv,true); }
     else { primary=openCallView(); }  // 默认进入统一对话视图:文本和语音共用一个输入区,主会话入口不再单独占一行。
     // 侧边栏用得到的次要数据(主题偏好/项目列表/模型/斜杠命令)并行去拉,不再堵在落地页前面。
     loadAgents(); loadVoiceSidebar(); // Agent 身份与全局状态用于当前侧栏

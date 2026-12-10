@@ -256,17 +256,18 @@ async def test_cron_reminders_updates_only_the_setting(cron_web_app, monkeypatch
         async def summary():
             return (await (await client.get("/cron/sidebar?summary=1")).json())["jobs"][0]
 
-        assert (await summary())["reminders_enabled"] is True
-        for option in ({}, {"id": job["id"], "reminders_enabled": "false"}, []):
+        assert (await summary())["reminders_enabled"] is None
+        for option in ({"id": job["id"]}, {"id": job["id"], "reminders_enabled": "false"}, []):
             response = await client.post("/cron/jobs/reminders", json=option)
             assert response.status == 400
         missing = await client.post("/cron/jobs/reminders", json={"id": "missing", "reminders_enabled": False})
         assert missing.status == 404
         session_store.set_pending_review(job["conv"], True)
-        for enabled in (False, True):
+        for enabled in (False, True, None):
             response = await client.post("/cron/jobs/reminders", json={"id": job["id"], "reminders_enabled": enabled})
             assert response.status == 200
-            assert scheduler.load_jobs(migrate=False) == [{**job, "reminders_enabled": enabled}]
+            expected = job if enabled is None else {**job, "reminders_enabled": enabled}
+            assert scheduler.load_jobs(migrate=False) == [expected]
             row = await summary()
             assert row["reminders_enabled"] is enabled and row["pending_review"]
         monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "required")

@@ -810,7 +810,7 @@ function handleEvent(e){
     return;
   }
   if(e.type==="choice" && _settledChoices.has(choiceId(e))) return;
-  if(e.type==="agent_run"){ if(typeof onAgentRun==="function") onAgentRun(e); return; }  // 定时结果写进了某 Agent 主会话
+  if(e.type==="agent_run"){ if(typeof onAgentRun==="function") onAgentRun(e); return; }
   // 脚本任务静默收尾(没事别打扰,见 cron/scheduler.py):这一轮没写会话,只熄灭闪烁点、
   // 拆掉 start 时建的空气泡,不标未读、不走下面"回合结束"那一套
   if(e.type==="done" && e.silent){

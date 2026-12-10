@@ -89,6 +89,7 @@ async def test_scheduler_dispatches_by_job_and_reuses_execution_mapping(links, m
 @pytest.mark.anyio
 async def test_terminal_updates_job_not_execution_id(links):
     created = job()
+    scheduler.set_job_reminders(created["id"], True)
     task = tasks.create("巡检", "检查", origin="cron", job_id=created["id"],
                         session_key=created["conv"], agent_id="abcdef1234")
     await completion.publish(completion.from_task({**task, "status": "done", "result_summary": "成功"}))

@@ -94,28 +94,44 @@ def test_agent_for_session_and_prompt_extra(env):
     assert "agent_id" not in scheduler.load_jobs()[0]
 
 
-def test_cron_result_mirrors_into_agent_main(env):
+@pytest.mark.anyio
+@pytest.mark.parametrize("setting,status,kind", [
+    (None, "success", None), (True, "success", "done"),
+    (None, "error", "error"), (False, "error", None),
+])
+async def test_cron_result_stays_in_task_even_when_notified(env, monkeypatch, setting, status, kind):
+    from vococo.core import task_events
     from vococo.cron import scheduler
+    from vococo.gateway.adapters.web_push import PUSH
 
     a = agents.by_project_hash(projects.project_hash(str(env)))
+    key = agents.main_session_key(a)
+    session_store.append(key, "历史", "保留原消息")
+    before = session_store.load_history(key)
     job = scheduler.create_job(name="巡检", prompt="p", schedule={"kind": "cron", "expr": "0 9 * * *"}, agent_id=a["id"])
-    pushed, seen = [], []
-    agents.set_listener(seen.append)
+    if setting is not None:
+        scheduler.set_job_reminders(job["id"], setting)
+    pushes = []
 
-    async def push(platform, chat_id, text):
-        pushed.append(chat_id)
+    async def notify(**payload):
+        pushes.append((payload["conv"], payload["kind"]))
+        return 1
 
-    try:
-        anyio.run(scheduler._push_job_result, job["id"], "success", "发了 60 封", push)
-    finally:
-        agents.set_listener(None)
-    assert pushed == [job["conv"]]  # 系统推送只发一次(任务自己的会话)
-    assert seen == [a["main_conv"]]
-    turns = session_store.load_recent(agents.main_session_key(a))
-    assert any("发了 60 封" in str(t) for t in turns)
-    runs = agents.recent_runs(a["id"])
-    assert runs[0]["job_name"] == "巡检" and runs[0]["text"] == "发了 60 封"
-    assert agents.recent_runs(a["id"], job_id="nope") == []
+    monkeypatch.setattr(config, "PUSH_ON_DONE", True)
+    monkeypatch.setattr(PUSH, "notify", notify)
+    events = []
+    monkeypatch.setattr(task_events, "_main_event_bridge", events.append)
+    turn_id = session_store.start_turn(job["conv"], "巡检")
+    session_store.finish_turn(turn_id, "执行结果", session_key=job["conv"])
+    await scheduler._push_job_result(job["id"], status, "执行结果", None, turn_id=turn_id)
+
+    assert pushes == ([(job["conv"], kind)] if kind else [])
+    assert session_store.load_history(key) == before
+    assert not session_store.list_sessions(key)[0]["pending_review"]
+    assert events == [{"type": "agent_run", "conv": a["main_conv"], "history_changed": False}]
+    assert session_store.list_sessions(job["conv"])[0]["pending_review"]
+    runs = agents.recent_runs(a["id"], job_id=job["id"])
+    assert runs[0]["target_conv"] == job["conv"] and runs[0]["target_turn_id"] == turn_id
 
 
 @pytest.fixture
