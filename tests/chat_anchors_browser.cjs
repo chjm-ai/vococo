@@ -52,6 +52,36 @@ const assert=require('node:assert/strict');
     await page.evaluate(()=>reloadHistory());
     await page.waitForTimeout(100);
     assert.ok(await bottomGap()>100,'刷新同一会话保留阅读位置');
+    // 模拟软键盘改变可视视口，并走真实输入框的输入事件。
+    const setKeyboardOpen=async open=>{
+      await page.evaluate(open=>{
+        const viewport=window.visualViewport;
+        if(open) Object.defineProperty(viewport,'height',{configurable:true,value:viewport.height-300});
+        else delete viewport.height;
+        viewport.dispatchEvent(new Event('resize'));
+        return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,120))));
+      },open);
+    };
+    const scrollTop=()=>page.locator('#messages').evaluate(m=>m.scrollTop);
+    const readingTop=await scrollTop();
+    await page.locator('#ta').focus();
+    await setKeyboardOpen(true);
+    await page.locator('#ta').fill('一边看历史，一边写草稿');
+    assert.ok(Math.abs(await scrollTop()-readingTop)<=1,'弹出键盘并输入后仍保留阅读位置');
+    await page.locator('#ta').clear();
+    await page.locator('#ta').blur();
+    await setKeyboardOpen(false);
+    assert.ok(Math.abs(await scrollTop()-readingTop)<=1,'键盘收起后仍保留阅读位置');
+    await page.evaluate(()=>scrollDown(true));
+    await setKeyboardOpen(true);
+    assert.ok(await bottomGap()<16,'已在最新消息时，键盘弹出仍跟随底部');
+    await page.locator('#messages').evaluate(m=>m.scrollTop-=150);
+    await page.waitForFunction(()=>!followMessageBottom);
+    await setKeyboardOpen(false);
+    assert.ok(await bottomGap()<16,'视口变高时，原阅读位置超出了新的滚动范围');
+    await setKeyboardOpen(true);
+    assert.ok(await bottomGap()>100,'视口变高挤到底部后，再开键盘也不能恢复跟随');
+    await setKeyboardOpen(false);
     const earlier=page.waitForResponse(r=>r.url().includes('/history?') && r.url().includes('before='));
     await page.locator('#messages').evaluate(m=>m.scrollTop=0);
     await earlier;

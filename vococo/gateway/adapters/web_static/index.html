@@ -2518,19 +2518,18 @@ function fitViewport(){
     st.setProperty("--app-h", vv.height + "px");
     st.setProperty("--app-top", vv.offsetTop + "px");
     st.setProperty("--keyboard-bottom", Math.max(0, window.innerHeight - vv.height - vv.offsetTop) + "px");
-    scrollDown(true);
   }else{
     // 键盘收起时交还布局视口(100%):iOS 独立 PWA 下 visualViewport 高度
     // 常偏小且不再触发 resize,固定绑定会在底部留一条空白
     st.removeProperty("--app-h");
     st.removeProperty("--app-top");
     st.removeProperty("--keyboard-bottom");
-    // 视口回正后输入框会重新布局:重测其高度让 messages 底部让位量跟上,
-    // 并把最后一条消息重新滚进可视区,避免收起后内容被输入框盖住。
-    // iOS 独立 PWA 收起后布局晚一拍才稳定,再延迟兜底一次。
-    _updateChromePad(); scrollDown(true);
-    setTimeout(()=>{ _updateChromePad(); scrollDown(true); }, 80);
+    // 视口回正后重测输入框高度，iOS 独立 PWA 布局晚一拍时再补测一次。
+    _updateChromePad();
+    setTimeout(()=>{ _updateChromePad(); scrollDown(); }, 80);
   }
+  // 键盘变化沿用消息区的跟随状态，保留用户上翻后的阅读位置。
+  scrollDown();
 }
 if(window.visualViewport){
   window.visualViewport.addEventListener("resize", fitViewport);

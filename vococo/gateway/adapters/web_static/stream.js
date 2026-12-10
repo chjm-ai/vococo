@@ -382,13 +382,15 @@ function resetMessageScroll(){
   messageLayoutObserver.observe($("#messages"));
 }
 function trackMessageScroll(){
-  const m=$("#messages"), dist=m.scrollHeight-m.scrollTop-m.clientHeight;
+  const m=$("#messages"), maxTop=m.scrollHeight-m.clientHeight;
+  const dist=maxTop-m.scrollTop;
   const movedUp=m.scrollTop<lastMessageScrollTop;
-  // 布局增长也会产生 scroll 事件，只有实际向上滚动才退出跟随。
-  if(movedUp && dist>=80) followMessageBottom=false;
-  else if(dist<80) followMessageBottom=true;
+  // 键盘收起后，视口变高可能把阅读位置挤到新底部，不代表用户回到了最新消息。
+  const clamped=movedUp && lastMessageScrollTop>maxTop && dist<=1;
+  if(!clamped && movedUp && dist>=80) followMessageBottom=false;
+  else if(!clamped && m.scrollTop!==lastMessageScrollTop && dist<80) followMessageBottom=true;
   lastMessageScrollTop=m.scrollTop;
-  return movedUp;
+  return movedUp && !clamped;
 }
 const messageLayoutObserver=new ResizeObserver(()=>{
   if(followMessageBottom && _wrapConv===S.conv) scrollDown();
