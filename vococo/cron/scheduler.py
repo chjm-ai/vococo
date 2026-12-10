@@ -50,6 +50,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import stat
@@ -809,6 +810,8 @@ def begin_job_delete(job_id: str) -> bool:
     with JOBS_LOCK:
         if job_id in _deleting_jobs:
             return False
+        if any(job.get("id") == job_id and _is_memory_audit_job(job) for job in load_jobs(migrate=False)):
+            _reflect_migrated()
         _deleting_jobs.add(job_id)
         return True
 
@@ -995,10 +998,20 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
 
         if not _job_can_run(job_id):
             return
-        turn_id = session_store.start_turn(conv, f"[脚本任务] {job.get('name','')}")
-        session_store.finish_turn(turn_id, text, session_key=conv)
+        report_id = _memory_audit_report_id(job, text) if ok else None
+        if report_id:
+            turn_id = session_store.append_external(conv, text, f"memory-audit:{report_id}")
+        else:
+            turn_id = session_store.start_turn(conv, f"[脚本任务] {job.get('name','')}")
+            session_store.finish_turn(turn_id, text, session_key=conv)
         delivered = await _push_job_result(job_id, "success" if ok else "error", text, push,
                                            run_id=run_id, session_key=conv, turn_id=turn_id)
+        if report_id:
+            from ..memory import audit
+
+            with audit.run_lock() as acquired:
+                if acquired:
+                    audit.acknowledge_report(report_id)
         if run_id and delivered is not None:
             _ack_script_runs(job_id, run_id, (pending if replayed else []) + [run_id])
     finally:
@@ -1053,30 +1066,60 @@ def _tick(push: PushFn) -> None:
         save_jobs(jobs)
 
 
-# === 共享记忆库体检：复用原调度，不再从聊天提取记忆 ===
-async def _reflect(push: PushFn) -> None:
+# === 共享记忆库体检：未迁移的实例保留原调度 ===
+def _is_memory_audit_job(job: dict) -> bool:
+    from ..memory.audit import VISIBLE_TASK_MODULE
+
+    if job.get("mode") != "script":
+        return False
+    try:
+        command = shlex.split(job.get("command") or "")
+    except ValueError:
+        return False
+    return len(command) == 3 and command[1:] == ["-m", VISIBLE_TASK_MODULE]
+
+
+def _memory_audit_report_id(job: dict, text: str) -> str | None:
+    if not _is_memory_audit_job(job):
+        return None
     from ..memory import audit
 
-    try:
-        result = await audit.review()
-    except Exception as error:
-        # 失败不是「无问题」，也不能推进轮巡游标。
-        from ..tools.danger import redact_secrets
-
-        detail = str(error) or type(error).__name__
-        await _reflect_notify(push, redact_secrets(f"⚠️ 记忆库体检未完成：{detail}。未修改记忆，下次重试本批。"))
-        return
-    await _reflect_notify(push, result.text)
-    try:
-        await anyio.to_thread.run_sync(audit.save_result, result)
-    except Exception as error:
-        from ..tools.danger import redact_secrets
-
-        detail = str(error) or type(error).__name__
-        await _reflect_notify(push, redact_secrets(f"⚠️ 记忆体检状态保存失败：{detail}。轮巡进度未确认，下次可能重复提醒。"))
+    queued = audit.pending_report()
+    if queued and text == f"{audit.REPORT_TITLE}\n\n{queued['text']}".strip():
+        return queued["id"]
+    return None
 
 
-async def _reflect_notify(push: PushFn, summary: str) -> None:
+def _reflect_migrated() -> bool:
+    marker = config.DATA_DIR / "memory-audit-migrated"
+    if marker.is_file():
+        return True
+    if any(_is_memory_audit_job(job) for job in load_jobs(migrate=False)):
+        # 停用或删除新任务也不能意外恢复旧入口。
+        marker.touch(exist_ok=True)
+        return True
+    return False
+
+
+async def _reflect(push: PushFn) -> None:
+    from ..memory import audit
+    from ..tools.danger import redact_secrets
+
+    with audit.run_lock() as acquired:
+        if not acquired:
+            return
+        try:
+            queued = await audit.stage_report()
+        except Exception as error:
+            detail = str(error) or type(error).__name__
+            await _reflect_notify(push, redact_secrets(f"⚠️ 记忆库体检未完成：{detail}。请核对备份及进度。"))
+            return
+        if queued:
+            await _reflect_notify(push, queued["text"], report_id=queued["id"])
+            audit.acknowledge_report(queued["id"])
+
+
+async def _reflect_notify(push: PushFn, summary: str, *, report_id: str = "") -> None:
     if not summary:
         return
     target = config.REFLECT_TARGET
@@ -1085,9 +1128,12 @@ async def _reflect_notify(push: PushFn, summary: str) -> None:
         return
     platform, _, chat_id = target.partition(":")
     platform, chat_id = platform.strip(), chat_id.strip()
-    text = f"🧠 记忆复盘\n\n{summary}"
+    from ..memory.audit import REPORT_TITLE
+
+    text = f"{REPORT_TITLE}\n\n{summary}"
     # 这里只写通知结果，从不把此会话或历史复盘读作审计来源。
-    session_store.append_external(config.resolve_session_key(platform, chat_id), text, f"reflection:{uuid.uuid4().hex}")
+    session_store.append_external(config.resolve_session_key(platform, chat_id), text,
+                                  f"reflection:{report_id or uuid.uuid4().hex}")
     await push(platform, chat_id, text)
 
 
@@ -1130,7 +1176,8 @@ async def run_scheduler(push: PushFn) -> None:
                 elif now >= reflect_next:
                     reflect_next = _schedule_after(config.REFLECT_CRON, now)
                     try:
-                        await _reflect(push)
+                        if not _reflect_migrated():
+                            await _reflect(push)
                     except Exception as e:  # 反思失败不拖垮调度
                         print(f"[反思] 出错: {e}")
         except Exception as e:

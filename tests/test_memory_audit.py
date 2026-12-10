@@ -10,7 +10,7 @@ import pytest
 from vococo import config
 from vococo.core import agent
 from vococo.cron import scheduler
-from vococo.memory import audit, session_store
+from vococo.memory import audit, audit_cli, audit_fix, session_store
 
 
 @pytest.fixture
@@ -108,7 +108,10 @@ async def test_review_only_uses_memory_keeps_sources_unchanged_and_deduplicates(
     before = {str(p): p.read_bytes() for p in brain.rglob("*.md")}
     monkeypatch.setattr(session_store, "load_recent", Mock(side_effect=AssertionError("禁止读取聊天")))
 
+    calls = []
+
     async def analyze(chunks):
+        calls.append(chunks)
         assert any(chunk["path"] == "MEMORY.md" for chunk in chunks)
         assert all(chunk["path"].endswith(".md") for chunk in chunks)
         return json.dumps({"findings": [_issue()]}, ensure_ascii=False)
@@ -121,7 +124,7 @@ async def test_review_only_uses_memory_keeps_sources_unchanged_and_deduplicates(
     audit.save_result(first)
     second = await audit.review()
     assert second.text == ""
-    assert second.state["findings"]
+    assert len(calls) == 1 and second.state["findings"] == first.state["findings"]
     assert {str(p): p.read_bytes() for p in brain.rglob("*.md")} == before
     assert json.loads((config.DATA_DIR / "memory-audit.json").read_text())["version"] == 1
 
@@ -166,7 +169,7 @@ async def test_failed_audit_notifies_without_advancing_or_reading_history(brain,
 
     monkeypatch.setattr(audit, "_analyze", analyze)
     await scheduler._reflect(push)
-    assert len(notices) == 1 and "未完成" in notices[0]
+    assert len(notices) == 1 and "部分完成" in notices[0]
     state = json.loads((config.DATA_DIR / "memory-audit.json").read_text())
     assert state["covered"] == 0 and state["after"] == [] and state["incomplete"]
 
@@ -311,7 +314,7 @@ async def test_bad_candidate_keeps_valid_results_and_retries_only_evidence(brain
     assert first.state["incomplete"] and len(first.state["reported"]) == 2
     audit.save_result(first)
     second = await audit.review()
-    assert "部分完成" in second.text and "当前方案缺少适用日期" not in second.text
+    assert second.text == "" and second.state["incomplete"]
     assert {str(path): path.read_bytes() for path in brain.rglob("*.md")} == before
 
 
@@ -474,10 +477,12 @@ async def test_repeat_failure_keeps_unchanged_successful_coverage(brain, monkeyp
     if changed:
         (brain / "memory/project/decision.md").write_text("当前使用方案乙。\n")
     partial = await audit.review()
-    assert partial.state["incomplete"] and partial.state["after"] == first.state["after"]
+    assert bool(partial.state["incomplete"]) is changed
+    assert partial.state["after"] == first.state["after"]
     assert partial.state["covered"] == first.state["covered"] - int(changed)
     if not changed:
         assert partial.state["reviewed"] == first.state["reviewed"]
+        assert next(responses) == '不是JSON'
 
 
 @pytest.mark.anyio
@@ -520,3 +525,176 @@ async def test_source_read_failure_still_notifies_without_saving_progress(brain,
     await scheduler._reflect(push)
     assert len(notices) == 1 and "未完成" in notices[0]
     assert not (config.DATA_DIR / "memory-audit.json").exists()
+
+
+@pytest.mark.anyio
+async def test_safe_link_repair_writes_backup_preserves_bytes_and_reports_once(brain, monkeypatch):
+    archive = brain / "memory/project/archive"
+    archive.mkdir()
+    (archive / "story.md").write_text("# 历史\n")
+    index = archive / "INDEX.md"
+    before = "# 归档\r\n→ archive/story.md — 保留中文摘要\r\n".encode()
+    after = before.replace(b"archive/story.md", b"story.md")
+    index.write_bytes(before)
+    index.chmod(0o640)
+
+    async def analyze(_chunks):
+        assert index.read_bytes() == after
+        return '{"findings": []}'
+
+    monkeypatch.setattr(audit, "_analyze", analyze)
+    report = await audit.review()
+    backup = config.DATA_DIR / "memory-audit-backups" / report.state["repairs"][0]["backup"]
+    assert backup.read_bytes() == before
+    assert backup.stat().st_mode & 0o777 == 0o600
+    assert index.stat().st_mode & 0o777 == 0o640
+    assert "自动修复 1 处" in report.text and "待确认 0 项" in report.text
+    audit.save_result(report)
+    again = await audit.review()
+    assert again.text == "" and again.state["repairs"] == []
+
+
+@pytest.mark.parametrize("case", ["duplicate-name", "valid", "concurrent", "code", "comment", "hardlink"])
+def test_link_repair_refuses_ambiguous_or_unsafe_source(brain, case):
+    project = brain / "memory/project"
+    index = project / "INDEX.md"
+    source = "→ project/decision.md — 摘要\n"
+    if case == "duplicate-name":
+        (brain / "memory/decision.md").write_text("重复名字")
+    if case == "valid":
+        (project / "project").mkdir()
+        (project / "project/decision.md").write_text("已存在的合法目标")
+    if case in {"code", "comment"}:
+        start, end = ("```md", "```") if case == "code" else ("<!--", "-->")
+        source = start + "\n" + source + end + "\n"
+    index.write_text(source)
+    if case == "hardlink":
+        (project / "copy.md").hardlink_to(index)
+    docs, hashes = audit._documents(brain)
+    if case == "concurrent":
+        source += "# 用户刚写的内容\n"
+        index.write_text(source)
+    fixes, errors = audit_fix.repair_indexes(brain, docs, hashes, config.DATA_DIR / "memory-audit-backups")
+    assert not fixes and index.read_text() == source
+    assert bool(errors) == (case in {"concurrent", "hardlink"})
+
+
+@pytest.mark.anyio
+async def test_retry_does_not_block_later_body_and_recovers_in_single_report(brain, monkeypatch):
+    monkeypatch.setattr(audit, "_BODY_CHARS", 1)
+    attempts = []
+
+    async def analyze(context):
+        attempts.append(context[0]["path"])
+        if attempts[-1] == "MEMORY.md" and attempts.count("MEMORY.md") < 3:
+            raise TimeoutError
+        return '{"findings": []}'
+
+    monkeypatch.setattr(audit, "_analyze", analyze)
+    reports = []
+    for _ in range(5):
+        result = await audit.review()
+        reports.append(result.text)
+        audit.save_result(result)
+    assert attempts[:3] == ["MEMORY.md", "MEMORY.md", "memory/project/INDEX.md"]
+    assert "TimeoutError" in reports[0] and reports[1] == ""
+    assert all("恢复" not in report for report in reports[1:3])
+    assert "恢复" in reports[3] and "待重试 0 段" in reports[3]
+    assert result.state["covered"] == result.state["segments"] and not result.state["failed_chunks"]
+
+
+def test_new_script_task_replaces_builtin_even_if_paused_or_deleted(isolated, monkeypatch):
+    monkeypatch.setattr(scheduler, "load_jobs", lambda **_: [{"enabled": False, "mode": "script",
+                       "command": "/path/python -m vococo.memory.audit_cli"}])
+    config.DATA_DIR.mkdir(exist_ok=True)
+    assert scheduler._reflect_migrated()
+    monkeypatch.setattr(scheduler, "load_jobs", lambda **_: [])
+    assert scheduler._reflect_migrated()
+
+
+def test_audit_cli_keeps_title_and_is_silent_when_clean(brain, monkeypatch, capsys):
+    async def analyze(_chunks):
+        print("内部模型诊断")
+        return '{"findings": []}'
+
+    monkeypatch.setattr(audit, "_analyze", analyze)
+    assert audit_cli.main() == 0
+    assert capsys.readouterr().out == "##CRON_SIGNAL:0##\n"
+    (brain / "MEMORY.md").write_text("→ memory/missing.md\n")
+    assert audit_cli.main() == 0
+    out = capsys.readouterr().out
+    assert out.count(audit.REPORT_TITLE) == 1 and "待确认 1 项" in out
+
+
+def test_repair_clock_prioritizes_changed_and_new_chunks(monkeypatch):
+    monkeypatch.setattr(audit, "_BODY_CHARS", 1)
+    chunks = audit._chunks({"a.md": "未检查", "z.md": "最新文件"})
+    old = {"known_chunks": {"a.md:1": audit._digest(chunks[0])}}
+    assert audit._select(chunks, old) == [chunks[1]]
+    assert audit._select(chunks, {**old, "round": 1}) == [chunks[0]]
+
+
+def test_archive_duplicates_are_not_reported_as_active_conflicts():
+    paths = {"memory/archive/a.md": "归档", "memory/archive/b.md": "归档"}
+    assert audit._structure(paths) == []
+    assert len(audit._structure({**paths, "memory/x.md": "归档"})) == 1
+
+
+def test_atomic_repair_preserves_an_edit_just_before_swap(brain, monkeypatch):
+    index = brain / "memory/project/INDEX.md"
+    before = "→ project/decision.md\n"
+    concurrent = before + "# 新内容\n"
+    index.write_text(before)
+    docs, hashes = audit._documents(brain)
+    swap = audit_fix._swap
+    swaps = []
+
+    def interleave(left, right):
+        if not swaps:
+            other = index.with_name("incoming")
+            other.write_text(concurrent)
+            other.replace(index)
+        swaps.append(right)
+        swap(left, right)
+
+    monkeypatch.setattr(audit_fix, "_swap", interleave)
+    backup_dir = config.DATA_DIR / "memory-audit-backups"
+    repairs, errors = audit_fix.repair_indexes(brain, docs, hashes, backup_dir)
+    assert not repairs and "并发保存" in errors[0] and len(swaps) == 2
+    assert index.read_text() == concurrent
+    assert any(file.read_text() == concurrent for file in backup_dir.iterdir())
+
+
+@pytest.mark.anyio
+async def test_unacknowledged_report_is_replayed_without_rescanning(brain, monkeypatch):
+    (brain / "MEMORY.md").write_text("→ memory/no.md\n")
+    scans = []
+
+    async def analyze(context):
+        scans.append(context)
+        return '{"findings": []}'
+
+    monkeypatch.setattr(audit, "_analyze", analyze)
+    first = await audit.stage_report()
+    assert await audit.stage_report() == first and len(scans) == 1
+    job = {"mode": "script", "command": "/python -m vococo.memory.audit_cli"}
+    text = f"{audit.REPORT_TITLE}\n\n{first['text']}"
+    assert scheduler._memory_audit_report_id(job, text) == first["id"]
+    audit.acknowledge_report(first["id"])
+    assert await audit.stage_report() == {} and len(scans) == 1
+
+
+def test_retry_queue_supports_periodic_unchanged_recheck(monkeypatch):
+    monkeypatch.setattr(audit, "_BODY_CHARS", 1)
+    chunks = audit._chunks({"a.md": "时效性结论", "b.md": "另一条"})
+    state = {"round": 8, "reviewed": {audit._chunk_key(chunk): audit._digest(chunk) for chunk in chunks}}
+    selected = audit._select(chunks, state)
+    assert selected == [chunks[0]]
+    updated = audit._progress(chunks, selected, state, [])
+    assert audit._select(chunks, {**updated, "round": 16}) == [chunks[1]]
+
+
+def test_memory_root_link_is_not_rewritten_as_a_relative_path():
+    raw = b"\xe2\x86\x92 project/memory/note.md\n"
+    source = "memory/project/INDEX.md"
+    assert audit_fix._rewrite(raw, source, {source, "memory/project/memory/note.md"}) == (raw, [])

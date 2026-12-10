@@ -88,7 +88,7 @@ async def test_reflect_persists_before_notifying(cron_env, monkeypatch, conv):
     session_store.append(scheduler.config.SESSION_KEY, "记住这个", "已记住")
 
     async def fake_review():
-        return audit.AuditResult("发现一条待确认的记忆冲突，未修改文件", {})
+        return audit.AuditResult("发现一条待确认的记忆冲突，未修改文件", {"version": 1})
 
     monkeypatch.setattr(audit, "review", fake_review)
     adapter = WebAdapter()
@@ -116,7 +116,7 @@ async def test_reflect_without_output_or_target_does_not_append(cron_env, monkey
     monkeypatch.setattr(scheduler.config, "REFLECT_TARGET", target)
 
     async def fake_review():
-        return audit.AuditResult(summary, {})
+        return audit.AuditResult(summary, {"version": 1})
 
     async def unexpected_push(*args):
         raise AssertionError("无输出或无目标不应推送")
@@ -132,7 +132,7 @@ async def test_reflect_push_failure_keeps_saved_message(cron_env, monkeypatch):
     session_store.append(scheduler.config.SESSION_KEY, "问题", "回复")
 
     async def fake_review():
-        return audit.AuditResult("可找回的摘要", {})
+        return audit.AuditResult("可找回的摘要", {"version": 1})
 
     async def failed_push(*args):
         raise RuntimeError("通知暂时不可用")
