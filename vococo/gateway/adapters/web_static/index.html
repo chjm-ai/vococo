@@ -1229,7 +1229,7 @@ function syncModelLock(){
 }
 // 模型面板分组:Anthropic 订阅(拿不到具体用量,只显示重置时间)/ Kimi 订阅(有具体用量,带小圆环)
 // / API(按量计费,不查额度)。分组顺序固定,组间只画一条分割线,不做折叠。
-var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","GPT 中转"],["codex-native","Codex 原生"],["agy-native","Antigravity"],["api","API"]];
+var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","GPT 中转"],["agy-native","Antigravity"],["api","API"]];
 var QUOTA_GROUPS = ["anthropic", "kimi", "codex", "agy-native"];
 var quotaCache = {};
 var agyQuotaRequest = null;
