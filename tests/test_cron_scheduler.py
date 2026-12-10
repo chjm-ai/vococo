@@ -88,7 +88,7 @@ async def test_reflect_persists_before_notifying(cron_env, monkeypatch, conv):
     session_store.append(scheduler.config.SESSION_KEY, "记住这个", "已记住")
 
     async def fake_review():
-        return audit.AuditResult("发现一条待确认的记忆冲突，未修改文件", {})
+        return audit.AuditResult("发现一条待确认的记忆冲突，未修改文件", {"version": 1})
 
     monkeypatch.setattr(audit, "review", fake_review)
     adapter = WebAdapter()
@@ -116,7 +116,7 @@ async def test_reflect_without_output_or_target_does_not_append(cron_env, monkey
     monkeypatch.setattr(scheduler.config, "REFLECT_TARGET", target)
 
     async def fake_review():
-        return audit.AuditResult(summary, {})
+        return audit.AuditResult(summary, {"version": 1})
 
     async def unexpected_push(*args):
         raise AssertionError("无输出或无目标不应推送")
@@ -132,7 +132,7 @@ async def test_reflect_push_failure_keeps_saved_message(cron_env, monkeypatch):
     session_store.append(scheduler.config.SESSION_KEY, "问题", "回复")
 
     async def fake_review():
-        return audit.AuditResult("可找回的摘要", {})
+        return audit.AuditResult("可找回的摘要", {"version": 1})
 
     async def failed_push(*args):
         raise RuntimeError("通知暂时不可用")
@@ -141,6 +141,29 @@ async def test_reflect_push_failure_keeps_saved_message(cron_env, monkeypatch):
     with pytest.raises(RuntimeError, match="通知暂时不可用"):
         await scheduler._reflect(failed_push)
     assert session_store.load_history(scheduler.config.SESSION_KEY)[-1]["assistant"].endswith("可找回的摘要")
+
+
+@pytest.mark.anyio
+async def test_visible_memory_audit_persists_report_and_acknowledges(cron_env, monkeypatch):
+    job = scheduler.create_job(name="记忆复盘", prompt="", schedule={"kind": "cron", "expr": "0 23 * * *"},
+                               mode="script", command="python -m vococo.memory.audit_cli")
+    queued = {"id": "test-receipt", "text": "自动修复 2 处 · 待确认 1 项"}
+    audit.save_result(audit.AuditResult("", {"version": 1, "outbox": queued}))
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return f"{audit.REPORT_TITLE}\n\n{queued['text']}\n##CRON_SIGNAL:0##\n".encode(), None
+
+    async def start(*_args):
+        return Process()
+
+    monkeypatch.setattr(scheduler, "_start_script_process", start)
+    await scheduler._run_script_job(job, _noop_coro)
+    saved = session_store.load_history(job["conv"])
+    assert len(saved) == 1 and saved[0]["events"][0]["key"] == "memory-audit:test-receipt"
+    assert audit.pending_report() == {}
 
 
 # ── _run_job:触发后落进专属会话,job_id 与 task_id 独立映射 ───────────────────────
