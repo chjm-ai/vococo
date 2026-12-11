@@ -40,9 +40,10 @@ from ...memory import session_store, workbench
 from .. import agy_trial, codex_native, codex_tools
 from .. import git_status, settings_store, stats
 from ..core import COMMAND_LIST, MODEL_CHOICES, Choice, Sink, blocked_model_commands, is_command
-from .base import AudioAttachment, ImageAttachment, Incoming, VideoAttachment
+from .base import AudioAttachment, ImageAttachment, Incoming, OutboxDelivery, VideoAttachment
 from ..web_auth import check_media_ticket, check_web_auth, sign_media_ticket
 from .web_push import PUSH
+from .web_outbox import QueueFull, WebOutbox
 
 _STATIC = Path(__file__).resolve().parent / "web_static"
 _SEND_RECEIPT_TTL = 60 * 60
@@ -646,6 +647,10 @@ class WebAdapter:
     def __init__(self) -> None:
         self._inbox: asyncio.Queue[Incoming] = asyncio.Queue()
         self._queued_sessions: Counter[str] = Counter()
+        self._outbox = WebOutbox(config.DATA_DIR / "web_outbox.sqlite3")
+        self._outbox_recovered = False
+        self._outbox_stopping: set[str] = set()
+        self.outbox_dispatch_busy: Callable[[str], bool] = lambda _: False
         self._closing_sessions: dict[str, asyncio.Event] = {}
         # 每个浏览器 SSE 连接一个队列,元素是 (事件编号, JSON 串)
         self._clients: set[asyncio.Queue[tuple[int, str]]] = set()
@@ -1075,7 +1080,8 @@ class WebAdapter:
         if tasks.task_for_session(key) is not None or model_for_session(key) is not None:
             return False
         conv = _conv_id_for_key(key)
-        if config.resolve_session_key("web", conv) != key or self.session_closing(key) or self.has_queued(key):
+        if (config.resolve_session_key("web", conv) != key or self.session_closing(key)
+                or self.has_queued(key, include_outbox=False)):
             return False
         model = _retry_model(key)
         if not _can_regenerate(key, turn_id) or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
@@ -1099,13 +1105,79 @@ class WebAdapter:
             await event.wait()
         return not self.session_closing(session_key)
 
-    def has_queued(self, session_key: str) -> bool:
-        return self._queued_sessions[session_key] > 0
+    def has_queued(self, session_key: str, *, include_outbox: bool = True) -> bool:
+        return self._queued_sessions[session_key] > 0 or (include_outbox and self._outbox.has_waiting(session_key))
+
+    def _outbox_changed(self, conv: str, request_id: str = "") -> None:
+        self._emit({"type": "outbox_changed", "conv": conv, "accepted_request_id": request_id})
+
+    def _outbox_busy(self, key: str) -> bool:
+        from ...core import task_runner
+        from .. import clarify
+
+        return (key in self._outbox_stopping or self.has_queued(key, include_outbox=False)
+                or self.outbox_dispatch_busy(key) or task_runner.session_busy(key)
+                or clarify.has_pending(key) or key in clarify._active_sessions)
+
+    async def _pump_outbox(self) -> None:
+        for key in self._outbox.ready_keys():
+            if session_store.is_deleted_web_session(key):
+                self._outbox.discard_session(key)
+            elif not self.session_closing(key) and not self._outbox_busy(key):
+                await self._deliver_outbox_head(key)
+
+    async def _deliver_outbox_head(self, key: str) -> None:
+        row = self._outbox.head(key)
+        if row is None or not self._outbox.claim(row["id"]):
+            return
+        route = json.loads(row["route"])
+        conv = row["conv"]
+        try:
+            if self._outbox_model(key) != (route["model"], route["segment"]):
+                self._outbox.fail(row["id"], "模型或上下文已变化，请取消后重新发送。")
+                return
+            attachments = self._outbox.attachments(row["id"])
+            await self._ingest(conv, row["text"], **attachments, client_request_id=row["request_id"],
+                               agy_trial_model=route["marker"], codex_session_refs=frozenset(route["codex_refs"]),
+                               manual_web=True, outbox=OutboxDelivery(row["id"], row["request_id"],
+                                                                     route["model"], route["segment"]))
+        except Exception:
+            logging.getLogger(__name__).exception("待发送消息未能投递：%s", key)
+            self._outbox.fail(row["id"], "投递失败，消息仍保留在队列中。", retryable=True)
+        finally:
+            self._outbox_changed(conv)
+
+    def start_outbox(self, incoming: Incoming, turn_id: int) -> None:
+        delivery = incoming.outbox
+        if delivery is None:
+            return
+        delivery.turn_id = turn_id
+        self._outbox.mark_started(delivery.id)
+        self._emit_user(incoming, delivery.request_id, turn_id=turn_id)
+        self._outbox_changed(str(incoming.chat_id))
+
+    def finish_outbox(self, incoming: Incoming) -> None:
+        delivery = incoming.outbox
+        if delivery is None:
+            return
+        if delivery.turn_id:
+            self._outbox.finish(delivery.id)
+        else:
+            self._outbox.fail(delivery.id, delivery.error or "这一轮未能开始，消息已保留。",
+                              retryable=not delivery.error)
+        self._outbox_changed(str(incoming.chat_id))
 
     async def receive(self) -> AsyncIterator[Incoming]:
+        if not self._outbox_recovered:
+            self._outbox.recover()
+            self._outbox_recovered = True
         await self._start_server()
         while True:
-            incoming = await self._inbox.get()
+            try:
+                incoming = await asyncio.wait_for(self._inbox.get(), timeout=0.35)
+            except asyncio.TimeoutError:
+                await self._pump_outbox()
+                continue
             self._queued_sessions.subtract([incoming.session_key])
             if self._queued_sessions[incoming.session_key] <= 0:
                 self._queued_sessions.pop(incoming.session_key, None)
@@ -1283,7 +1355,7 @@ class WebAdapter:
         pending = self._send_pending.get(key)
         previous_fingerprint = cached[0] if cached else pending[0] if pending else None
         if previous_fingerprint is not None and previous_fingerprint != fingerprint:
-            return web.json_response({"error": "同一请求 ID 不能用于不同消息"}, status=409)
+            return web.json_response({"code": "request_conflict", "error": "同一请求 ID 不能用于不同消息"}, status=409)
         if cached:
             status, data, headers = cached[2]
             return web.Response(status=status, body=data, headers=headers)
@@ -1311,7 +1383,65 @@ class WebAdapter:
         fingerprint = await asyncio.to_thread(
             lambda: hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         )
+        if body.get("persist_queue") is True:
+            saved = self._outbox.receipt(config.resolve_session_key("web", conv), request_id)
+            if saved is not None:
+                if saved != fingerprint:
+                    return web.json_response({"code": "request_conflict", "error": "同一请求 ID 不能用于不同消息"}, status=409)
+                return web.json_response({"ok": True, "queued": True})
         return await self._send_with_id(request, body, (conv, request_id), fingerprint)
+
+    @_authed
+    async def _handle_outbox(self, request: web.Request) -> web.Response:
+        conv = request.query.get("conv") or "main"
+        key = config.resolve_session_key("web", conv)
+        request_id = request.query.get("request_id", "")
+        items, accepted = [], False
+        if not self.session_closing(key):
+            items = self._outbox.items(key)
+            accepted = bool(request_id and self._outbox.receipt(key, request_id) is not None)
+        return web.json_response({"items": items, "accepted": accepted}, headers={"Cache-Control": "no-store"})
+
+    @_authed
+    @_json_body
+    async def _handle_outbox_action(self, request: web.Request, body: dict) -> web.Response:
+        conv = str(body.get("conv") or "main")
+        key = config.resolve_session_key("web", conv)
+        action, request_id = body.get("action"), body.get("id")
+        if action not in ("cancel", "retry", "now") or not isinstance(request_id, str) or len(request_id) > 128:
+            return web.json_response({"error": "无效的队列操作"}, status=400)
+        if self.session_closing(key) or key in self._outbox_stopping or not self._outbox.action(key, request_id, action):
+            return web.json_response({"error": "队列已变化，请刷新后重试"}, status=409)
+        self._outbox_changed(conv)
+        if action == "now":
+            self._outbox_stopping.add(key)
+            try:
+                await self._abort_session(conv)
+            finally:
+                self._outbox_stopping.discard(key)
+        return web.json_response({"ok": True})
+
+    @staticmethod
+    def _outbox_model(key: str) -> tuple[str, str | None]:
+        model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
+        return model, session_store.engine_context(key).get("segment")
+
+    def _accept_outbox(self, message: Incoming, body: dict, key: str, ownership: dict, route: dict) -> web.Response:
+        request_id = body["client_request_id"]
+        # 转写可能让出事件循环；提交前确认临时附件还没被别的请求消费。
+        uploads = [(cache, item["id"]) for field, cache in self._upload_caches() for item in body.get(field) or []]
+        if any(item_id not in cache for cache, item_id in uploads):
+            return web.json_response({"error": "附件上传已失效，请重新上传后再发送"}, status=400)
+        _bind_browser_session(key, ownership)
+        fingerprint = self._send_pending[(str(message.chat_id), request_id)][0]
+        try:
+            self._outbox.add(key, request_id, fingerprint, message, route)
+        except QueueFull as exc:
+            return web.json_response({"code": "queue_full", "error": str(exc)}, status=409)
+        for cache, item_id in uploads:
+            cache.pop(item_id, None)
+        self._outbox_changed(str(message.chat_id), request_id)
+        return web.json_response({"ok": True, "queued": True})
 
     async def _handle_send_once(self, request: web.Request, body: dict) -> web.Response:
         conv = str(body.get("conv") or "main")
@@ -1327,6 +1457,10 @@ class WebAdapter:
         try:
             await check_open()
             key = config.resolve_session_key("web", conv)
+            text = str(body.get("text") or "").strip()
+            command = is_command(text)
+            save_queue = (body.get("persist_queue") is True and bool(body.get("client_request_id"))
+                          and not command and not body.get("publish_reply"))
             selected = session_store.get_chosen_model(key)
             segment = session_store.engine_context(key).get("segment")
             effective = selected or settings_store.get_web_default_model() or config.MODEL
@@ -1334,8 +1468,6 @@ class WebAdapter:
                     or body.get("engine_segment", segment) != segment):
                 raise ModelChangedError
             expected = body.get("agy_trial_model", "")
-            text = str(body.get("text") or "").strip()
-            command = is_command(text)
             clarify_reply = text.startswith("/clarify ")
             codex_marker = ""
             if codex_native.is_native_model(selected):
@@ -1400,7 +1532,16 @@ class WebAdapter:
                     raise ModelChangedError
 
             await check_model()
+            if save_queue and text and not any(body.get(field) for field in ("files", "audios", "videos", "images", "library_refs")):
+                from .. import clarify
+
+                if clarify.resolve_text_for_session(key, text, awaiting_text_only=True):
+                    request_id = body["client_request_id"]
+                    self._outbox.record_answer(key, conv, request_id, self._send_pending[(conv, request_id)][0])
+                    self._outbox_changed(conv, request_id)
+                    return web.json_response({"ok": True, "answered": True})
             message = await self._prepare_message(request, body, before_accept=check_model,
+                                                  consume_uploads=not save_queue,
                                                   native_images="codex" if codex_marker else agy_trial.is_native_model(trial_model))
             if isinstance(message, web.Response):
                 return message
@@ -1414,12 +1555,20 @@ class WebAdapter:
                 replied, publish_key = notice_actions.accept_publish_reply(key, reply_to)
                 if replied:
                     return web.json_response({'ok': True})
+            marker = codex_marker or (trial_model if expected == trial_model else "")
+            codex_refs = codex_tools.explicit_session_refs(text) if codex_marker else frozenset()
+            if save_queue:
+                model = selected or effective
+                if self._outbox_model(key) != (model, segment):
+                    raise ModelChangedError
+                return self._accept_outbox(message, body, key, ownership, {
+                    "model": model, "segment": segment, "marker": marker, "codex_refs": sorted(codex_refs),
+                })
             await self._ingest(
                 conv, message.text, publish_key=publish_key, images=message.images, audios=message.audios,
                 files=message.files, videos=message.videos,
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
-                agy_trial_model=codex_marker or (trial_model if expected == trial_model else ""),
-                codex_session_refs=codex_tools.explicit_session_refs(text) if codex_marker else frozenset(),
+                agy_trial_model=marker, codex_session_refs=codex_refs,
                 manual_web=not publish_key,
             )
         except ModelChangedError:
@@ -1428,11 +1577,16 @@ class WebAdapter:
             return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         return web.json_response({"ok": True})
 
+    def _upload_caches(self):
+        return (("files", self._pending_files), ("audios", self._pending_audio), ("videos", self._pending_videos))
+
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
-                               native_images: bool | str = False) -> Incoming | web.Response:
-        """共用附件解析；聊天建流成功后才确认消费上传缓存。"""
-        for field, pending in (("files", self._pending_files), ("audios", self._pending_audio),
-                               ("videos", self._pending_videos)):
+                               native_images: bool | str = False, consume_uploads: bool = True) -> Incoming | web.Response:
+        """共用附件解析；持久队列在 SQLite 提交之后消费上传缓存。"""
+        def uploaded(cache, item_id):
+            return cache.pop(item_id, None) if consume_uploads else cache.get(item_id)
+
+        for field, pending in self._upload_caches():
             items = body.get(field) or []
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 return web.json_response({"error": "附件格式不正确"}, status=400)
@@ -1489,10 +1643,11 @@ class WebAdapter:
         try:
             for a in body.get("audios") or []:
                 audio_id = a.get("id") or ""
-                pending = self._pending_audio.pop(audio_id, None)
+                pending = uploaded(self._pending_audio, audio_id)
                 if pending is None:
-                    continue  # id 不存在/已消费/已过期(见 _prune_pending_audio):静默跳过这条
-                consumed_audio[audio_id] = pending
+                    continue  # 持久队列在提交前会再次校验全部上传 ID。
+                if consume_uploads:
+                    consumed_audio[audio_id] = pending
                 data, filename, media_type, transcript, _ts = pending
                 if not transcript:
                     # 上传时只存文件;转写在这里现场做,做完才进对话流(短音频 1~2s,
@@ -1516,11 +1671,15 @@ class WebAdapter:
             raise
         files: list[FileAttachment] = []
         for file_id in requested_file_ids:
-            data, filename, media_type, _ts = self._pending_files.pop(file_id)
+            pending = uploaded(self._pending_files, file_id)
+            if pending is None:
+                self._pending_audio.update(consumed_audio)
+                return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
+            data, filename, media_type, _ts = pending
             files.append(FileAttachment(data=data, filename=filename, media_type=media_type))
         videos: list[VideoAttachment] = []
         for v in body.get("videos") or []:
-            pending = self._pending_videos.pop(v.get("id") or "", None)
+            pending = uploaded(self._pending_videos, v.get("id") or "")
             if pending is None:
                 continue  # id 不存在/已消费/已过期:静默跳过这条,别整条消息发不出去
             data, filename, media_type, _ts = pending
@@ -1555,6 +1714,7 @@ class WebAdapter:
         codex_session_refs: frozenset[str] = frozenset(),
         retry_turn: tuple[int, str, str | None] | None = None,
         manual_web: bool = False,
+        outbox: OutboxDelivery | None = None,
     ) -> None:
         """把一条消息塞进指定会话的处理流水线——浏览器发送(_handle_send)和外部注入
         (语音跨端续聊,见 inject()/gateway/web_bridge.py)共用同一份逻辑,保证标题
@@ -1586,28 +1746,27 @@ class WebAdapter:
         phash = config.project_hash_from_key(session_key)
         if phash:
             session_store.touch_project(phash)
-        # 广播用户消息让其他客户端(如桌面端)能实时渲染用户气泡。图片这时还没走到
-        # save_turn_images(在 core.py 的轮次处理里,晚于本次广播),没法给 /image?name=
-        # 这种服务端引用,所以跟本地发送方一样直接带 dataURL——不然其他客户端这条
-        # 气泡永远没图,得等下次整包刷新历史才补得出来。
-        if not is_command(text):
-            img_urls = [f"data:{i.media_type};base64,{i.data}" for i in images]
-            event = {"conv": conv, "type": "user", "text": text, "images": img_urls}
-            # 视频不跟图片一样内联 dataURL 广播(几十 MB 塞进 SSE 帧会把连接打爆),
-            # 只广播文件名占个位;真正的播放器等这一轮落库后由权威历史重绘补上。
-            if videos:
-                event["video_names"] = [v.filename for v in videos]
-            if client_request_id:
-                event["client_request_id"] = client_request_id
-            self._emit(event)
-        self._queue_incoming(
-            Incoming(
-                self.platform, conv, text,
-                images=images, audios=audios, files=files, videos=videos,
-                source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
-                codex_session_refs=codex_session_refs, retry_turn=retry_turn, manual_web=manual_web,
-            )
-        )
+        incoming = Incoming(self.platform, conv, text, images=images, audios=audios, files=files, videos=videos,
+                            source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
+                            codex_session_refs=codex_session_refs, retry_turn=retry_turn, manual_web=manual_web,
+                            outbox=outbox)
+        if outbox is None and not is_command(text):
+            self._emit_user(incoming, client_request_id)
+        self._queue_incoming(incoming)
+
+    def _emit_user(self, inc: Incoming, request_id: str, *, turn_id: int = 0) -> None:
+        event = {"conv": inc.chat_id, "type": "user", "text": inc.text,
+                 "images": [f"data:{i.media_type};base64,{i.data}" for i in inc.images]}
+        # 大附件不塞入 SSE，落库后由聊天历史补齐播放器。
+        if inc.videos:
+            event["video_names"] = [v.filename for v in inc.videos]
+        if request_id:
+            event["client_request_id"] = request_id
+        if turn_id:
+            event.update(from_outbox=True, turn_id=turn_id,
+                         attachment_names=[a.filename for a in [*inc.audios, *inc.files]],
+                         refresh_media=bool(inc.audios or inc.videos))
+        self._emit(event)
 
     async def inject(self, conv: str, text: str, *, source_access: dict | None = None,
                      agy_trial_model: str = "") -> None:
@@ -1669,9 +1828,10 @@ class WebAdapter:
         crossing = was_agy != native or was_codex != codex
         # 已接力的 SDK 会话再次换模型，也要重新校验目标，不沿用上一站的交接权限。
         resegment = crossing or (current != model and bool(old_context) and not (native or codex))
-        if (current != model and (native or codex or resegment)
-                and (agy_trial.native_pending(session_key) or self.has_queued(session_key)
-                     or web_bridge.session_busy(session_key))):
+        if current != model and (
+                self._outbox.has_waiting(session_key)
+                or ((native or codex or resegment) and (agy_trial.native_pending(session_key)
+                    or self.has_queued(session_key, include_outbox=False) or web_bridge.session_busy(session_key)))):
             return web.json_response({"error": "会话正在回复或有消息待发送，请等本轮结束再切换。"}, status=409)
         handoff = ""
         if resegment:
@@ -1717,7 +1877,10 @@ class WebAdapter:
     @_authed
     @_json_body
     async def _handle_abort(self, request: web.Request, body: dict) -> web.Response:
-        conv = str(body.get("conv") or "main")
+        stopped = await self._abort_session(str(body.get("conv") or "main"))
+        return web.json_response({"ok": True, "stopped": stopped})
+
+    async def _abort_session(self, conv: str) -> bool:
         session_key = config.resolve_session_key("web", conv)
         stopped = bool(self._cancel_callback and self._cancel_callback(session_key))
         # 任务会话(task:<id>)的「停止回复」不能只停 GatewayRunner 的轮次——
@@ -1741,7 +1904,7 @@ class WebAdapter:
                 if row["status"] == "running" and ok:
                     await bg_task_runner.cancel_and_wait(task_id)  # 等收尾,前端拿到的是准结果
                 stopped = stopped or ok
-        return web.json_response({"ok": True, "stopped": stopped})
+        return stopped
 
     @_authed
     @_sidebar_read
@@ -3225,6 +3388,8 @@ class WebAdapter:
             from ...tools import danger  # 懒加载:清「本次会话都允许」记忆
 
             danger.clear_session_approvals(key)
+            self._outbox.discard_session(key)
+            self._outbox_changed(conv)
         return web.json_response({"ok": True, "cleanup": cleanup})
 
     # ── 项目 Git 状态 ────────────────────────────────────────────────────
@@ -4463,6 +4628,9 @@ class WebAdapter:
                 web.post("/push/test", self._handle_push_test),
                 web.get("/events", self._handle_events),
                 web.post("/send", self._handle_send),
+                web.get("/outbox", self._handle_outbox),
+                web.post("/outbox/send", self._handle_send),
+                web.post("/outbox/action", self._handle_outbox_action),
                 web.post("/model", self._handle_model_switch),
                 web.post("/abort", self._handle_abort),
                 web.get("/conversations", self._handle_conversations),

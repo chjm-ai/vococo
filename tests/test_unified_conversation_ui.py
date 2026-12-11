@@ -37,7 +37,7 @@ def test_call_text_reuses_shared_composer_messages_and_gateway():
     assert 'mountSharedComposer(true);' in html
     assert 'await openConv(chat.conv, true, true);' in html
     assert 'window.sendCallText' not in html
-    assert 'await api("/send",' in html
+    assert 'api(payload.persist_queue ? "/outbox/send" : "/send",' in html
     assert 'fetch("/voice/send?conv=" + encodeURIComponent(S.conv)' in html
 
 
@@ -932,9 +932,9 @@ def test_sidebar_send_feedback_precedes_request_without_claiming_work_started():
     send = composer[composer.index("async function send("):composer.index("async function sendCmd(")]
     assert send.index("showSidebarSendFeedback(sendConv,") < send.index("await postComposerTurn(payload)")
     assert send.index("endSidebarSend(sendConv,clientRequestId)") > send.index("if(!sendError)")
-    queued = composer[composer.index("async function sendPendingSnapshot("):composer.index('$("#composer").onsubmit')]
-    assert queued.index("showSidebarSendFeedback(conv,") < queued.index("await postComposerTurn(payload)")
-    assert "endSidebarSend(conv,requestId)" in queued
+    queued = composer[composer.index("async function refreshPending("):composer.index('$("#composer").onsubmit')]
+    assert "postComposerTurn" not in queued
+    assert "readOutbox(conv" in queued
     script = sidebar[sidebar.index("const sidebarPendingSends="):sidebar.index("function buildVoiceTaskRow(")]
     script += agents[agents.index("function convAgentAvatar("):agents.index("function buildAgentMainRow(")]
     script += r'''

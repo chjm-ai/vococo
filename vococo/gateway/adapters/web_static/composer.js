@@ -41,7 +41,9 @@ function restoreComposerState(conv){
 
 // ── 发送 ────────────────────────────────────────────────────────────────
 function postComposerTurn(payload){
-  return api("/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  return api(payload.persist_queue ? "/outbox/send" : "/send",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+  });
 }
 function showSidebarSendFeedback(conv, agentId, requestId, text){
   // 与后端 is_command 口径一致：/Users/... 等路径开头仍是普通消息。
@@ -106,16 +108,21 @@ async function send(text, display, opts){
   const isCurrent=()=>S.conv===sendConv;
   const ownership=convOwnership(sendConv);
   const sendImages=S.images.slice(), sendAudios=S.audios.slice(), sendFiles=S.files.slice(), sendLibraryRefs=S.libraryRefs.slice();
-  // 先把本轮内容放进内存快照,再立即清空界面。切会话时只切换到空的编辑态,
-  // 失败时再从快照恢复,让用户看到的反馈和「已发出」一致。
+  const durable=!publishReply && !/^\/[^/\s]*(?:\s|$)/.test(text);
   if(S.sending[sendConv]) return;
   _chatAnchor=null;
   S.sending[sendConv]=true;
-  S.inflightComposer[sendConv]={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
-  delete S.composerAttachments[sendConv];
-  clearDraft(sendConv);
-  clearComposerVisible();
-  // --- 立即渲染用户气泡,不等上传完成,大文件上传期间也能看到已发消息 ---
+  const snapshot={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
+  S.inflightComposer[sendConv]=snapshot;
+  if(durable){
+    // 服务端确认持久化之前，文字和附件都还留在编辑器里。
+    saveComposerState(sendConv); updateSendBtn();
+  }else{
+    delete S.composerAttachments[sendConv];
+    clearDraft(sendConv);
+    clearComposerVisible();
+  }
+  // 命令/审批仍走原入口；普通消息的气泡由服务端真正开始发送时渲染。
   const uploads=[...sendAudios,...sendFiles];
   const imgs=sendImages.map(x=>x.url);
   const auds=sendAudios.map(x=>({url:x.url, filename:x.filename, text:x.text}));
@@ -128,7 +135,7 @@ async function send(text, display, opts){
   const shown=((display!=null)?display:text)+referenceLabel;
   const fileLabel=files.length ? `\n\n📎 附件：${files.join("、")}` : "";
   let meRow=null;
-  if(!opts.reuseBubble && isCurrent() && (shown || imgs.length || auds.length || files.length || vids.length)){
+  if(!durable && !opts.reuseBubble && isCurrent() && (shown || imgs.length || auds.length || files.length || vids.length)){
     const fallback=auds.length ? "(语音/音频)" : vids.length ? "(视频)" : files.length ? "(文件附件)" : "(图片)";
     const b=addBubble("me", (shown||fallback)+fileLabel, imgs, auds, true, vids);
     meRow=b.closest(".row");
@@ -138,7 +145,7 @@ async function send(text, display, opts){
     }
   }
   // 音频和通用文件都先上传，拿到临时 id 后再发送，避免服务端静默跳过。
-  const clientRequestId=newClientRequestId();
+  let clientRequestId=newClientRequestId();
   if(uploads.some(item=>!item.id)){
     const wbtn=$("#sendBtn");
     if(wbtn) wbtn.disabled=true;
@@ -153,7 +160,8 @@ async function send(text, display, opts){
     if(S.audioLoading) S.audioLoading=null;
     const pending=S.inflightComposer[sendConv];
     delete S.sending[sendConv]; delete S.inflightComposer[sendConv];
-    if(pending){
+    if(isCurrent()) updateSendBtn();
+    if(pending && !durable){
       S.composerAttachments[sendConv]={images:pending.images,audios:pending.audios,files:pending.files,libraryRefs:pending.libraryRefs};
       saveDraft(sendConv,pending.text);
       if(isCurrent()){
@@ -169,33 +177,16 @@ async function send(text, display, opts){
     b.append(skip);
     return;
   }
-  // 当前会话上一个任务还没结束 → 不打断,排进待发送队列,任务完成后自动发。
-  // 已切到别的会话时,S.stream 属于别的会话,不能因此吞掉本轮后台发送。
-  if(S.stream && !opts.forceSend && !publishReply && isCurrent()){
-    if(meRow) meRow.remove();
-    if(S.audioLoading) S.audioLoading=null;
-    const queued=queuePending(text, sendImages, sendAudios, sendFiles, sendLibraryRefs, agyTrialModel, modelRoute);
-    const pending=S.inflightComposer[sendConv];
-    delete S.sending[sendConv]; delete S.inflightComposer[sendConv];
-    if(queued){
-      clearComposerAttachments(sendConv); renderThumbs(); $("#ta").value=""; autoGrow(); clearDraft(sendConv);
-    }else if(pending){
-      S.composerAttachments[sendConv]={images:pending.images,audios:pending.audios,files:pending.files,libraryRefs:pending.libraryRefs};
-      S.images=pending.images; S.audios=pending.audios; S.files=pending.files; S.libraryRefs=pending.libraryRefs||[];
-      renderThumbs(); $("#ta").value=pending.text; autoGrow(); saveDraft(sendConv,pending.text);
-    }
-    return;
-  }
-  if(!text.startsWith("/")) S.localSent[sendConv] = true;
+  if(!durable && !text.startsWith("/")) S.localSent[sendConv] = true;
   let optimisticStream=null;
-  if(!text.startsWith("/") && !S.stream && isCurrent()){
+  if(!durable && !text.startsWith("/") && !S.stream && isCurrent()){
     optimisticStream=ensureStream();
     if(auds.some(a=>!a.text)) S.stream.audioPending = true;
     if(meRow) S.stream.userRow=meRow;
   }
-  S.sendAcks[clientRequestId]=false;
   const payload={
     conv:sendConv, text, ...ownership, ...modelRoute,
+    ...(durable ? {persist_queue:true} : {}),
     ...(publishReply ? {publish_reply:publishReply} : {}),
     ...(agyTrialModel ? {agy_trial_model:agyTrialModel} : {}),
     images:sendImages.map(x=>({data:x.data,media_type:x.media_type})),
@@ -238,11 +229,19 @@ async function send(text, display, opts){
       if(typeof retagConvNodes==="function") retagConvNodes(oldConv, sendConv);
     }
   }
-  if(!choice && !publishReply) showSidebarSendFeedback(sendConv,ownership.agent_id,clientRequestId,text);
-  let sendError=null;
+  const previous=durable ? outboxAttempt(sendConv) : null;
+  const retry=previous?.text===text;
+  if(retry) clientRequestId=payload.client_request_id=previous.id;
+  if(durable) outboxAttempt(sendConv,{id:clientRequestId,text});
+  S.sendAcks[clientRequestId]=false;
+  if(!durable && !choice && !publishReply) showSidebarSendFeedback(sendConv,ownership.agent_id,clientRequestId,text);
+  let sendError=null, recovered=false;
   try{
-    const r=await postComposerTurn(payload);
-    if(!r.ok){
+    recovered=retry && await outboxAccepted(sendConv,clientRequestId);
+    const r=recovered ? null : await postComposerTurn(payload);
+    // 第一次请求可能刚入队；同号重试即使附件快照已不同，也以原回执为准。
+    if(retry && r?.status===409) recovered=await outboxAccepted(sendConv,clientRequestId);
+    if(r && !r.ok && !recovered){
       let data={};
       try{ data=await r.json(); }catch(e){}
       const error=new Error(data.error||("HTTP "+r.status));
@@ -252,9 +251,17 @@ async function send(text, display, opts){
   }catch(err){
     sendError=err;
     // 网络断开与网关 5xx 都可能发生在服务端已入队之后；4xx 才是明确拒绝，不能误判成功。
-    if((!err.httpStatus || err.httpStatus>=500) && await waitForSendAck(clientRequestId)) sendError=null;
+    if(!err.httpStatus || err.httpStatus>=500){
+      if(await waitForSendAck(clientRequestId) || (durable && await outboxAccepted(sendConv,clientRequestId))) sendError=null;
+      else if(durable) sendError=new Error("无法确认是否已入队，请先核对待发送区和聊天记录再重试。");
+    }
   }
   if(!sendError){
+    if(durable){
+      if(!recovered || !(sendImages.length || uploads.length || sendLibraryRefs.length)) clearAcceptedComposer(sendConv,snapshot);
+      else if(isCurrent()) addBubble("ai","已确认上一条消息入队；当前附件仍保留在输入框。");
+      outboxAttempt(sendConv,null); refreshPending(sendConv);
+    }
     delete S.sendAcks[clientRequestId];
     const entry=S.convs.find(x=>x.conv===sendConv);
     if(entry){
@@ -268,13 +275,24 @@ async function send(text, display, opts){
     // 只释放已发送的快照；回执可能在后台返回，不能清除发送之后新写的草稿。
     delete S.sending[oldConv]; delete S.sending[sendConv];
     delete S.inflightComposer[oldConv]; delete S.inflightComposer[sendConv];
-
+    if(isCurrent()) updateSendBtn();
     return;
   }
   endSidebarSend(sendConv,clientRequestId);
   delete S.sending[oldConv]; delete S.sending[sendConv];
   delete S.localSent[oldConv]; delete S.localSent[sendConv];
   delete S.sendAcks[clientRequestId];
+  if(isCurrent()) updateSendBtn();
+  if(durable){
+    if(sendError.httpStatus && sendError.httpStatus<500 && sendError.code!=="request_conflict") outboxAttempt(sendConv,null);
+    delete S.inflightComposer[oldConv]; delete S.inflightComposer[sendConv];
+    if(sendError.code==="queue_full") refreshPending(sendConv);
+    if(isCurrent()){
+      if(sendError.code==="model_mismatch") loadModels();
+      addBubble("ai","⚠️ "+sendError.message+" 草稿和附件已保留。");
+    }
+    return;
+  }
   if(meRow) meRow.remove();
   if(optimisticStream){
     if(S.conv===sendConv && S.stream===optimisticStream) discardStream();
@@ -297,6 +315,29 @@ async function send(text, display, opts){
     if(sendError.code==="model_mismatch") loadModels();
     addBubble("ai","⚠️ 发送失败："+sendError.message+" 草稿和附件已保留。" );
   }
+}
+function outboxAttempt(conv, value){
+  // 刷新时记住未确认的请求编号，不在浏览器里保存或重发附件。
+  const key="vococo_outbox_attempt:"+conv;
+  try{
+    if(value===undefined) return JSON.parse(sessionStorage.getItem(key)||"null");
+    if(value===null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key,JSON.stringify(value));
+  }catch(e){}
+  return null;
+}
+function clearAcceptedComposer(conv, snapshot){
+  const here=conv===S.conv;
+  const current=here ? S : S.composerAttachments[conv]||{};
+  S.composerAttachments[conv]=Object.fromEntries(
+    ["images","audios","files","libraryRefs"].map(key=>[key,(current[key]||[]).filter(item=>!snapshot[key].includes(item))])
+  );
+  const draft=here ? $("#ta").value : readDraft(conv);
+  if(draft.trim()===snapshot.text){
+    clearDraft(conv);
+    if(here){ $("#ta").value=""; autoGrow(); }
+  }
+  if(here) restoreComposerAttachments(conv);
 }
 // 静默发命令(如 /model 切换):不渲染用户气泡,回执由服务端 message 事件带回
 async function sendCmd(cmd, conv){
@@ -368,9 +409,9 @@ async function copyAgyCommand(){
 }
 function updateSendBtn(){
   const btn=$("#sendBtn"); if(!btn) return;
-  const copy=agyCopyActive(), switching=isModelSwitching();
-  btn.disabled=switching;
-  btn.textContent=switching ? "…" : copy ? (S.agyHandoff.workspace ? "复制指令" : "准备中…") : "↑";
+  const copy=agyCopyActive(), waiting=isModelSwitching() || !!S.sending[S.conv];
+  btn.disabled=waiting;
+  btn.textContent=waiting ? "…" : copy ? (S.agyHandoff.workspace ? "复制指令" : "准备中…") : "↑";
   btn.setAttribute("aria-label",copy ? "复制 Antigravity 指令" : "发送");
   btn.title=copy ? "复制后在 Mac mini 的 SSH 终端粘贴运行，命令可能留在终端历史" : "发送";
   btn.classList.toggle("copy-mode",copy);
@@ -404,15 +445,12 @@ async function stopReply(){
       // 停不住 = 流的源头(轮次/任务)其实已经结束,比如 SSE 缓冲重放的历史流。
       // 明说一句,免得用户以为按钮没反应、反复点。
       if(S.conv===conv) addBubble("ai", S.surface==="call" ? "回复尚未开始或已结束，未停止任何回复。" : "已停止(当前没有正在运行的回复或任务)");
-      flushPending(conv);
     }
   }catch(e){
     delete S.stopping[conv];
     if(optimistic) restoreTaskStopped(conv, optimistic);
     if(S.conv===conv){ drawPending(); addBubble("ai", "⚠️ 停止请求失败，请重试"); reloadHistory(true); }
-    return;
   }
-  // 找到运行轮次时由 cancelled/done 事件推进队列，HTTP 回执不能再推进一次。
 }
 // 乐观停止:任务会话(task:<id>)点停止,本地先把任务行置「已取消」给即时反馈。
 // 返回原状态供停失败时恢复;非任务会话/任务已终态返回 null。
@@ -433,142 +471,78 @@ function restoreTaskStopped(conv, prev){
   renderTaskBar();
 }
 // ── 待发送队列 ────────────────────────────────────────────────────────────
-function queuePending(text, images, audios, files, libraryRefs, agyTrialModel="", modelRoute={}){
-  if(!text && !(images||[]).length && !(audios||[]).length && !(files||[]).length && !(libraryRefs||[]).length) return;
-  const q = S.pending[S.conv] || (S.pending[S.conv]=[]);
-  if(q.length>=3){ pendFull(); return false; }  // 满 3 条不再排队,抖一下提示
-  q.push({id:++S.pendId, text, images:images||[], audios:audios||[], files:files||[], libraryRefs:libraryRefs||[], agyTrialModel, modelRoute});
-  drawPending();
-  return true;
+const pendingReads=new Map(), pendingActions=new Set();
+async function readOutbox(conv, requestId=""){
+  const params=new URLSearchParams({conv});
+  if(requestId) params.set("request_id",requestId);
+  const r=await api("/outbox?"+params);
+  if(!r.ok) throw new Error("无法读取待发送消息");
+  return r.json();
 }
-// 队列已满:让待发送区抖一下,给个"到上限了"的即时反馈
-function pendFull(){
-  const box=$("#pending"); if(!box) return;
-  box.classList.remove("shake"); void box.offsetWidth; box.classList.add("shake");
+async function outboxAccepted(conv,requestId){
+  try{ return (await readOutbox(conv,requestId)).accepted; }catch(e){ return false; }
+}
+async function refreshPending(conv=S.conv){
+  if(!conv || conv.startsWith("local-") || conv!==S.conv) return;
+  const marker={}; pendingReads.set(conv,marker);
+  try{
+    const attempt=!S.sending[conv] && outboxAttempt(conv);
+    const data=await readOutbox(conv,attempt?.id);
+    if(pendingReads.get(conv)!==marker) return;
+    if(attempt && data.accepted && !S.sending[conv] && S.conv===conv && outboxAttempt(conv)?.id===attempt.id){
+      const hasNewAttachments=S.images.length || S.audios.length || S.files.length || S.libraryRefs.length;
+      if(!hasNewAttachments && $("#ta").value.trim()===attempt.text){
+        $("#ta").value=""; clearDraft(conv); autoGrow();
+      }
+      outboxAttempt(conv,null);
+    }
+    if(data.items.length) S.pending[conv]=data.items;
+    else delete S.pending[conv];
+    if(S.conv===conv) drawPending();
+  }catch(e){ /* 保留上次显示，连接恢复后重新读取。 */ }
+  finally{ if(pendingReads.get(conv)===marker) pendingReads.delete(conv); }
+}
+function pendingButton(text,label,click){
+  const btn=el("button","pdel"); btn.type="button"; btn.textContent=text;
+  btn.title=label; btn.setAttribute("aria-label",label); btn.onclick=click;
+  return btn;
 }
 function drawPending(){
   const box=$("#pending"); if(!box) return;
   box.innerHTML="";
-  for(const it of (S.pending[S.conv]||[])){
-    const row=el("div","pi");
-    const clk=el("span","clock"); clk.textContent="⏳";
-    const tx=el("span","ptext");
-    tx.textContent=it.text||((it.libraryRefs||[]).length ? "(作品引用)" : (it.audios||[]).length ? "(语音/音频)" : (it.files||[]).length ? "(附件)" : "(图片)");
-    const del=el("button","pdel"); del.type="button"; del.title="删除"; del.textContent="×";
-    del.onclick=()=>removePending(it.id);
-    const busy=!!S.stopping?.[S.conv] && it===S.pending[S.conv][0];
-    row.setAttribute("aria-busy",String(busy));
-    tx.title=tx.textContent;
-    if(busy){ tx.textContent="正在停止并发送…"; del.disabled=true; }
-    const now=el("button","pdel pnow"); now.type="button";
-    now.title=busy?"正在停止并发送":"停止当前回复并立即发送";
-    now.setAttribute("aria-label",now.title); now.innerHTML=ic(busy?"refresh":"arrowUpToLine");
-    now.disabled=!!(S.stopping?.[S.conv] || S.pendingSending?.[S.conv]);
-    now.onclick=()=>sendPendingNow(it.id);
-    row.append(clk,tx,now,del);
-    if(it.error){
-      tx.textContent+=" · 发送失败："+it.error;
-      const retry=el("button","pdel"); retry.type="button"; retry.textContent="重试";
-      if(it.modelMismatch) retry.textContent="按当前模型重试";
-      retry.onclick=()=>{
-        if(isModelSwitching()) return;
-        const first=S.pending[S.conv]?.[0];
-        if(it!==first) return;
-        if(it.modelMismatch){
-          const model=curModel();
-          it.agyTrialModel=agyModelMarker(model); it.modelRoute=modelRequestSnapshot();
-          it.clientRequestId=null; it.modelMismatch=false;
-        }
-        flushPending(S.conv,true);
-      };
-      row.append(retry);
+  const conv=S.conv, busy=pendingActions.has(conv);
+  for(const item of S.pending[conv]||[]){
+    const row=el("div","pi"), clk=el("span","clock"), text=el("span","ptext");
+    clk.textContent=item.error ? "⚠️" : "⏳";
+    const label=[item.text,...item.names].filter(Boolean).join(" · ");
+    text.textContent=text.title=item.error ? label+" · "+item.error : label;
+    row.append(clk,text);
+    if(item.status==="waiting"){
+      const now=pendingButton("","停止当前回复并立即发送",()=>changePending(conv,item.id,"now"));
+      now.classList.add("pnow"); now.innerHTML=ic("arrowUpToLine"); row.append(now);
+    }else if(item.retryable){
+      row.append(pendingButton("重试","重试发送",()=>changePending(conv,item.id,"retry")));
     }
+    if(item.status!=="claimed") row.append(pendingButton("×","取消待发送消息",()=>changePending(conv,item.id,"cancel")));
+    else text.textContent+=" · 正在准备发送";
+    row.setAttribute("aria-busy",String(busy || item.status==="claimed"));
+    for(const button of row.querySelectorAll("button")) button.disabled=busy;
     box.append(row);
   }
 }
-async function sendPendingNow(id){
-  const conv=S.conv, q=S.pending[conv];
-  if(!q?.length || isModelSwitching(conv) || S.stopping?.[conv] || S.pendingSending?.[conv]) return;
-  const index=q.findIndex(item=>item.id===id); if(index<0 || q[index].modelMismatch) return;
-  const [item]=q.splice(index,1); delete item.error; q.unshift(item);
-  drawPending();
-  // 由取消终态推进一次队列，不在停止 HTTP 回执后重复发送。
-  if(S.stream || S.live[conv]) await stopReply();
-  else await flushPending(conv,true);
-}
-function removePending(id){
-  const q=S.pending[S.conv]; if(!q) return;
-  const i=q.findIndex(x=>x.id===id); if(i<0) return;
-  q.splice(i,1); if(!q.length) delete S.pending[S.conv]; drawPending();
-}
-// 任务完成 → 发出该会话待发送队列的第一条(逐条发:发一条,等它 done 再发下一条)
-async function flushPending(conv, retry=false){
-  const q=S.pending[conv]; if(isModelSwitching(conv) || !q?.length || (q[0].error && !retry)) return;
-  S.pendingSending=S.pendingSending||{};
-  if(S.pendingSending[conv]){ S.pendingSending[conv].flushRequested=true; return; }
-  const item=q.shift(); if(!q.length) delete S.pending[conv];
-  S.pendingSending[conv]={flushRequested:false};
-  if(conv===S.conv) drawPending();
-  // 只发送队列快照，不借用可见 composer；新草稿和新引用必须原样留下。
-  try{ await sendPendingSnapshot(conv,item); }
-  catch(error){
-    item.error=error.message;
-    item.modelMismatch=error.code==="model_mismatch";
-    if(item.modelMismatch && conv===S.conv) loadModels();
-    (S.pending[conv]||(S.pending[conv]=[])).unshift(item);
-    if(conv===S.conv) drawPending();
-  }finally{
-    const flushRequested=S.pendingSending[conv].flushRequested;
-    delete S.pendingSending[conv];
-    if(conv===S.conv) drawPending();
-    if(flushRequested) await flushPending(conv);
-  }
-}
-function showPendingMessage(conv,item){
-  if(conv!==S.conv || (item.text||"").startsWith("/")) return null;
-  const files=(item.files||[]).filter(x=>x.kind!=="video").map(x=>x.filename);
-  const videos=(item.files||[]).filter(x=>x.kind==="video").map(x=>({url:x.url,filename:x.filename,media_type:x.mediaType}));
-  const references=(item.libraryRefs||[]).map(x=>x.title||x.id);
-  const text=(item.text||"(附件)")+(files.length?"\n\n📎 附件："+files.join("、"):"")+
-    (references.length?"\n\n作品引用："+references.join("、"):"");
-  const bubble=addBubble("me",text,(item.images||[]).map(x=>x.url),item.audios||[],true,videos);
-  const row=bubble.closest(".row");
-  S.localSent[conv]=true;
-  const stream=ensureStream(); stream.userRow=row;
-  return {row,stream};
-}
-async function sendPendingSnapshot(conv,item){
-  const visible=showPendingMessage(conv,item);
-  const requestId=item.clientRequestId||(item.clientRequestId=newClientRequestId());
-  S.sendAcks[requestId]=false;
-  const payload={
-    conv, text:item.text, client_request_id:requestId, ...(item.modelRoute||{}),
-    ...(item.agyTrialModel ? {agy_trial_model:item.agyTrialModel} : {}),
-    library_refs:(item.libraryRefs||[]).map(reference=>reference.id),
-    images:(item.images||[]).map(x=>({data:x.data,media_type:x.media_type})),
-    audios:(item.audios||[]).map(x=>({id:x.id})),
-    files:(item.files||[]).filter(x=>x.kind!=="video").map(x=>({id:x.id})),
-    videos:(item.files||[]).filter(x=>x.kind==="video").map(x=>({id:x.id})),
-  };
-  showSidebarSendFeedback(conv,convOwnership(conv).agent_id,requestId,item.text);
+async function changePending(conv,id,action){
+  if(pendingActions.has(conv)) return;
+  pendingActions.add(conv); drawPending();
   try{
-    const response=await postComposerTurn(payload);
-    if(!response.ok){
-      let data={}; try{ data=await response.json(); }catch(e){}
-      const error=new Error(data.error || "请求失败（"+response.status+"）");
-      error.httpStatus=response.status; error.code=data.code; throw error;
-    }
-    loadConvs();
-  }catch(error){
-    if((error.httpStatus && error.httpStatus<500) || !await waitForSendAck(requestId)){
-      endSidebarSend(conv,requestId);
-      if(visible){
-        visible.row.remove(); delete S.localSent[conv];
-        if(conv===S.conv && S.stream===visible.stream) discardStream();
-      }
-      throw error;
-    }
-  }finally{ delete S.sendAcks[requestId]; }
+    const r=await api("/outbox/action",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({conv,id,action})});
+    if(!r.ok) throw new Error((await r.json()).error||"操作失败");
+  }catch(e){
+    if(S.conv===conv) addBubble("ai","⚠️ "+e.message);
+  }finally{
+    pendingActions.delete(conv);
+    if(S.conv===conv){ drawPending(); refreshPending(conv); }
+  }
 }
 $("#composer").onsubmit = e=>{
   e.preventDefault();

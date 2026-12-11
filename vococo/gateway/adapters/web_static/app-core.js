@@ -62,11 +62,10 @@ const S = {
   streamSnap: {},       // conv → {state,asOf}:离开时摘下的流式气泡 DOM + 已处理到的事件下标,
                          // 切回来同一进度直接接上,不用把 live 缓冲从头重放一遍(见 maybeReplayStream)
   pendingReview: {},    // conv → bool:本地缓存会话是否有未读完成内容(避免灰点闪烁)
-  pending: {},          // conv → 待发送队列 [{id,text,images}]:上一个任务没结束时点发送,暂存,任务完成自动发
+  pending: Object.create(null),  // conv → 服务端待发送队列的展示副本
   sending: {},          // conv → bool:该会话有一条正在上传/发送的消息
   inflightComposer: {}, // conv → {text,images,audios,files}:发送中的后台重试快照
   sendAcks: {},         // client_request_id → false|true|resolve:POST 回执丢失时由 SSE 确认已入队
-  pendId: 0,            // 待发送项自增 id,供删除定位
   voiceRec: {},         // conv → {bubble}:语音转写中的占位气泡,按录音发起时所属会话记录,切走再切回能补出来
   convFilter: "all",
   rateStatus: {level:"ok", msg:"", lastErr:"", ts:0},  // ok|warn|err, 更新侧栏底部状态点

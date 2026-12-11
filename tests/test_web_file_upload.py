@@ -294,8 +294,12 @@ def test_history_replays_file_and_audio_names():
     assert 'const fileNames=(t.files||[])' in index
 
 
-def test_send_clears_visible_composer_and_keeps_background_retry_snapshot():
+def test_pending_acceptance_preserves_other_conversation_draft():
     _check_composer_state("background")
+
+
+def test_confirmed_send_removes_only_submitted_content():
+    _check_composer_state("accepted")
 
 
 @pytest.mark.anyio

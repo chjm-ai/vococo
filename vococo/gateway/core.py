@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.agent import (
@@ -264,6 +265,8 @@ async def converse(
     allow_interrupt: bool = True,
     manual_web: bool = False,
     restart_retry_of: int | None = None,
+    before_turn: Callable[[], bool] | None = None,
+    on_turn_started: Callable[[int], None] | None = None,
 ) -> AgentReply | None:
     from ..core import task_runner, tasks
 
@@ -279,7 +282,7 @@ async def converse(
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
-                codex_session_refs, manual_web, restart_retry_of,
+                codex_session_refs, manual_web, restart_retry_of, before_turn, on_turn_started,
             )
 
 
@@ -301,6 +304,8 @@ async def _converse(
     codex_session_refs: frozenset[str] = frozenset(),
     manual_web: bool = False,
     restart_retry_of: int | None = None,
+    before_turn: Callable[[], bool] | None = None,
+    on_turn_started: Callable[[int], None] | None = None,
 ) -> AgentReply | None:
     """跑一轮:载入历史 → 流式 → 喂 sink → 落库。
 
@@ -354,13 +359,18 @@ async def _converse(
     if codex_path and codex_native.contains_credentials(stored_user):
         stored_user = "[含疑似凭据的消息未发送]"
     replay_excluded = store_user is not None or compact
-    retry_model = model if manual_web and not (agy_path or codex_path or source_access or replay_excluded
-                                               or images or audios or files or videos) else None
+    # 待发送队列自行恢复，老的轮次自动重试不能再次执行已领取过的消息。
+    retry_model = model if manual_web and not (on_turn_started or agy_path or codex_path or source_access
+                                               or replay_excluded or images or audios or files or videos) else None
+    if before_turn is not None and not before_turn():
+        return None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=replay_excluded, retry_model=retry_model,
                                        restart_retry_of=restart_retry_of)
     if not turn_id:
         return None
+    if on_turn_started is not None:
+        on_turn_started(turn_id)
     cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     from ..core import dispatch
 

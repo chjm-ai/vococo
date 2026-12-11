@@ -363,10 +363,10 @@ def resolve_text_for_choice(session_key: str, clarify_id: str, text: str) -> boo
     return resolve(clarify_id, _coerce(p, text))
 
 
-def resolve_text_for_session(session_key: str, text: str) -> bool:
+def resolve_text_for_session(session_key: str, text: str, *, awaiting_text_only: bool = False) -> bool:
     """用户直接打字回复 → 解除该会话最老的待答 clarify。"""
     p = _oldest(session_key)
-    if p is None:
+    if p is None or (awaiting_text_only and not p.awaiting_text):
         return False
     return resolve(p.clarify_id, _coerce(p, text))
 
