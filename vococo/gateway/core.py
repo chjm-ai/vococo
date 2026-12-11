@@ -328,7 +328,7 @@ async def _converse(
     from ..tools import danger  # 懒加载,避免 config↔tools 循环
     from . import agy_trial, codex_native
 
-    from ..core import tasks as bg_tasks, worktree  # 懒加载
+    from ..core import free_engine, tasks as bg_tasks, worktree  # 懒加载
 
     task_id = bg_tasks.task_id_from_session_key(session_key)
     task = bg_tasks.get(task_id) if task_id else None
@@ -343,9 +343,12 @@ async def _converse(
     )
     if task and task.get("cwd"):
         root = task["cwd"]
-    agy_model = model if agy_trial.is_trial_model(model) else None
-    codex_path = codex_native.is_native_model(model)
-    if agy_trial.is_native_model(agy_model):
+    free_path = session_store.get_chat_engine(session_key) == free_engine.FREE
+    agy_model = model if not free_path and agy_trial.is_trial_model(model) else None
+    codex_path = not free_path and codex_native.is_native_model(model)
+    if free_path:
+        cwd = None  # 文字引擎不进入工作目录、不创建工作树。
+    elif agy_trial.is_native_model(agy_model):
         cwd = None  # AGY 的 ACP 独立启动目录由原生路由决定。
     elif cwd_override is not None:
         cwd = cwd_override
@@ -358,9 +361,19 @@ async def _converse(
         stored_user = danger.redact_secrets(stored_user)
     if codex_path and codex_native.contains_credentials(stored_user):
         stored_user = "[含疑似凭据的消息未发送]"
-    replay_excluded = store_user is not None or compact
+    free_refusal = ""
+    if free_path:
+        if not manual_web or source_access or store_user is not None or compact or task or restart_retry_of is not None:
+            free_refusal = "自研引擎仅支持普通网页会话手动发送文字。"
+        elif not free_engine.accepts_session(session_key):
+            free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
+        else:
+            free_refusal = free_engine.message_error(user_text, attachments=bool(images or audios or files or videos))
+        if free_engine.contains_credentials(stored_user):
+            stored_user = "[含疑似凭据的消息未发送]"
+    replay_excluded = store_user is not None or compact or bool(free_refusal)
     # 待发送队列自行恢复，老的轮次自动重试不能再次执行已领取过的消息。
-    retry_model = model if manual_web and not (on_turn_started or agy_path or codex_path or source_access
+    retry_model = model if manual_web and not (on_turn_started or free_path or agy_path or codex_path or source_access
                                                or replay_excluded or images or audios or files or videos) else None
     if before_turn is not None and not before_turn():
         return None
@@ -375,25 +388,25 @@ async def _converse(
     from ..core import dispatch
 
     execution_id = None
-    if dispatch.enabled() and not compact:
+    if dispatch.enabled() and not (compact or free_path):
         execution_id = dispatch.begin(session_key, turn_id, source_access)
     await sink.turn_saved()
     manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
                      and not source_access and store_user is None and not compact)
     manual_codex = codex_path and allow_agy_trial and not source_access and store_user is None and not compact
     prompt_files = []
-    if (not agy_path and not codex_path) or manual_native or manual_codex:
+    if not free_path and ((not agy_path and not codex_path) or manual_native or manual_codex):
         user_text, prompt_files = prepare_turn_attachments(
             turn_id, user_text, images=images, audios=audios, files=files, videos=videos,
         )
-    shared = SharedTurn(session_key, turn_id, sink, fresh=agy_path or codex_path)
+    shared = SharedTurn(session_key, turn_id, sink, fresh=free_path or agy_path or codex_path)
     reply: AgentReply | None = None
     timeline = shared.timeline
     _err_msg = ""           # 流式期间抛出的异常消息
     from . import clarify
 
     source_token = None
-    automatic = bool((source_access or {}).get("dispatch_resume"))
+    automatic = not free_path and bool((source_access or {}).get("dispatch_resume"))
     automatic_usage = 0
     execution_options = {}
 
@@ -418,7 +431,18 @@ async def _converse(
                 raise ValueError(refused)
             execution_options = {"token_budget": budget, "usage_callback": track_automatic_usage,
                                  "max_turns": config.TASK_MAX_TURNS, "require_resume": True}
-        if codex_path:
+        if free_path:
+            from contextlib import aclosing
+
+            if free_refusal:
+                shared.reply = AgentReply(text=free_refusal, tool_calls=[], cost_usd=None, is_error=True)
+            else:
+                async with aclosing(free_engine.stream_turn(
+                    session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text,
+                )) as events:
+                    async for ev in events:
+                        await shared.observe(ev)
+        elif codex_path:
             from contextlib import aclosing
 
             refusal = codex_native.validate_message(stored_user, {}) if manual_codex else "Codex 原生仅支持网页手动发送。"
@@ -506,7 +530,7 @@ async def _converse(
         danger.reset_cwd(cwd_token)
         if shared.reply:
             automatic_usage = max(automatic_usage, shared.reply.stream_tokens, shared.reply.turn_tokens)
-        if dispatch.enabled():
+        if dispatch.enabled() and not free_path:
             dispatch.record_usage(session_key, turn_id, automatic_usage, execution_id=execution_id)
         if automatic and task and task.get("origin") != "chat" and automatic_usage:
             bg_tasks.add_daily_usage(automatic_usage)
@@ -529,7 +553,7 @@ async def _converse(
             timeline.text(agy_error_footer)
             note = shared.draft.rstrip() + agy_error_footer
         reply = _AR(text=note, tool_calls=[], cost_usd=None, is_error=True, error=_err_msg)
-    elif reply is not None and reply.is_error:
+    elif reply is not None and reply.is_error and not free_path:
         # ResultMessage 报了模型层报错(如 429/529/撞 max_turns)。之前只在 reply.text
         # 完全空的时候才补提示——但撞 max_turns 时往往已经流出一大段正文,text 非空,
         # 导致这段说明被跳过,用户看到的是"说到一半突然没了",既不知道发生了什么,
@@ -672,6 +696,8 @@ def handle_command(text: str, session_key: str, current_model: str) -> CommandOu
     cmd, _, arg = text.partition(" ")
     cmd, arg = cmd.lower(), arg.strip()
 
+    if cmd in ("/model", "/compact") and session_store.get_chat_engine(session_key) == "free":
+        return CommandOutcome(reply="自研引擎请通过网页控件切换模型；上下文压缩需切回 Claude SDK。")
     if cmd in blocked_model_commands(current_model):
         name = "Codex 原生" if current_model.startswith("codex-native:") else "Antigravity"
         return CommandOutcome(reply=f"当前使用 {name}。请用网页模型面板切换模型；跨通道时可选择是否带上最近文字。")

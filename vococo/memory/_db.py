@@ -195,7 +195,8 @@ def conn() -> sqlite3.Connection:
         # 迁移:session_meta 增列(老库平滑升级)
         cols = {r[1] for r in _DB.execute("PRAGMA table_info(session_meta)")}
         for col, kind in (("agent_id", "TEXT"), ("project_hash", "TEXT"), ("bound_at", "REAL"),
-                          ("agy_native_session", "TEXT"), ("codex_native_session", "TEXT"), ("engine_context", "TEXT")):
+                          ("agy_native_session", "TEXT"), ("codex_native_session", "TEXT"),
+                          ("engine_context", "TEXT"), ("chat_engine", "TEXT")):
             if col not in cols:
                 _DB.execute(f"ALTER TABLE session_meta ADD COLUMN {col} {kind}")
         if "title" not in cols:  # Web 会话列表用

@@ -765,6 +765,11 @@ function deferCallTerminal(e){
   return true;
 }
 function handleEvent(e){
+  if(e.type==="chat_engine_changed"){
+    if(permConvId(S.conv)===permConvId(e.conv)) $("#wrap").querySelectorAll(".tfregen").forEach(btn=>btn.remove());
+    reloadSavedModels(permConvId(e.conv));
+    return;
+  }
   if(e.type==="outbox_changed"){
     acknowledgeSend(e.accepted_request_id);
     if(e.conv===S.conv) refreshPending();

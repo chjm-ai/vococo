@@ -571,16 +571,18 @@ def new_session(session_key: str) -> None:
     row = c.execute(
         "SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (session_key,)
     ).fetchone()
-    # 上下文清零 → token 计量也归零(进度/消耗都描述"当前窗口")
+    # 保留引擎选择，但每次清空都换段；旧网页的消息不能进入新上下文。
+    context = (json.dumps(dict(segment=uuid.uuid4().hex, cutoff=row[0], floor=row[0], carry=False))
+               if get_chat_engine(session_key) == "free" else None)
     c.execute(
-        "INSERT INTO session_meta(session_key, watermark_id, ctx_tokens, total_tokens) "
-        "VALUES (?,?,0,0) "
+        "INSERT INTO session_meta(session_key, watermark_id, ctx_tokens, total_tokens, engine_context) "
+        "VALUES (?,?,0,0,?) "
         "ON CONFLICT(session_key) DO UPDATE SET "
-        "watermark_id=excluded.watermark_id, ctx_tokens=0, total_tokens=0, engine_context=NULL, "
+        "watermark_id=excluded.watermark_id, ctx_tokens=0, total_tokens=0, engine_context=excluded.engine_context, "
         "codex_native_session=NULL, ctx_cli_window=0, ctx_compact_threshold=0, "
         "last_in=0, last_cache=0, last_out=0, sdk_session_id=NULL, checklist_json=NULL, "
         "cache_read_total=0, input_fresh_total=0",
-        (session_key, row[0]),
+        (session_key, row[0], context),
     )
     c.commit()
 
@@ -1294,7 +1296,7 @@ def session_summary(session_key: str) -> dict:
         "COALESCE(ctx_window,0), COALESCE(last_in,0), COALESCE(last_cache,0), "
         "COALESCE(last_out,0), model, chosen_model, "
         "COALESCE(cache_read_total,0), COALESCE(input_fresh_total,0), COALESCE(pinned,0), "
-        "ctx_cli_window, ctx_compact_threshold, json_extract(engine_context, '$.segment') "
+        "ctx_cli_window, ctx_compact_threshold, json_extract(engine_context, '$.segment'), chat_engine "
         "FROM session_meta WHERE session_key=?",
         (session_key,),
     ).fetchone()
@@ -1306,6 +1308,7 @@ def session_summary(session_key: str) -> dict:
     }
     out["pinned"] = bool(trow[10]) if trow else False
     out["engine_segment"] = trow[13] if trow else None
+    out["chat_engine"] = "free" if trow and trow[14] == "free" else "sdk"
     out.update(_usage_fields(trow[:10], *trow[11:13]) if trow else _usage_fields((0, 0, 0, 0, 0, 0, "", "", 0, 0)))
     out.update(_ownership_fields(session_key))
     return out
@@ -1411,9 +1414,35 @@ def engine_context(session_key: str) -> dict:
     return json.loads(row[0]) if row and row[0] else {}
 
 
+def get_chat_engine(session_key: str) -> str:
+    row = _conn().execute("SELECT chat_engine FROM session_meta WHERE session_key=?", (session_key,)).fetchone()
+    return "free" if row and row[0] == "free" else "sdk"
+
+
+def set_chat_engine(session_key: str, engine: str, model: str) -> None:
+    """跨执行引擎只接已有的文字记录，不复用另一边的 SDK 会话。"""
+    if engine not in ("sdk", "free"):
+        raise ValueError("未知聊天引擎")
+    if get_chat_engine(session_key) == engine:
+        return
+    c = _conn()
+    cutoff = c.execute("SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (session_key,)).fetchone()[0]
+    context = dict(segment=uuid.uuid4().hex, cutoff=cutoff,
+                   floor=engine_context(session_key).get("floor", 0), carry=True)
+    c.execute(
+        "INSERT INTO session_meta(session_key, watermark_id, chosen_model, chat_engine, engine_context) "
+        "VALUES (?,0,?,?,?) ON CONFLICT(session_key) DO UPDATE SET "
+        "chosen_model=excluded.chosen_model, chat_engine=excluded.chat_engine, engine_context=excluded.engine_context, "
+        "sdk_session_id=NULL, ctx_tokens=0, ctx_window=0, ctx_cli_window=0, ctx_compact_threshold=0, checklist_json=NULL",
+        (session_key, model, engine, json.dumps(context)),
+    )
+    c.commit()
+
+
 _HANDOFF_CREDENTIAL = re.compile(
     r'(?i)\b(?:(?:bearer|basic)\s+|(?:api[_-]?key|password|passwd|[\w-]*token|secret)["\']?\s*[:=]\s*)["\']?\S{8,}'
 )
+_HANDOFF_CREDENTIAL_URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/?#@]+@", re.I)
 
 
 def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
@@ -1426,7 +1455,7 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
     rows = c.execute(
         "SELECT user_text, assistant_text FROM turns WHERE session_key=? AND id>? AND id<=? "
         "AND assistant_text!='' AND user_text!='' AND substr(user_text,1,1)!='/' AND failed=0 "
-        "AND COALESCE(source_access,'{}')='{}' "
+        "AND replay_excluded=0 AND in_progress=0 AND COALESCE(source_access,'{}')='{}' "
         "AND COALESCE(images,'[]') IN ('','[]') AND COALESCE(files,'[]') IN ('','[]') "
         "AND COALESCE(audios,'[]') IN ('','[]') AND COALESCE(videos,'[]') IN ('','[]') "
         "ORDER BY id DESC LIMIT 6",
@@ -1435,7 +1464,7 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
     result = []
     for user, assistant in reversed(rows):
         text = f"{user}\n{assistant}"
-        if redact_secrets(text) != text or _HANDOFF_CREDENTIAL.search(text):
+        if redact_secrets(text) != text or _HANDOFF_CREDENTIAL.search(text) or _HANDOFF_CREDENTIAL_URL.search(text):
             continue
         # 作品库的网站引用作为独立 URL 行追加到用户消息；旧轮次也没有单独的附件字段。
         user = "\n".join(line for line in user.splitlines() if not re.fullmatch(r"https?://\S+", line.strip(), re.I))

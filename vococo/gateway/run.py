@@ -62,7 +62,9 @@ class GatewayRunner:
         """取消某会话当前正在进行的 AI 回复轮次;返回是否找到并取消了。"""
         from ..core import dispatch
 
-        stopped_children = dispatch.cancel_session(session_key) if dispatch.enabled() else False
+        stopped_children = False
+        if dispatch.enabled() and session_store.get_chat_engine(session_key) != "free":
+            stopped_children = dispatch.cancel_session(session_key)
         scope = self._cancel_scopes.get(session_key)
         if scope is not None:
             scope.cancel()
@@ -171,7 +173,9 @@ class GatewayRunner:
 
         automatic = bool((inc.source_access or {}).get("dispatch_resume"))
         queued = sessions.is_queued_instruction(inc.session_key, inc.text)
-        if not (automatic or queued or inc.retry_turn or inc.outbox) and await self._try_clarify(adapter, inc):
+        if (not (automatic or queued or inc.retry_turn or inc.outbox)
+                and session_store.get_chat_engine(inc.session_key) != "free"
+                and await self._try_clarify(adapter, inc)):
             return None
         # 同一会话排队串行(防并发写库/串消息),不同会话并发互不阻塞。
         # 整体 try 兜底:start_soon 的子任务若抛异常会炸掉 nursery。
@@ -254,6 +258,11 @@ class GatewayRunner:
         from ..tools import sessions
 
         key = inc.session_key
+        if inc.chat_engine_route is not None:
+            current_route = (session_store.get_chat_engine(key), session_store.engine_context(key).get("segment"))
+            if inc.chat_engine_route != current_route:
+                await adapter.send(inc.chat_id, "引擎或上下文已变化，排队消息未发送，请确认后重试。")
+                return "引擎或上下文已变化，消息未发送。"
         if sessions.is_queued_instruction(key, inc.text):
             agy_scope = (inc.source_access or {}).get("agy_continuation")
             if clarify.has_pending(key):
@@ -343,6 +352,9 @@ class GatewayRunner:
                     await adapter.send(inc.chat_id, outcome.reply)
                     # 持久化命令回复,刷新页面不丢
                     session_store.append(key, inc.text, outcome.reply, replay_excluded=True)
+                if outcome.reset_history and session_store.get_chat_engine(key) == "free":
+                    if route_changed := getattr(adapter, "chat_route_changed", None):
+                        route_changed(str(inc.chat_id))
                 if not compact_flag:
                     return
         # 后台任务续聊要回到任务自己的 worktree。绑定丢失时重新确保隔离;若 Git 项目

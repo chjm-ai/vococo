@@ -440,6 +440,12 @@ try{
                 </button>
                 <div id="effortPop" hidden></div>
               </div>
+              <div id="chatEngineBox" hidden>
+                <select id="chatEngine" aria-label="聊天引擎">
+                  <option value="sdk">Claude SDK</option>
+                  <option value="free">Vococo 自研</option>
+                </select>
+              </div>
               <div id="modelBox">
                 <button type="button" id="modelBtn" title="切换模型">
                   <span id="modelName">模型</span><span class="caret chev down"></span>
@@ -814,7 +820,8 @@ async function reloadSavedModels(conv){
 }
 function restoreSessionModels(){
   const conv=permConvId(S.conv), cached=sessionModels.get(conv);
-  S.models=cached || {...S.models, _conv:conv, chosen_model:"", engine_segment:null, blocked_commands:[], efforts:{}, service_tiers:{}};
+  S.models=cached || {...S.models, _conv:conv, chosen_model:"", engine_segment:null, chat_engine:"sdk",
+    chat_engine_switchable:false, free_engine_available:false, blocked_commands:[], efforts:{}, service_tiers:{}};
   $("#effortPop").hidden=true;
   $("#modelPop").hidden=true;
   setModel(S.models.chosen_model||"");
@@ -841,6 +848,12 @@ function renderEffortChip(){
   $("#effortBox").hidden=copy || (S.cronJobs||[]).some(x=>x.conv===S.conv);
   if(copy){ $("#effortPop").hidden=true; return; }
   const state=effortState(), btn=$("#effortBtn"), enabled=state.levels.length>0;
+  if(S.models.chat_engine==="free"){
+    $("#effortName").textContent="关闭";
+    btn.disabled=true; btn.title="自研引擎试用版关闭思考";
+    $("#effortPop").hidden=true;
+    return;
+  }
   const tier=((S.models&&S.models.service_tiers)||{})[curModel()];
   $("#effortName").textContent=effortShort(state.value, state.levels)+(tier && tier.supported && tier.value==="priority" ? "⚡2x" : "");
   btn.disabled=!enabled;
@@ -1179,7 +1192,7 @@ function curModel(){
   if(job) return job.model||"";
   return S.model || S.models.default || "";
 }
-function setModel(id){ S.model=id||""; renderModelChip(); renderEffortChip(); renderMeta(); }
+function setModel(id){ S.model=id||""; renderModelChip(); renderEffortChip(); renderChatEngine(); renderMeta(); }
 function renderModelChip(){
   const copy=typeof agyCopyActive==="function" && agyCopyActive();
   const model=curModel();
@@ -1326,6 +1339,43 @@ function hideUsageTip(){
 }
 var modelSwitching = new Set();
 function isModelSwitching(conv=S.conv){ return !!modelSwitching?.has(permConvId(conv)); }
+function renderChatEngine(){
+  const control=$("#chatEngine"), free=S.models.chat_engine==="free";
+  control.value=free ? "free" : "sdk";
+  $("#chatEngineBox").hidden=!S.models.chat_engine_switchable && !free;
+  control.disabled=isModelSwitching();
+  control.options[1].disabled=!free && !S.models.free_engine_available;
+  control.title=free ? "自研试用：仅文字与北京时间查询" :
+    S.models.free_engine_available ? "切换聊天引擎" : "先选择 DeepSeek 官方模型，再试用自研引擎";
+}
+async function pickChatEngine(engine){
+  const origin=S.conv, conv=permConvId(origin);
+  if(isModelSwitching() || S.sending[origin] || S.pendingSending?.[origin] || S.voiceRec?.[origin]){
+    renderChatEngine(); return;
+  }
+  const segment=S.models.engine_segment ?? null;
+  modelSwitching.add(conv); renderChatEngine(); updateSendBtn();
+  try{
+    const response=await api("/chat-engine", {method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({conv,engine,previous_model:curModel(),engine_segment:segment})});
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.error || "引擎切换失败");
+    for(const item of (S.pending[origin]||[])){
+      item.error="引擎已切换，可按当前引擎重试"; item.modelMismatch=true;
+    }
+    if(permConvId(S.conv)===conv){
+      S.models.chat_engine=data.chat_engine; S.models.engine_segment=data.engine_segment ?? null;
+      if(S.models.engine_segment!==segment) $("#wrap").querySelectorAll(".tfregen").forEach(btn=>btn.remove());
+      updateUsageMeta({...data,conv}); renderChatEngine(); renderEffortChip(); drawPending();
+    }
+  }catch(error){
+    if(permConvId(S.conv)===conv) window.alert(error.message || "引擎切换失败");
+  }finally{
+    modelSwitching.delete(conv);
+    if(permConvId(S.conv)===conv){ ++modelsLoadSeq; renderChatEngine(); updateSendBtn(); }
+    await reloadSavedModels(conv);
+  }
+}
 async function pickModel(id){
   $("#modelPop").hidden=true;
   hideUsageTip();
@@ -1369,6 +1419,7 @@ async function pickModel(id){
 }
 $("#modelBtn").onclick=e=>{ e.stopPropagation(); const p=$("#modelPop");
   if(p.hidden){ closeComposerPopovers(p); renderModelPop(); p.hidden=false; } else { p.hidden=true; hideUsageTip(); } };
+$("#chatEngine").onchange=e=>pickChatEngine(e.target.value);
 document.addEventListener("click", e=>{
   if($("#modelBox").contains(e.target) || usageTipEl?.contains(e.target)) return;
   $("#modelPop").hidden=true;
