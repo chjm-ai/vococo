@@ -61,7 +61,8 @@ async def switch(client, key, engine, segment):
 
 
 @pytest.mark.anyio
-async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, monkeypatch, queued):
     key, adapter, runner, app = rig
     session_store.append(key, "主题是窗位", "上次确认西窗。")
     session_store.append(key, "口令", "password=not-for-upstream-secret")
@@ -100,9 +101,14 @@ async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, mo
         assert (await client.post("/send", json={**body, "text": "https://user:pw@example.invalid"})).status == 400
         assert (await client.post("/send", json={**body, "text": "发布", "publish_reply": "old"})).status == 400
         assert (await client.post("/send", json={**body, "engine_segment": None})).status == 409
-        assert (await client.post("/send", json=body)).status == 200
+        payload = {**body, "client_request_id": "free-send", "persist_queue": True} if queued else body
+        sent = await client.post("/send", json=payload)
+        assert sent.status == 200 and bool((await sent.json()).get("queued")) == queued
         assert (await switch(client, key, "sdk", segment)).status == 409
-        await runner._handle(adapter, await anext(inbox))
+        incoming = await asyncio.wait_for(anext(inbox), 3)
+        await runner._handle(adapter, incoming)
+        if queued:
+            adapter.finish_outbox(incoming)
         assert session_store.load_recent(key)[-1].assistant == "沿用西窗"
         assert not sdk_history
         assert (await (await client.get("/models", params={"conv": key})).json())["chat_engine"] == "free"

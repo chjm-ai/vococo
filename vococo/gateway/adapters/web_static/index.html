@@ -2219,7 +2219,7 @@ async function openConv(conv, silentGroup, inCall=false){
   resetGitBtn();                                 // 先隐藏上一会话的 Git 状态
   scheduleConvAux(conv, 400, ()=>{ refreshGit(conv); window.refreshTaskStatus && window.refreshTaskStatus(); });
   refreshPerm(conv);                             // 权限胶囊:本会话 / 所属 Agent 的权限档位
-  renderConvs(); closeSidebar(); drawPending();  // 待发送队列按会话独立,切回时重绘
+  renderConvs(); closeSidebar(); drawPending(); refreshPending(conv);
   const isLocal = isDraftConv(conv);
   let cached = S.histCache[conv];
   if(!cached && !isLocal){

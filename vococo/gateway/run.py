@@ -52,11 +52,11 @@ class GatewayRunner:
             self._locks[key] = lock
         return lock
 
-    def session_busy(self, session_key: str) -> bool:
+    def session_busy(self, session_key: str, *, include_web_queue: bool = True) -> bool:
         lock = self._locks.get(session_key)
         web_adapter = self.adapters.get("web")
         return bool((lock and lock.locked()) or self._pending_dispatch.get(session_key)
-                    or (web_adapter and getattr(web_adapter, "has_queued", lambda _: False)(session_key)))
+                    or (include_web_queue and web_adapter and getattr(web_adapter, "has_queued", lambda _: False)(session_key)))
 
     def cancel_turn(self, session_key: str) -> bool:
         """取消某会话当前正在进行的 AI 回复轮次;返回是否找到并取消了。"""
@@ -123,6 +123,11 @@ class GatewayRunner:
                     await adapter.send(inc.chat_id, f"跨会话指令{outcome}")
                 return
             result = await self._dispatch_one(adapter, inc)
+            if inc.outbox:
+                try:
+                    adapter.finish_outbox(inc)
+                except Exception as exc:
+                    print(f"[gateway] 待发送回执未能结清: {exc}", flush=True)
             if result is not None:
                 text, restart = result
                 outcome = text or outcome
@@ -168,7 +173,7 @@ class GatewayRunner:
 
         automatic = bool((inc.source_access or {}).get("dispatch_resume"))
         queued = sessions.is_queued_instruction(inc.session_key, inc.text)
-        if (not (automatic or queued or inc.retry_turn)
+        if (not (automatic or queued or inc.retry_turn or inc.outbox)
                 and session_store.get_chat_engine(inc.session_key) != "free"
                 and await self._try_clarify(adapter, inc)):
             return None
@@ -374,6 +379,18 @@ class GatewayRunner:
                                and row is None and job_model is None)
         # 请求入队后切模型：拒绝旧请求，不把它悄悄交给新供应商。
         model = inc.agy_trial_model or model
+        outbox_hooks = {}
+        if delivery := inc.outbox:
+            def before_turn():
+                current = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
+                segment = session_store.engine_context(key).get("segment")
+                if model == current == delivery.model and segment == delivery.segment:
+                    return True
+                delivery.error = "模型或上下文已变化，请取消后重新发送。"
+                return False
+
+            outbox_hooks = {"before_turn": before_turn,
+                            "on_turn_started": lambda turn_id: adapter.start_outbox(inc, turn_id)}
         # 设置本轮路由上下文(供 ask_user 工具反问时找到该发给谁),随 contextvar 传入工具
         token = clarify.set_current(key, adapter, inc.chat_id, publish_key=inc.publish_key)
         clarify.mark_active(key)  # 全局登记"我在跑了",供 restart_self 等查"还有谁没结束"
@@ -394,8 +411,8 @@ class GatewayRunner:
                             is_explicit_project_override=is_explicit_project_override,
                             compact=compact_flag, source_access=inc.source_access,
                             allow_agy_trial=allow_agy_trial,
-                            codex_session_refs=inc.codex_session_refs, allow_interrupt=inc.retry_turn is None,
-                            manual_web=inc.manual_web, restart_retry_of=restart_retry_of,
+                            codex_session_refs=inc.codex_session_refs, allow_interrupt=not (inc.retry_turn or inc.outbox),
+                            manual_web=inc.manual_web, restart_retry_of=restart_retry_of, **outbox_hooks,
                         )
                 except TimeoutError:
                     return "目标执行超时，请先核对已有结果，不要直接重发。"
@@ -542,6 +559,8 @@ class GatewayRunner:
                 web_adapter.set_model_switch_callback(self.update_model_cache)
             from . import web_bridge
 
+            if hasattr(web_adapter, "outbox_dispatch_busy"):
+                web_adapter.outbox_dispatch_busy = lambda key: self.session_busy(key, include_web_queue=False)
             web_bridge.register(web_adapter.inject, self.cancel_turn, web_adapter.inject_by_key, self.session_busy)
             # 后台任务的审批弹窗走 Web 端任务会话(见 tools/danger.py _approve_background)
             clarify.register_background_adapter(web_adapter)

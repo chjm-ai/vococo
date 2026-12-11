@@ -504,6 +504,7 @@ function connect(){
   if(S.es) S.es.close();
   const es = S.es = new FetchSSE("/events", S.token);
   es.onopen = (firstOpen)=>{
+    refreshPending();
     // 首次落地的 openConv 已负责历史和权限；断线重连才全量核对。
     if(!firstOpen || S.historyBeforeSSE===S.conv){
       if(S.histLoading===S.conv) (S.historyRefreshPending||={})[S.conv]=true;
@@ -769,6 +770,12 @@ function handleEvent(e){
     reloadSavedModels(permConvId(e.conv));
     return;
   }
+  if(e.type==="outbox_changed"){
+    acknowledgeSend(e.accepted_request_id);
+    if(e.conv===S.conv) refreshPending();
+    else delete S.pending[e.conv];
+    return;
+  }
   if(e.type==="hello"){
     S.recoveredLive=new Set(e.active_convs||[]);
     // 断线期间或服务重启后，done 可能已不在环形缓冲。不要用断线前的回放判断忙闲。
@@ -803,10 +810,9 @@ function handleEvent(e){
     delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
     delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
     delete S.pendingChoice[e.conv];
-    if(deferCallTerminal(e)){ flushPending(e.conv); return; }
+    if(deferCallTerminal(e)) return;
     if(e.conv===S.conv) finalizeStream();
     flushHistoryRefresh(e.conv);
-    flushPending(e.conv);
     return;
   }
   if(e.type==="notices"){
@@ -829,7 +835,9 @@ function handleEvent(e){
   // 不重置的话新事件 id 全 ≤ 旧游标,被 onmessage 的去重判断当"补发的旧事件"丢弃,
   // 页面就此静默断流 —— 这就是"重启后必须手动刷新才能继续对话"的根因。
   if(e.type==="hello"){
-    const prev=S.bootId; S.bootId=e.boot_id;
+    const prev=S.bootId, hadOutbox=S.outboxSupported;
+    S.bootId=e.boot_id; S.outboxSupported=e.persistent_outbox===true;
+    if(S.outboxSupported && hadOutbox===false) refreshPending();
     if(prev && prev!==e.boot_id){
       if(typeof e.seq==="number") S.lastId=e.seq; else S.lastId=0;  // 去重游标对齐新进程编号空间
       if(S.es) S.es.lastId=null;                                    // Last-Event-ID 补发游标同样作废
@@ -926,6 +934,8 @@ function handleEvent(e){
       if(!row || row.archived) refreshEventSidebar(e);
     }
   }
+  const refreshOutbox=e.type==="done" && S.live[e.conv]?.some(frame=>
+    frame.from_outbox && (frame.refresh_media || S.histLoading===e.conv));
   if(e.type==="done"||e.type==="message"){
     // 未读标记要在 delete S.live 触发的这次重绘【之前】就位,否则会先渲一帧"没有点"
     // 再渲一帧"灰点冒出来",看着像跳动;这里把橙点摘掉和灰点挂上做成同一次渲染。
@@ -961,12 +971,11 @@ function handleEvent(e){
     }
     // 该会话这一轮结束了 → 之前暂存的审批已作废,清掉
     if(e.type==="done"||e.type==="message"){ delete S.pendingChoice[e.conv]; }
-    if(e.type==="done") flushPending(e.conv);  // 后台会话任务完成 → 补发其待发送队列
     return;
   }
   // 当前会话本轮结束 → 清掉可能残留的暂存审批
   if(e.type==="done"||e.type==="message") delete S.pendingChoice[e.conv];
-  if(e.type==="done" && deferCallTerminal(e)){ flushPending(e.conv); return; }
+  if(e.type==="done" && deferCallTerminal(e)) return;
   if(STREAMY.indexOf(e.type)>=0){
     // histLoading 窗口内:上面已 bufPush 缓冲过,这里不直接建气泡——避免跟 openConv 里
     // /history 铺出来的草稿气泡各建一个,等 maybeReplayStream 统一从缓冲重放一次收尾。
@@ -1004,8 +1013,9 @@ function handleEvent(e){
         }
       }else{ setRateStatus("ok","",""); }
       setMeta(e);
-      flushHistoryRefresh(e.conv, isTaskConv(e.conv));
-      flushPending(e.conv); break; }
+      if(refreshOutbox && S.histLoading===e.conv) (S.historyRefreshPending||={})[e.conv]=true;
+      else flushHistoryRefresh(e.conv, isTaskConv(e.conv) || refreshOutbox);
+      break; }
     case "message": // 命令回复 / 报错 / cron 推送(AI 主动发图走 mid_turn 分支,不会到这里)
       if(S.stream && !streamText(S.stream)){ finalizeStream(e.text, e.images, undefined, e.videos); }
       else { S.stream=null; addBubble("ai", e.text, e.images, null, true, e.videos); }
@@ -1015,7 +1025,7 @@ function handleEvent(e){
         if(/rate|429|quota|limit|overloaded/i.test(el2)) setRateStatus("warn", "最近遇到限额/过载", e.text);
         else setRateStatus("err", "", e.text);
       }
-      flushHistoryRefresh(e.conv); flushPending(e.conv); break;
+      flushHistoryRefresh(e.conv); break;
     case "choice":
       if(e.chat_mode || e.publish_approval) S.pendingChoice[e.conv]=e;
       else delete S.pendingChoice[e.conv];
@@ -1080,13 +1090,24 @@ function noteContent(s, e){
 function applyStreamEvent(e){
   if(S.stream && e.id && CONTENT_EVENTS.has(e.type)) noteContent(S.stream, e);
   switch(e.type){
-    case "user":
-      if(S.localSent[e.conv]){ delete S.localSent[e.conv]; break; }  // 本客户端发的,气泡已在 send() 里加了
-      // 无活跃流式气泡 = 不是本轮发送 → 历史已渲染过该消息,跳过避免重复
-      if(!S.stream) break;
-      // 其他客户端发的视频不内联广播(太大),只带文件名占位;真正的播放器等这一轮
-      // 落库后由权威历史重绘补上(见后端 _ingest 的 video_names)
-      addBubble("me", e.text + ((e.video_names||[]).length ? "\n\n🎬 "+e.video_names.join("、") : ""), e.images, null, true); break;
+    case "user": {
+      if(!e.from_outbox && S.localSent[e.conv]){ delete S.localSent[e.conv]; break; }
+      if(!e.from_outbox && !S.stream) break;
+      if(e.turn_id!=null && [...$("#wrap").querySelectorAll('.row.me[data-tid],.turn-block[data-tid]')]
+          .some(row=>row.dataset.tid===String(e.turn_id))) break;
+      // 大附件只广播文件名，原件播放器由这一轮的历史补齐。
+      const names=(e.attachment_names||[]).length ? "\n\n📎 "+e.attachment_names.join("、") : "";
+      const vids=(e.video_names||[]).length ? "\n\n🎬 "+e.video_names.join("、") : "";
+      const bubble=addBubble("me",e.text+names+vids,e.images,null,true);
+      if(e.from_outbox){
+        const row=bubble.closest(".row");
+        if(e.turn_id!=null) row.dataset.tid=String(e.turn_id);
+        const stream=ensureStream(); stream.userRow=row;
+        // 快照已恢复 AI 气泡时，仍把补上的用户气泡放在这轮回复前。
+        stream.row.before(row);
+      }
+      break;
+    }
     case "start":
       if(S.audioLoading){ S.audioLoading.remove(); S.audioLoading=null; }
       if(S.stream) S.stream.audioPending = false;  // 转写完成,状态行恢复正常文案
@@ -1179,14 +1200,14 @@ function maybeReplayStream(conv){
     }
     syncDraftTail(S.stream);
     for(let i=snap.asOf;i<buf.length;i++){         // 只补离开期间新增的事件,已建好的工具卡不重建
-      const e=buf[i]; if(e.type==="user") continue;
+      const e=buf[i]; if(e.type==="user" && !e.from_outbox) continue;
       applyStreamEvent(e);
     }
     scrollDown(true);  // 接回来的内容跟在刚渲染完的历史后面,补一次滚到底
   }else{
     S.stream=null;
     for(const e of buf){
-      if(e.type==="user") continue;   // 用户消息已由历史渲染,重放跳过避免重复气泡
+      if(e.type==="user" && !e.from_outbox) continue;  // 持久队列有 turn_id，可安全补画缺失气泡
       applyStreamEvent(e);
     }
   }
