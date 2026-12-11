@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from contextlib import aclosing
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -11,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
 from vococo.core import free_engine, free_provider
-from vococo.core.agent import AgentReply, Done, TextDelta, ToolFinished
+from vococo.core.agent import AgentReply, Done, FileAttachment, TextDelta, ToolFinished
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
@@ -121,6 +122,99 @@ async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, mo
         await runner._handle(adapter, await anext(inbox))
     assert any(t.assistant == "沿用西窗" for t in sdk_history)
     assert session_store.load_recent(key)[-1].assistant == "SDK 已收到"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monkeypatch, queued):
+    key, adapter, runner, app = rig
+    original = "项目,数量\n样品,42\n".encode()
+    if queued:
+        monkeypatch.setattr(chats, "mode", lambda _: "task")
+        monkeypatch.setattr("vococo.core.worktree.execution_cwd", AsyncMock(return_value=str(config.FILES_DIR)))
+    adapter._pending_files["notes"] = (original, "notes.csv", "application/octet-stream", 0.0)
+    adapter._pending_files["private"] = (b"password=must-not-be-forwarded", "notes.txt", "text/plain", 0.0)
+    adapter._pending_files["private-name"] = (b"example-data", ".env.local", "text/plain", 0.0)
+    adapter._pending_files["auth-header"] = (b"Authorization: Basic abc", "notes.txt", "text/plain", 0.0)
+    adapter._pending_files["pdf"] = (b"%PDF-1.7", "notes.pdf", "application/pdf", 0.0)
+    requests = []
+
+    def provider(req):
+        requests.append(json.loads(req.content))
+        return httpx.Response(200, content=sse(event({"content": "数量是 42"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "读数量"}
+        for upload, hint in (("private", "凭据"), ("private-name", "凭据"), ("auth-header", "凭据"), ("pdf", "只支持")):
+            rejected = await client.post("/send", json={**body, "files": [{"id": upload}]})
+            assert rejected.status == 400 and hint in (await rejected.json())["error"]
+            assert upload in adapter._pending_files
+        assert not requests
+        body["files"] = [{"id": "notes"}]
+        if queued:
+            body.update(client_request_id="free-file", persist_queue=True)
+        response = await client.post("/send", json=body)
+        assert response.status == 200, await response.text()
+        incoming = await asyncio.wait_for(anext(inbox), 3)
+        await runner._handle(adapter, incoming)
+        if queued:
+            adapter.finish_outbox(incoming)
+    assert "notes" not in adapter._pending_files
+    assert len(requests) == 1
+    assert {item["function"]["name"] for item in requests[0]["tools"]} == {"get_current_time"}
+    user_input = requests[0]["messages"][-1]["content"]
+    assert "样品,42" in user_input and "notes.csv" in user_input
+    assert "must-not-be-forwarded" not in user_input
+    turn = session_store.load_recent(key)[-1]
+    assert turn.user == "读数量" and turn.assistant == "数量是 42"
+    assert [path.read_bytes() for path in config.FILES_DIR.glob("*.csv")] == [original]
+    assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error_type", [OSError, sqlite3.OperationalError])
+async def test_failed_attachment_save_keeps_outbox_retryable(rig, monkeypatch, error_type):
+    key, adapter, runner, app = rig
+    adapter._pending_files["notes"] = (b"data", "notes.txt", "text/plain", 0.0)
+
+    def original_unavailable(*_):
+        raise error_type("fixture")
+
+    def unexpected_provider(_):
+        pytest.fail("未落盘的附件不能送给模型")
+
+    monkeypatch.setattr(session_store, "save_turn_files", original_unavailable)
+    mock_http(monkeypatch, unexpected_provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                   "text": "读文件", "files": [{"id": "notes"}],
+                                                   "client_request_id": "file-retry", "persist_queue": True})
+        assert response.status == 200
+        incoming = await asyncio.wait_for(anext(inbox), 3)
+        await runner._dispatch(adapter, incoming)
+        item, = adapter._outbox.items(key)
+        assert (item["status"], item["retryable"]) == ("failed", 1)
+        assert adapter._outbox.action(key, "file-retry", "retry")
+        await adapter._pump_outbox()
+        retried = await asyncio.wait_for(anext(inbox), 3)
+        assert retried.files[0].data == b"data"
+
+
+def test_file_save_rolls_back_only_its_new_files(rig):
+    key, *_ = rig
+    turn = session_store.start_turn(key, "读文件")
+    config.FILES_DIR.mkdir(parents=True, exist_ok=True)
+    existing = config.FILES_DIR / f"{turn}_1.txt"
+    existing.write_bytes(b"keep")
+    files = [FileAttachment(b"first", "text/plain", "a.txt"), FileAttachment(b"second", "text/plain", "b.txt")]
+    with pytest.raises(FileExistsError):
+        session_store.save_turn_files(turn, files)
+    assert not (config.FILES_DIR / f"{turn}_0.txt").exists()
+    assert existing.read_bytes() == b"keep"
+    assert not any(file.local_path for file in files)
 
 
 @pytest.mark.anyio

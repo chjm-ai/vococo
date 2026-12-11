@@ -21,6 +21,9 @@ def isolated(tmp_path, monkeypatch):
     from vococo.memory import _db
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    # 附件常量在导入时已算好，只替换 DATA_DIR 不会同步改变它们。
+    for attr in ("IMAGES_DIR", "AUDIO_DIR", "FILES_DIR", "VIDEOS_DIR"):
+        monkeypatch.setattr(config, attr, config.DATA_DIR / getattr(config, attr).name)
     monkeypatch.setattr(config, "AGENT_WORKSPACES_DIR", tmp_path / "workspaces")
     monkeypatch.setattr(config, "AI_BRAIN_DIR", tmp_path / "brain")
     monkeypatch.setattr(_db, "_DB", None)
