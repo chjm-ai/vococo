@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import aclosing
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -9,7 +10,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import free_engine
+from vococo.core import free_engine, free_provider
 from vococo.core.agent import AgentReply, Done, TextDelta, ToolFinished
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
@@ -34,7 +35,8 @@ def rig(isolated, monkeypatch):
     monkeypatch.setattr(config, "WEB_AUTH_TOKEN", TOKEN)
     monkeypatch.setattr(settings_store, "_PATH", isolated / "web_settings.json")
     settings_store.set_web_default_model(MODEL)
-    monkeypatch.setattr(free_engine, "model_credentials", lambda model: (model, "fake") if model == MODEL else None)
+    monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
+        model, "https://api.deepseek.com/chat/completions", "fake") if model == MODEL else None)
     monkeypatch.setattr(free_engine, "_memory", lambda _: "合成记忆：选用灰蓝。")
     monkeypatch.setattr(WebAdapter, "_agy_native_available", lambda *_: False)
     key = chats.create("general")["key"]
@@ -208,3 +210,101 @@ def test_free_reset_rotates_segment_and_return_handoff_ignores_private_turns(rig
     session_store.append(key, "正常问题", "正常回复")
     session_store.set_chat_engine(key, "sdk", MODEL)
     assert session_store.engine_handoff(key, session_store.engine_context(key)) == [("正常问题", "正常回复")]
+
+
+@pytest.mark.anyio
+async def test_task_reads_multiple_steps_and_returns_tool_feedback(rig, monkeypatch):
+    key, adapter, runner, app = rig
+    monkeypatch.setattr(chats, "mode", lambda _: "task")
+    from vococo.core.worktree import conversation_workspace
+
+    directory = Path(conversation_workspace(key))
+    (directory / "a.txt").write_text("甲42")
+    (directory / "b.txt").write_text("乙37")
+
+    async def cwd(_):
+        return str(directory)
+
+    monkeypatch.setattr("vococo.core.worktree.execution_cwd", cwd)
+    bodies = []
+
+    def response(req):
+        body = json.loads(req.content)
+        bodies.append(body)
+        step = len(bodies)
+        if step == 3:
+            assert any(msg.get("content") == "甲42" for msg in body["messages"] if msg["role"] == "tool")
+            assert body["messages"][-1]["content"] == "乙37"
+            return httpx.Response(200, content=sse(event({"content": "合计79"}), event(finish="stop")))
+        call = {"index": 0, "id": f"read-{step}", "function": {"name": "read_file",
+                "arguments": json.dumps({"path": "a.txt" if step == 1 else "b.txt"})}}
+        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+
+    mock_http(monkeypatch, response)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        state = await (await client.get("/models", params={"conv": key})).json()
+        assert state["chat_engine_switchable"] and state["free_engine_available"]
+        change = await switch(client, key, "free", None)
+        assert change.status == 200
+        segment = (await change.json())["engine_segment"]
+        assert (await client.post("/send", json={"conv": key, "expected_model": MODEL,
+                         "engine_segment": segment, "text": "读取两份文件然后算总数"})).status == 200
+        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+    assert len(bodies) == 3
+    assert session_store.load_recent(key)[-1].assistant == "合计79"
+
+
+@pytest.mark.parametrize(("selection", "base", "target"), [
+    ("deepseek-flash", "https://api.deepseek.com/anthropic", "https://api.deepseek.com/chat/completions"),
+    ("kimi-k3.1-pro", "https://api.moonshot.cn/anthropic", "https://api.moonshot.cn/v1/chat/completions"),
+    ("gpt-6.2-sol", "http://127.0.0.1:8317", "http://127.0.0.1:8317/v1/chat/completions"),
+    ("gpt-6.2-sol", "https://elsewhere.invalid", None),
+    ("deepseek-flash", "https://user@api.deepseek.com/anthropic", None),
+    ("kimi-for-coding", "https://api.kimi.com/coding", None),
+])
+def test_provider_route_keeps_credentials_bound_to_configured_authority(monkeypatch, selection, base, target):
+    monkeypatch.setattr(free_provider.providers, "resolve", lambda *_: (
+        selection, {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": "fixture"},
+    ))
+    route = free_provider.resolve(selection)
+    assert (route.url if route else None) == target
+
+
+@pytest.mark.anyio
+async def test_only_matching_live_approval_escapes_the_gateway(rig):
+    from vococo.gateway import clarify
+
+    key, _, _, app = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+    other = chats.create("general")["key"]
+    session_store.set_chat_engine(other, "free", MODEL)
+    pending = clarify.register(key, ["允许一次", "拒绝"])
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        text = f"/clarify {pending.clarify_id} 0"
+        assert (await client.post("/send", json={"conv": other, "text": text})).status == 409
+        assert not pending.event.is_set()
+        response = await client.post("/send", json={"conv": key, "text": text})
+        assert response.status == 200 and pending.event.is_set()
+        assert (await client.post("/send", json={"conv": key, "text": text})).status == 409
+    assert await clarify.wait(pending.clarify_id, 0.1) == "允许一次"
+
+
+@pytest.mark.anyio
+async def test_repeated_side_effect_reuses_result_and_does_not_execute_twice():
+    run = AsyncMock(return_value=(True, "已执行"))
+    tools = type("Tools", (), {"run": run})()
+    turn = free_engine.Turn(MODEL)
+    assert await turn.invoke(tools, "run_command", {"cwd": "a", "command": "test"}) == (True, "已执行")
+    ok, result = await turn.invoke(tools, "run_command", {"command": "test", "cwd": "a"})
+    assert ok and "未重复执行" in result
+    assert run.await_count == 1
+
+
+def test_isolated_model_switch_does_not_leak_old_history(rig):
+    key, *_ = rig
+    session_store.append(key, "旧记录", "旧回答")
+    session_store.set_chosen_model(key, MODEL, handoff="isolated")
+    session_store.append(key, "新记录", "新回答")
+    turn = session_store.start_turn(key, "继续")
+    assert free_engine._history(key, turn) == [{"role": "user", "content": "新记录"},
+                                                 {"role": "assistant", "content": "新回答"}]

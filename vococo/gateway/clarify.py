@@ -310,6 +310,15 @@ def resolve_only_pending(session_key: str, clarify_id: str, answer: str) -> bool
     return resolve(clarify_id, answer)
 
 
+def resolve_current_button(session_key: str, clarify_id: str, token: str) -> bool:
+    """只解除本会话仍在等待的按钮，不触发迟到操作或接受任意文本。"""
+    pending = _pending.get(clarify_id)
+    if not pending or not token.isascii() or not token.isdigit() or len(token) > 2:
+        return False
+    index = int(token)
+    return index < len(pending.choices) and resolve_only_pending(session_key, clarify_id, pending.choices[index])
+
+
 def has_pending(session_key: str) -> bool:
     return bool(_by_session.get(session_key))
 

@@ -329,6 +329,7 @@ async def _converse(
     from . import agy_trial, codex_native
 
     from ..core import free_engine, tasks as bg_tasks, worktree  # 懒加载
+    from ..memory import chats
 
     task_id = bg_tasks.task_id_from_session_key(session_key)
     task = bg_tasks.get(task_id) if task_id else None
@@ -347,7 +348,9 @@ async def _converse(
     agy_model = model if not free_path and agy_trial.is_trial_model(model) else None
     codex_path = not free_path and codex_native.is_native_model(model)
     if free_path:
-        cwd = None  # 文字引擎不进入工作目录、不创建工作树。
+        # 不提前创建仓库副本；任务通过现有宿主工具显式准备。
+        cwd = (await worktree.execution_cwd(session_key)
+               if manual_web and not source_access and not task and chats.mode(session_key) == "task" else None)
     elif agy_trial.is_native_model(agy_model):
         cwd = None  # AGY 的 ACP 独立启动目录由原生路由决定。
     elif cwd_override is not None:
@@ -438,10 +441,13 @@ async def _converse(
                 shared.reply = AgentReply(text=free_refusal, tool_calls=[], cost_usd=None, is_error=True)
             else:
                 async with aclosing(free_engine.stream_turn(
-                    session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text,
+                    session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text, cwd=cwd,
                 )) as events:
                     async for ev in events:
                         await shared.observe(ev)
+                        if isinstance(ev, (ToolStarted, ToolFinished)):
+                            # 持久化边界先于下一次模型请求；未完成的工具不能在重启后重放。
+                            session_store.flush_events(session_key, turn_id, timeline.blocks)
         elif codex_path:
             from contextlib import aclosing
 

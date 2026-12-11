@@ -212,6 +212,8 @@ async def act(notice_id: str, label: str) -> dict:
             return {"ok": False, "error": "选项不存在"}
         if session_store.is_deleted_web_session(n["session_key"]):
             return {"ok": False, "error": "原会话已删除"}
+        if session_store.get_chat_engine(n["session_key"]) == "free":
+            return {"ok": False, "error": "自研引擎不补发旧审批的授权，请回原会话重新核对操作。"}
         model = session_store.get_chosen_model(n["session_key"])
         if model.startswith("codex-native:"):
             return {"ok": False, "error": "Codex 原生不从通知中自动重跑。请回原会话手动重试，本次未发放授权。"}
