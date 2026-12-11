@@ -307,3 +307,113 @@ async def test_legacy_task_counts_worktree_alongside_prepared_repository(isolate
     primary, secondary = result["repositories"]
     assert (primary["name"], primary["branch"], primary["dirty"]) == (source.name, "task-branch", 1)
     assert (secondary["name"], secondary["scope"], secondary["dirty"]) == (extra.name, "session", 0)
+
+
+def prepared_main_snapshot(isolated):
+    source = repository(isolated / "sync-project")
+    owner = agents.create("业务同步")
+    agents.update(owner["id"], repositories=[str(source)])
+    key = agents.main_session_key(owner)
+    checkout = business_repositories.prepare_for_session(key, str(source)).checkout
+    local = git(source, "rev-parse", "HEAD")
+    (checkout / "file.txt").write_text("published\n")
+    git(checkout, "commit", "-am", "已发布")
+    remote = git(checkout, "rev-parse", "HEAD")
+    git(source, "update-ref", "refs/remotes/origin/main", remote)
+    return source, checkout, key, local, remote
+
+
+@pytest.mark.anyio
+async def test_published_branch_is_not_unmerged_just_because_local_main_is_behind(isolated):
+    source, checkout, key, local, remote = prepared_main_snapshot(isolated)
+    info = await git_status.session_repository_status(key)
+    row, = info["repositories"]
+    assert (row["unmerged"], info["remote_pending"], info["remote_unknown"]) == (1, 0, 0)
+    main = dict(row["main_status"])
+    assert "--ff-only" in main.pop("sync_command")
+    assert main == {"branch": "main", "ref": "origin/main", "local": local, "remote": remote,
+                    "ahead": 0, "behind": 1, "pending": 0, "sync_blocker": ""}
+    git(checkout, "commit", "--allow-empty", "-m", "会话新增未推送")
+    assert (await git_status.session_repository_status(key))["remote_pending"] == 1
+    git(source, "update-ref", "-d", "refs/remotes/origin/main")
+    no_remote = await git_status.session_repository_status(key)
+    assert no_remote["remote_unknown"] == 1 and no_remote["repositories"][0]["main_status"] is None
+    assert git(source, "rev-parse", "HEAD") == local
+
+
+@pytest.mark.anyio
+async def test_repository_path_aliases_do_not_duplicate_cards_or_totals(isolated, monkeypatch):
+    source, checkout, key, _, _ = prepared_main_snapshot(isolated)
+    alias = isolated / "old-project-path"
+    alias.symlink_to(source, target_is_directory=True)
+    (checkout / "file.txt").write_text("会话改动\n")
+    monkeypatch.setattr(session_store, "historical_turn_repository_sources", lambda *_: [str(alias)])
+
+    info = await git_status.session_repository_status(key)
+    row, = info["repositories"]
+    assert (row["project_path"], row["path"]) == (str(source), str(checkout))
+    assert (info["repo_count"], info["dirty"], info["remote_pending"]) == (1, 1, 0)
+    assert row["main_status"]["behind"] == 1
+
+
+@pytest.mark.anyio
+async def test_status_only_offers_terminal_command_and_it_fast_forwards_confirmed_main(isolated):
+    source, checkout, key, local, remote = prepared_main_snapshot(isolated)
+    git(source, "config", "branch.main.mergeOptions", "--squash")
+    result = await git_status.session_repository_status(key)
+    command = result["repositories"][0]["main_status"]["sync_command"]
+    assert git(source, "rev-parse", "HEAD") == local  # 读面板不写原仓。
+    git(source, "switch", "-c", "local-feature")
+    assert subprocess.run(["sh", "-c", command], check=False).returncode != 0
+    assert git(source, "rev-parse", "HEAD") == local
+    git(source, "switch", "main")
+    subprocess.run(["sh", "-c", command], check=True)
+    assert git(source, "rev-parse", "HEAD") == git(checkout, "rev-parse", "HEAD") == remote
+    assert git(source, "status", "--porcelain") == ""
+    assert (source / "file.txt").read_text() == "published\n"
+    main = (await git_status.session_repository_status(key))["repositories"][0]["main_status"]
+    assert main["behind"] == 0 and "sync_command" not in main
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["dirty", "diverged", "different-branch", "merge-in-progress", "wrong-repository"])
+async def test_sync_refuses_unsafe_original_state(isolated, state):
+    source, checkout, _, local, remote = prepared_main_snapshot(isolated)
+    message = {
+        "dirty": "工作区不干净", "diverged": "独立提交", "different-branch": "没有检出",
+        "merge-in-progress": "未完成的 Git 操作", "wrong-repository": "不属于同一个 Git 仓库"
+    }[state]
+    if state == "dirty":
+        (source / "file.txt").write_text("uncommitted\n")
+    elif state == "diverged":
+        git(source, "commit", "--allow-empty", "-m", "原仓独立提交")
+        local = git(source, "rev-parse", "HEAD")
+    elif state == "different-branch":
+        git(source, "switch", "-c", "local-feature")
+    elif state == "merge-in-progress":
+        (source / ".git" / "MERGE_HEAD").write_text(remote + "\n")
+    else:
+        source = repository(isolated / "unrelated")
+    expected = git(source, "rev-parse", "HEAD")
+    row = await git_status._repository_status({"path": str(checkout), "project_path": str(source)})
+    assert message in row["main_status"]["sync_blocker"]
+    assert "sync_command" not in row["main_status"]
+    assert git(source, "rev-parse", "HEAD") == expected
+    assert (source / "file.txt").read_text() == ("uncommitted\n" if state == "dirty" else "original\n")
+
+
+@pytest.mark.anyio
+async def test_sync_does_not_overwrite_ignored_files(isolated):
+    source, checkout, _, local, _ = prepared_main_snapshot(isolated)
+    (source / ".git" / "info" / "exclude").write_text("local-only.txt\n")
+    (source / "local-only.txt").write_text("原仓私有内容\n")
+    (checkout / "local-only.txt").write_text("新版跟踪文件\n")
+    git(checkout, "add", "-f", "local-only.txt")
+    git(checkout, "commit", "-m", "碰到原仓忽略文件")
+    remote = git(checkout, "rev-parse", "HEAD")
+    git(source, "update-ref", "refs/remotes/origin/main", remote)
+    row = await git_status._repository_status({"path": str(checkout), "project_path": str(source)})
+    command = row["main_status"]["sync_command"]
+    assert subprocess.run(["sh", "-c", command], check=False).returncode != 0
+    assert git(source, "rev-parse", "HEAD") == local
+    assert (source / "local-only.txt").read_text() == "原仓私有内容\n"

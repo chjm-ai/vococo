@@ -783,6 +783,11 @@
   #gitPop .gf .gx{flex-shrink:0;width:20px;color:var(--accent);font-family:ui-monospace,Menlo,monospace}
   #gitPop .gf .gp{color:var(--text);word-break:break-all}
   #gitPop .gmore{font-size:var(--fs-sm);color:var(--dim);padding-top:var(--sp-2)}
+  #gitPop .git-sync-btn{margin-top:var(--sp-3);padding:var(--sp-2) var(--sp-3);background:var(--panel2);
+    color:var(--text);border:1px solid var(--line);border-radius:var(--r-sm);font-size:var(--fs-sm);cursor:pointer}
+  #gitPop .git-sync-btn:hover:not(:disabled){color:var(--accent);border-color:var(--accent)}
+  #gitPop .git-sync-btn:focus-visible{outline:2px solid var(--accent)}
+  #gitPop .git-sync-btn:disabled{color:var(--dim);cursor:wait}
   #gitPop .gempty{font-size:var(--fs-sm);color:var(--dim)}
   .gadd{color:var(--ok-fg)}
   .gdel{color:var(--err-fg)}
