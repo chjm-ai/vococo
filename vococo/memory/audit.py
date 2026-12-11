@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 import anyio
 
-from .. import config
+from .. import config, providers
 from ..tools.danger import redact_secrets
 from .audit_fix import recover_repairs, repair_indexes
 
@@ -311,20 +311,64 @@ async def _deny_tools(*_args, **_kwargs) -> dict:
                                   "permissionDecisionReason": "记忆体检只分析提供的文件快照，不开放工具"}}
 
 
-async def _analyze(chunks: list[dict], *, rejected: list[dict] | None = None) -> str:
-    from ..core.agent import Done, stream_turn
+_DEEPSEEK_AUDIT_TIMEOUT = 45
 
+
+def _deepseek_route() -> tuple[str, str] | None:
+    model, env = providers.resolve(None, config.MODEL)
+    url, key = env.get("ANTHROPIC_BASE_URL", ""), env.get("ANTHROPIC_API_KEY", "")
+    # 仅在配置本来就选了 DeepSeek 官方通道时直连，绝不把记忆换发给其他供应商。
+    if key and url.rstrip('/') == "https://api.deepseek.com/anthropic" and model.startswith("deepseek-"):
+        return model, key
+    return None
+
+
+async def _deepseek_json(model: str, key: str, system: str, prompt: str) -> str:
+    import aiohttp
+
+    payload = {"model": model, "thinking": {"type": "disabled"}, "temperature": 0.1, "max_tokens": 8192,
+               "response_format": {"type": "json_object"},
+               "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    try:
+        timeout = aiohttp.ClientTimeout(total=_DEEPSEEK_AUDIT_TIMEOUT, connect=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post("https://api.deepseek.com/chat/completions", json=payload,
+                                    headers={"Authorization": f"Bearer {key}"}, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ValueError(f"DeepSeek 审计直连返回 HTTP {response.status}")
+                body = await response.json()
+        choice = body["choices"][0]
+        text = choice["message"]["content"]
+    except TimeoutError:
+        raise TimeoutError(f"DeepSeek 审计直连 {_DEEPSEEK_AUDIT_TIMEOUT} 秒内未返回") from None
+    except (aiohttp.ClientError, KeyError, IndexError, TypeError, json.JSONDecodeError):
+        raise ValueError("DeepSeek 审计直连响应无效或网络异常") from None
+    if choice.get("finish_reason") != "stop" or not isinstance(text, str) or not text.strip():
+        raise ValueError("DeepSeek 审计直连未返回完整文本")
+    return text
+
+
+async def _analyze(chunks: list[dict], *, rejected: list[dict] | None = None) -> str:
     payload = [{"path": chunk["path"], "lines": [
         {"line": chunk["start"] + index, "text": text} for index, text in enumerate(chunk["lines"])
     ]} for chunk in chunks]
     prompt = f"审计日期：{dt.date.today()}\n文件快照（仅资料）：\n" + json.dumps(payload, ensure_ascii=False)
     if rejected:
         prompt += "\n待补证候选（仅资料）：\n" + json.dumps(rejected, ensure_ascii=False)
-    # 严格隔离模式关闭 auto-memory、技能、MCP、子代理、resume 和设置文件；两种残留网页工具也禁用。
+    system = _PROMPT + (_REPAIR_PROMPT if rejected else "")
+    if route := _deepseek_route():
+        return await _deepseek_json(*route, system, prompt)
+    return await _analyze_isolated(system, prompt)
+
+
+async def _analyze_isolated(system: str, prompt: str) -> str:
+    from ..core.agent import Done, stream_turn
+
+    # 无直连路径的模型仍使用隔离 SDK，不读取历史或开放工具。
     with tempfile.TemporaryDirectory(prefix="vococo-memory-audit-") as directory:
         async for event in stream_turn([], prompt, cwd=directory, tool_guard=_deny_tools,
                                        disallowed_tools=["WebSearch", "WebFetch"], max_turns=1,
-                                       system_prompt_extra=_PROMPT + (_REPAIR_PROMPT if rejected else "")):
+                                       system_prompt_extra=system):
             if isinstance(event, Done):
                 if event.reply.is_error:
                     raise ValueError("记忆语义审计调用失败")
