@@ -1309,6 +1309,15 @@
   #modelPop .agy-cli-row .mgmeta{display:flex;align-items:center;gap:var(--sp-2);flex-shrink:0}
   #modelPop .agy-cli-row .mreset{max-width:13ch;overflow:hidden;text-overflow:ellipsis}
   #modelPop .mdivider{height:1px;margin:5px 7px;background:var(--line2)}
+  #chatEngineBox{flex-shrink:0}
+  #chatEngine{padding:var(--sp-1);border:1px solid var(--line2);
+    border-radius:var(--r-md);background:var(--panel);color:var(--dim);font-size:var(--fs-sm)}
+  #chatEngine:focus-visible{outline:2px solid var(--focus-ring)}
+  @media(max-width:420px){
+    .inbar:has(#chatEngineBox:not([hidden])){flex-wrap:wrap}
+    .inbar:has(#chatEngineBox:not([hidden])) #sendBtn{margin-inline-start:auto}
+    #chatEngineBox{order:-1;flex-basis:100%}
+  }
   /* 思考深度选择器(模型切换胶囊左侧,样式与模型胶囊一致) */
   #effortBox{position:relative}
   #effortBtn{display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--dim);font-weight:500;

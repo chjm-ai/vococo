@@ -764,6 +764,11 @@ function deferCallTerminal(e){
   return true;
 }
 function handleEvent(e){
+  if(e.type==="chat_engine_changed"){
+    if(permConvId(S.conv)===permConvId(e.conv)) $("#wrap").querySelectorAll(".tfregen").forEach(btn=>btn.remove());
+    reloadSavedModels(permConvId(e.conv));
+    return;
+  }
   if(e.type==="hello"){
     S.recoveredLive=new Set(e.active_convs||[]);
     // 断线期间或服务重启后，done 可能已不在环形缓冲。不要用断线前的回放判断忙闲。

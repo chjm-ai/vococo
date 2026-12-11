@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlsplit
 from aiohttp import web
 
 from ... import config, providers
-from ...core import engine_replay, model_preferences, title
+from ...core import engine_replay, free_engine, model_preferences, title
 from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
 from .. import agy_trial, codex_native, codex_tools
@@ -1336,6 +1336,20 @@ class WebAdapter:
             expected = body.get("agy_trial_model", "")
             text = str(body.get("text") or "").strip()
             command = is_command(text)
+            chat_engine = session_store.get_chat_engine(key)
+            if chat_engine == free_engine.FREE:
+                if body.get("publish_reply"):
+                    return web.json_response({"error": "旧审批需切回 Claude SDK 才能继续。"}, status=400)
+                if body.get("engine_segment") != segment or body.get("expected_model") != effective:
+                    raise ModelChangedError
+                if not free_engine.accepts_session(key) or not free_engine.model_credentials(effective):
+                    return web.json_response({"error": "自研引擎在此会话或模型上不可用，请切回 Claude SDK。"}, status=400)
+                error = free_engine.message_error(text, attachments=any(
+                    body.get(k) for k in ("images", "files", "audios", "videos", "library_refs")))
+                if command and text.split()[0] not in ("/clear", "/reset", "/new", "/history", "/status", "/help"):
+                    error = "自研引擎试用版不支持这条命令，请使用网页控件或切回 Claude SDK。"
+                if error:
+                    return web.json_response({"error": error}, status=400)
             clarify_reply = text.startswith("/clarify ")
             codex_marker = ""
             if codex_native.is_native_model(selected):
@@ -1420,7 +1434,7 @@ class WebAdapter:
                 client_request_id=str(body.get("client_request_id") or ""), ownership=ownership,
                 agy_trial_model=codex_marker or (trial_model if expected == trial_model else ""),
                 codex_session_refs=codex_tools.explicit_session_refs(text) if codex_marker else frozenset(),
-                manual_web=not publish_key,
+                manual_web=not publish_key, chat_engine_route=(chat_engine, segment),
             )
         except ModelChangedError:
             return web.json_response({"code": "model_mismatch", "error": "模型已变化，消息未发送。请确认模型后重试。"}, status=409)
@@ -1555,6 +1569,7 @@ class WebAdapter:
         codex_session_refs: frozenset[str] = frozenset(),
         retry_turn: tuple[int, str, str | None] | None = None,
         manual_web: bool = False,
+        chat_engine_route: tuple[str, str | None] | None = None,
     ) -> None:
         """把一条消息塞进指定会话的处理流水线——浏览器发送(_handle_send)和外部注入
         (语音跨端续聊,见 inject()/gateway/web_bridge.py)共用同一份逻辑,保证标题
@@ -1578,7 +1593,8 @@ class WebAdapter:
                     session_store.set_title(session_key, " ".join(text.split())[:40] or "新聊天")
                     self._emit({"conv": conv, "type": "title", "title": session_store.get_title(session_key)})
             placeholder = session_store.ensure_title(session_key, text)
-            if placeholder and not (agy_trial_model or agy_trial.is_trial_model(session_store.get_chosen_model(session_key))):
+            if (placeholder and session_store.get_chat_engine(session_key) != free_engine.FREE
+                    and not (agy_trial_model or agy_trial.is_trial_model(session_store.get_chosen_model(session_key)))):
                 asyncio.create_task(
                     self._summarize_title(conv, session_key, text, placeholder)
                 )
@@ -1606,6 +1622,7 @@ class WebAdapter:
                 images=images, audios=audios, files=files, videos=videos,
                 source_access=source_access, agy_trial_model=agy_trial_model, publish_key=publish_key,
                 codex_session_refs=codex_session_refs, retry_turn=retry_turn, manual_web=manual_web,
+                chat_engine_route=chat_engine_route,
             )
         )
 
@@ -1627,6 +1644,32 @@ class WebAdapter:
         conv = _conv_id_for_key(session_key)
         self._emit({"conv": conv, "type": "user", "text": text, "images": []})
         self._queue_incoming(Incoming(self.platform, conv, text, source_access=source_access))
+
+    @_authed
+    @_json_body
+    async def _handle_engine_switch(self, request: web.Request, body: dict) -> web.Response:
+        from .. import web_bridge
+
+        conv, engine = body.get("conv"), body.get("engine")
+        if not isinstance(conv, str) or not conv or engine not in (free_engine.SDK, free_engine.FREE):
+            return web.json_response({"error": "无效的会话或引擎。"}, status=400)
+        key = config.resolve_session_key("web", conv)
+        if self.session_closing(key) or self.has_queued(key) or web_bridge.session_busy(key):
+            return web.json_response({"error": "会话正在回复、删除或有消息待发，请结束后再切换。"}, status=409)
+        model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
+        if (body.get("previous_model") != model or
+                body.get("engine_segment") != session_store.engine_context(key).get("segment")):
+            return web.json_response({"error": "模型或引擎已变化，请刷新后重试。"}, status=409)
+        if engine == free_engine.FREE and (not free_engine.accepts_session(key) or not free_engine.model_credentials(model)):
+            return web.json_response({"error": "只支持普通网页聊天，请先选择已配置的 DeepSeek 官方模型。"}, status=400)
+        if engine == free_engine.SDK and session_store.get_chat_engine(key) != free_engine.FREE:
+            return web.json_response({"ok": True, **session_store.session_summary(key)})
+        session_store.set_chat_engine(key, engine, model)
+        self.chat_route_changed(conv)
+        return web.json_response({"ok": True, **session_store.session_summary(key)})
+
+    def chat_route_changed(self, conv: str) -> None:
+        self._emit({"type": "chat_engine_changed", "conv": conv})
 
     @_authed
     @_json_body
@@ -1661,6 +1704,8 @@ class WebAdapter:
 
         current = session_store.get_chosen_model(session_key) or settings_store.get_web_default_model() or config.MODEL
         old_context = session_store.engine_context(session_key)
+        if session_store.get_chat_engine(session_key) == free_engine.FREE and not free_engine.model_credentials(model):
+            return web.json_response({"error": "此模型不支持自研引擎，请先切回 Claude SDK。"}, status=400)
         if (body.get("previous_model", current) != current
                 or body.get("engine_segment", old_context.get("segment")) != old_context.get("segment")):
             return web.json_response({"code": "model_mismatch", "error": "模型已在另一处变化，请重新选择。"}, status=409)
@@ -2599,6 +2644,9 @@ class WebAdapter:
                 "agy_quota": bool(native_models),
                 "chosen_native_label": (native_models.get(chosen) or {}).get("label", ""),
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
+                "chat_engine": session_store.get_chat_engine(key) if key else free_engine.SDK,
+                "chat_engine_switchable": bool(key and free_engine.accepts_session(key)),
+                "free_engine_available": bool(free_engine.model_credentials(chosen or active_model)),
                 "blocked_commands": blocked_model_commands(chosen or active_model),
                 "choices": [[v, label, group] for v, label, group in choices],
             }
@@ -4464,6 +4512,7 @@ class WebAdapter:
                 web.get("/events", self._handle_events),
                 web.post("/send", self._handle_send),
                 web.post("/model", self._handle_model_switch),
+                web.post("/chat-engine", self._handle_engine_switch),
                 web.post("/abort", self._handle_abort),
                 web.get("/conversations", self._handle_conversations),
                 web.get("/conv/search", self._handle_conv_search),
