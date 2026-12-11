@@ -108,7 +108,14 @@ async function send(text, display, opts){
   const isCurrent=()=>S.conv===sendConv;
   const ownership=convOwnership(sendConv);
   const sendImages=S.images.slice(), sendAudios=S.audios.slice(), sendFiles=S.files.slice(), sendLibraryRefs=S.libraryRefs.slice();
-  const durable=!publishReply && !/^\/[^/\s]*(?:\s|$)/.test(text);
+  const wantsQueue=!publishReply && !/^\/[^/\s]*(?:\s|$)/.test(text);
+  // 静态文件先更新、进程尚未重启时，保留旧版空闲发送，不把忙会话误当成可排队。
+  if(wantsQueue && S.outboxSupported===false && (S.stream || S.live[sendConv]
+      || S.recoveredLive?.has(sendConv) || S.es?.readyState!==1 || outboxAttempt(sendConv))){
+    addBubble("ai","服务更新中，暂不能保存待发送消息。草稿已保留，请稍后再发。");
+    return;
+  }
+  const durable=wantsQueue && S.outboxSupported!==false;
   if(S.sending[sendConv]) return;
   _chatAnchor=null;
   S.sending[sendConv]=true;
@@ -483,7 +490,7 @@ async function outboxAccepted(conv,requestId){
   try{ return (await readOutbox(conv,requestId)).accepted; }catch(e){ return false; }
 }
 async function refreshPending(conv=S.conv){
-  if(!conv || conv.startsWith("local-") || conv!==S.conv) return;
+  if(!conv || conv.startsWith("local-") || conv!==S.conv || S.outboxSupported===false) return;
   const marker={}; pendingReads.set(conv,marker);
   try{
     const attempt=!S.sending[conv] && outboxAttempt(conv);

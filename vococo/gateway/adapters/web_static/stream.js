@@ -830,7 +830,9 @@ function handleEvent(e){
   // 不重置的话新事件 id 全 ≤ 旧游标,被 onmessage 的去重判断当"补发的旧事件"丢弃,
   // 页面就此静默断流 —— 这就是"重启后必须手动刷新才能继续对话"的根因。
   if(e.type==="hello"){
-    const prev=S.bootId; S.bootId=e.boot_id;
+    const prev=S.bootId, hadOutbox=S.outboxSupported;
+    S.bootId=e.boot_id; S.outboxSupported=e.persistent_outbox===true;
+    if(S.outboxSupported && hadOutbox===false) refreshPending();
     if(prev && prev!==e.boot_id){
       if(typeof e.seq==="number") S.lastId=e.seq; else S.lastId=0;  // 去重游标对齐新进程编号空间
       if(S.es) S.es.lastId=null;                                    // Last-Event-ID 补发游标同样作废
