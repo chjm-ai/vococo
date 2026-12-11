@@ -17,14 +17,6 @@ def _run_node(source, scenario):
     assert result.returncode == 0, result.stderr
 
 
-def test_handoff_dialog_is_not_inside_a_surface_hidden_by_chat_mode():
-    page = (STATIC / "index.html").read_text(encoding="utf-8")
-    # 必须是通话、工作台和普通聊天之外的独立弹窗，否则 showModal 也不可见。
-    dialog = page.index('<dialog id="modelHandoffDialog"')
-    assert page.index('</main>', page.index('<main id="workbenchView"')) < dialog
-    assert dialog < page.index('<main id="callView"')
-
-
 def test_model_menu_keeps_quota_for_hidden_antigravity_models():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("function modelShort("):page.index("var usageTipEl =")]
@@ -55,7 +47,7 @@ assert.deepEqual(quotaArgs,[[apiModel],false]);
 ''')
 
 
-def test_model_menu_distinguishes_native_codex_from_relay_and_hides_it_in_calls():
+def test_model_menu_shows_codex_relay_but_hides_native_codex():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     source = page[page.index("function modelShort("):page.index("var usageTipEl =")]
     _run_node(source, r'''
@@ -67,8 +59,7 @@ const $=()=>pop, esc=x=>x, agyCopyActive=()=>false, loadModelQuotas=()=>{}, hide
 const startQuotaResetClock=()=>{};
 renderModelPop();
 assert.match(pop.innerHTML,/GPT 中转/);
-assert.match(pop.innerHTML,/Codex 原生/);
-assert.match(pop.innerHTML,/data-m="codex-native:gpt-6-luna"/);
+assert.doesNotMatch(pop.innerHTML,/Codex 原生|codex-native:gpt-6-luna/);
 S.surface="call";
 renderModelPop();
 assert.doesNotMatch(pop.innerHTML,/codex-native:gpt-6-luna/);
@@ -169,35 +160,29 @@ const permConvId=x=>x, hideUsageTip=()=>{}, agyCopyActive=()=>false;
 const curModel=()=>S.models.chosen_model;
 const setModel=id=>{ S.models.chosen_model=id; };
 const drawPending=()=>{}, updateUsageMeta=()=>{}, reloadSavedModels=async()=>{};
-let modelsLoadSeq=0, disabled=false, calls=[], alerts=[], resolveChoice;
+let modelsLoadSeq=0, disabled=false, calls=[], alerts=[];
 const box={};
-const dialog={showModal(){}, addEventListener(_,fn){ resolveChoice=fn; }};
-const $=name=>name==="#modelHandoffDialog" ? dialog : box;
+const $=()=>box;
 const window={alert:text=>alerts.push(text)};
 const updateSendBtn=()=>{ disabled=isModelSwitching(); };
 let resolveAck;
 const api=async (path, opts)=>{
+  assert.equal(path,"/model");
   calls.push(JSON.parse(opts.body));
-  if(calls.length===1) return {ok:false,json:async()=>({code:"handoff_required"})};
   return new Promise(resolve=>{ resolveAck=resolve; });
 };
 (async()=>{
   const pending=pickModel(next);
-  assert.equal(curModel(),old);
-  assert.equal(disabled,true);
-  while(!resolveChoice) await Promise.resolve();
-  dialog.returnValue="recent"; resolveChoice();
-  while(!resolveAck) await Promise.resolve();
   assert.equal(curModel(),old,"等待服务端确认期间不得乐观改模型");
-  assert.equal(calls[1].handoff,"recent");
-  assert.equal(calls[1].previous_model,old);
+  assert.equal(disabled,true);
+  assert.deepEqual(calls,[{conv:"x",model:next,previous_model:old,engine_segment:null}]);
   resolveAck({ok:true,json:async()=>({chosen_model:next})}); await pending;
   assert.equal(curModel(),next);
   assert.equal(disabled,false);
   assert.equal(job.modelMismatch,true,"原待发消息只能由用户明确重试");
   assert.equal(job.text,"未发送的原话");
   const second=pickModel(old);
-  while(calls.length!==3) await Promise.resolve();
+  assert.equal(calls.length,2);
   resolveAck({ok:false,json:async()=>({error:"会话忙碌"})}); await second;
   assert.equal(curModel(),next);
   assert.deepEqual(alerts,["会话忙碌"]);
@@ -205,8 +190,9 @@ const api=async (path, opts)=>{
 ''')
 
 
-def test_gemini_gpt_uses_one_request_per_switch_without_confirmation():
+def test_model_menu_uses_one_request_per_switch_without_confirmation():
     page = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert 'id="modelHandoffDialog"' not in page
     source = page[page.index("var modelSwitching ="):page.index('$("#modelBtn").onclick')]
     _run_node(source, r'''
 const assert=require("node:assert/strict");
@@ -226,9 +212,12 @@ const api=async(path, opts)=>{
   return {ok:true,json:async()=>({chosen_model:body.model, engine_segment:"segment-"+calls.length})};
 };
 (async()=>{
-  await pickModel(gpt); assert.equal(curModel(),gpt);
-  await pickModel(gemini); assert.equal(curModel(),gemini);
-  assert.deepEqual(calls.map(call=>call.model),[gpt,gemini]);
+  const targets=[gpt,"agy-native:claude-opus-5-5","claude-sonnet-5","codex-native:gpt-6.2-sol",gemini];
+  for(const target of targets){
+    await pickModel(target);
+    assert.equal(curModel(),target);
+  }
+  assert.deepEqual(calls.map(call=>call.model),targets);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 ''')
 

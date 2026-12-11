@@ -155,7 +155,6 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
         await send("first success", HIGH)
         lock = session_store.agy_native_session(conv)
         assert lock["id"] == NATIVE_ID
-        assert (await choose("deepseek-flash")).status == 409
         assert core.handle_command("/model deepseek-flash", conv, HIGH).new_model is None
         assert session_store.get_chosen_model(conv) == HIGH
         assert (await choose(LOW)).status == 200
@@ -187,10 +186,13 @@ async def test_web_native_binding_only_after_success(isolated, monkeypatch):
         session = next(row for row in usage["sessions"] if row["key"] == conv)
         assert session["tokens"] == 100 and session["ctx"] == 9999
         assert {row["model"]: row["turns"] for row in session["models"]} == {HIGH: 1, LOW: 3}
+        assert (await choose("deepseek-flash")).status == 200
+        assert session_store.get_chosen_model(conv) == "deepseek-flash"
 
 
 @pytest.mark.anyio
-async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated, monkeypatch):
+@pytest.mark.parametrize("return_model", [LOW, "agy-native:claude-opus-5-5", "agy-native:claude-sonnet-5-5"])
+async def test_cross_engine_switch_replays_allowed_history(isolated, monkeypatch, return_model):
     import base64
     import io
 
@@ -220,7 +222,10 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
     meta = {"agent_id": "general", "workspace": str(workspace)}
 
     async def spec():
-        return native_spec_for((HIGH, LOW))
+        data = native_spec_for((HIGH, LOW))
+        if return_model not in data["models"]:
+            data["models"][return_model] = {**data["models"][HIGH], "base": return_model.split(":", 1)[1]}
+        return data
 
     async def acp_turn(cwd, timeout, model, prompt, *, session_id=None, **kwargs):
         acp.append((prompt, session_id, kwargs.get("image_blocks"), kwargs.get("replay_blocks")))
@@ -301,9 +306,7 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
             events = [json.loads(data) for _, data in adapter._buffer]
             return next(event for event in reversed(events) if event["type"] == "done")
 
-        required = await choose(HIGH)
-        assert required.status == 409 and (await required.json())["code"] == "handoff_required"
-        switched = await choose(HIGH, handoff="recent", previous_model="claude-sonnet-5")
+        switched = await choose(HIGH, previous_model="claude-sonnet-5")
         assert switched.status == 200
         switched_meta = await switched.json()
         assert (switched_meta["ctx_tokens"], switched_meta["ctx_window"], switched_meta["total_tokens"]) == (0, 0, 100)
@@ -319,22 +322,38 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
         assert adapter._inbox.empty()
         image_cap = True
         assert (await send("第一次 AGY", HIGH, images=images)).status == 200
-        assert (await choose("gpt-6.2-sol", handoff="recent")).status == 409  # 已入队但尚未开始
+        assert (await choose("gpt-6.2-sol")).status == 409  # 已入队但尚未开始
         await runner._handle(adapter, await anext(adapter.receive()))
         first_agy = session_store.agy_native_session(conv)
-        assert first_agy and "SONNET_CONTEXT" in acp[0][0]
+        replayed = acp[0][3][0]["text"]
+        assert first_agy and "SONNET_CONTEXT" in replayed
+        assert "FAILED_QUERY" in replayed and "此轮失败或中断" in replayed
+        assert "synthetic_unknown_value" not in replayed
+        assert "OLD_EXTERNAL_RESULT" not in replayed
         for usage in (last_done(), session_store.session_summary(conv)):
             assert (usage["ctx_tokens"], usage["ctx_window"], usage["total_tokens"]) == (10_718, 1_048_576, 100)
         assert last_done()["can_regenerate"] is False
         assert (await last_history())["can_regenerate"] is False
         assert acp[0][2] == [{"type": "image", "mimeType": "image/png", "data": image_data}]
         assert session_store.load_history(conv)[-1]["images"]
-        assert not any(marker in acp[0][0] for marker in (
-            "SECRET_ROW", "ATTACHMENT_MARKER", "FAILED_QUERY", "FAILED_RESULT", "library-only", "OLD_EXTERNAL_RESULT",
-        ))
-        assert (await choose("gpt-6.2-sol", handoff="recent", previous_model=LOW)).status == 409
-        untrusted = await choose("gpt-elsewhere")
-        assert untrusted.status == 409 and (await untrusted.json())["code"] == "handoff_required"
+        assert (await choose("gpt-6.2-sol", previous_model=LOW)).status == 409
+        elsewhere = "session:" + uuid.uuid4().hex
+        session_store.set_chosen_model(elsewhere, HIGH)
+        session_store.append(elsewhere, "旧正文不发给其他 GPT 中转", "旧回复")
+        async def choose_elsewhere(model, **params):
+            return await client.post("/model", json={"conv": elsewhere, "model": model, **params})
+
+        assert (await choose_elsewhere("gpt-elsewhere", handoff="recent")).status == 409
+        assert session_store.get_chosen_model(elsewhere) == HIGH
+        assert (await choose_elsewhere("gpt-elsewhere")).status == 200
+        gated = session_store.engine_context(elsewhere)
+        assert 0 == gated["floor"] < gated["cutoff"] and not gated["carry"]
+        assert (await choose_elsewhere("gpt-6.2-sol")).status == 200
+        approved = session_store.engine_context(elsewhere)
+        assert approved["full"] and approved["floor"] == 0
+        assert (await choose_elsewhere("gpt-elsewhere")).status == 200
+        assert not session_store.engine_context(elsewhere)["carry"]
+        assert session_store.load_history(elsewhere)[0]["user"] == "旧正文不发给其他 GPT 中转"
         ack = await choose("gpt-6.2-sol")
         assert ack.status == 200
         ack_meta = await ack.json()
@@ -358,19 +377,19 @@ async def test_cross_engine_switch_is_reversible_and_handoff_is_opt_in(isolated,
         await runner._handle(adapter, await anext(adapter.receive()))
         assert sdk[-1][2:] == ("sdk-ok", [])
 
-        assert (await choose(LOW)).status == 200  # GPT → Gemini 不再请求确认
-        assert (await send("再回 AGY", LOW)).status == 200
+        assert (await choose(return_model)).status == 200  # GPT → AGY 不再请求确认
+        assert (await send("再回 AGY", return_model)).status == 200
         await runner._handle(adapter, await anext(adapter.receive()))
         assert acp[-1][1] is None and "NORMAL_RESULT" in acp[-1][3][0]["text"]
         assert any(block.get("data") == image_data for block in acp[-1][3])
         assert last_done()["ctx_tokens"] == last_done()["ctx_window"] == 0
         second_agy = session_store.agy_native_session(conv)["id"]
         assert second_agy != first_agy["id"]
-        assert (await send("继续 AGY", LOW)).status == 200
+        assert (await send("继续 AGY", return_model)).status == 200
         await runner._handle(adapter, await anext(adapter.receive()))
         assert acp[-1][1] == second_agy and acp[-1][3] is None
         workspace.rename(workspace.with_name("lost-test-workspace"))
-        assert (await send("工作区丢失后恢复 AGY", LOW)).status == 200
+        assert (await send("工作区丢失后恢复 AGY", return_model)).status == 200
         await runner._handle(adapter, await anext(adapter.receive()))
         assert acp[-1][1] is None and "继续 AGY" in acp[-1][3][0]["text"]
         assert session_store.agy_native_session(conv)["id"] != second_agy

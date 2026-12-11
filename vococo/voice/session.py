@@ -9,6 +9,7 @@ from typing import AsyncIterator
 from contextvars import ContextVar
 
 from .. import config, providers
+from ..core import engine_replay
 from ..core.agent import AgentReply, Done, Event, describe_llm_error, stream_turn
 from ..memory import session_store
 from . import prompts
@@ -28,7 +29,8 @@ def activate(key: str | None):
 HISTORY_LIMIT = 20
 
 def load_history(limit: int = HISTORY_LIMIT) -> list:
-    return session_store.load_recent(current_key(), limit=limit)
+    key = current_key()
+    return session_store.load_recent(key, limit=limit, after_id=session_store.engine_context(key).get("cutoff", 0))
 
 
 def append(user_text: str, assistant_text: str) -> None:
@@ -135,18 +137,24 @@ async def run_turn(
     语音前台会话传它;后台任务会话(core/task_runner.py)直接调 stream_turn,
     不经过这里。
     """
-    history = load_history()
+    key = current_key()
+    context = session_store.engine_context(key)
+    replay = engine_replay.Replay.for_context(key, context, None)
+    history = [] if replay else load_history()
+    turn_options = {**(attachments or {}), "replay": replay} if replay else attachments
     resume_sid = get_resume()
     last_error = ""
     last_model = ""
     last_status: int | None = None
-    for idx, cand in enumerate(_model_candidates(model)):
+    # 已切段的聊天只使用用户所选通道，不能把上下文转给备用供应商。
+    candidates = [model or config.MODEL] if context else _model_candidates(model)
+    for idx, cand in enumerate(candidates):
         last_model = cand
         try:
             async for ev in _candidate_stream(
                 history, prompt_text, cand,
                 resume=resume_sid if idx == 0 else None,
-                extra_mcp_servers=extra_mcp_servers, attachments=attachments,
+                extra_mcp_servers=extra_mcp_servers, attachments=turn_options,
             ):
                 yield ev
             return
@@ -155,7 +163,7 @@ async def run_turn(
             last_status = exc.api_status
     yield Done(
         AgentReply(
-            text=describe_llm_error(last_status, last_error, last_model)
+            text=describe_llm_error(last_status, last_error, last_model, preserving_history=replay is not None)
             if last_error
             else "所有可用模型都失败,请检查供应商配置。",
             tool_calls=[],

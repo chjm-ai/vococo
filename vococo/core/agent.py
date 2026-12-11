@@ -1478,15 +1478,18 @@ async def stream_turn(
         # 重放 —— 两者本轮都只发新消息(history 传空);非 resume 才把历史拼进 prompt。
         prompt_history = [] if (warm is not None or use_resume) else history
         replay_blocks = []
-        if replay is not None and not (warm is not None or use_resume or compact_only):
+        if replay is not None:
             authorized = providers.accepts_portable_history if replay.portable else providers.accepts_codex_history
-            if not (not source_access and session_store.get_chosen_model(replay.key) == selection_model
+            if not (session_store.get_chosen_model(replay.key) == selection_model
                     and authorized(selection_model, endpoint=provider_env.get("ANTHROPIC_BASE_URL", ""))):
                 raise RuntimeError("当前没有可用的已授权交接通道，未发送历史。请检查模型设置后手动重试。")
-            can_read = not engine_replay.read_denied(disallowed_tools)
-            replay_blocks = await asyncio.to_thread(
-                replay.blocks, gemini=False, vision=vision.is_vision_capable(provider_env), can_read=can_read,
-            )
+            if not (warm is not None or use_resume or compact_only):
+                if source_access:
+                    raise RuntimeError("受限续接不能重放跨模型历史，未发送历史。")
+                can_read = not engine_replay.read_denied(disallowed_tools)
+                replay_blocks = await asyncio.to_thread(
+                    replay.blocks, gemini=False, vision=vision.is_vision_capable(provider_env), can_read=can_read,
+                )
         query_text = user_text
         external_revision = 0
         if session_key and not isolated and not compact_only:

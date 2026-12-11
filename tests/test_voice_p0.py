@@ -703,6 +703,33 @@ async def test_voice_session_fallback_when_official_blocked(voice_db, monkeypatc
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["isolated", "full"])
+async def test_voice_session_respects_cross_model_history_boundary(voice_db, monkeypatch, mode):
+    key, model = session.current_key(), "claude-sonnet-5"
+    session.append("模型切换之前", "旧回复")
+    session_store.set_chosen_model(key, model, handoff=mode, portable=mode == "full")
+    session.append("模型切换之后", "新回复")
+    calls = []
+
+    async def fail(history, user_text, *, model, **kwargs):
+        calls.append((model, [turn.user for turn in history], kwargs.get("replay")))
+        yield Done(AgentReply(text="调用失败", tool_calls=[], cost_usd=None, is_error=True))
+
+    monkeypatch.setattr(session, "stream_turn", fail)
+    monkeypatch.setattr(session, "_model_candidates", lambda _: [model, "other-provider"])
+    events = [ev async for ev in session.run_turn("语音首轮", model=model)]
+    assert events[-1].reply.is_error and len(calls) == 1
+    used_model, history, replay = calls[0]
+    assert used_model == model
+    if mode == "isolated":
+        assert history == ["模型切换之后"] and replay is None
+    else:
+        assert not history and replay.portable
+        blocks = replay.blocks(gemini=False, vision=False, can_read=False)
+        assert "模型切换之前" in blocks[0]["text"]
+
+
+@pytest.mark.anyio
 async def test_voice_session_passes_stable_rules_as_system_prompt_extra(voice_db, monkeypatch):
     """2026-08-22 拆分:session.run_turn 必须把 voice_system_prompt_extra() 透传给
     stream_turn 的 system_prompt_extra 参数,这条稳定规则块才走得进 system_prompt

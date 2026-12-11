@@ -96,6 +96,10 @@ def test_attachments_are_original_and_not_cross_session_files(media_dirs):
     gemini = replay.blocks(gemini=True, vision=True, can_read=True)
     assert [b["data"] for b in gemini if b["type"] == "image"] == [image.data]
     assert {b["uri"] for b in gemini if b["type"] == "resource_link"} == {audio.as_uri(), video.as_uri()}
+    opus = replay.blocks(gemini=True, vision=True, can_read=True, resource_links=False)
+    assert [b["data"] for b in opus if b["type"] == "image"] == [image.data]
+    assert all(b["type"] != "resource_link" for b in opus)
+    assert next(a for a in _rows(opus)[0]["附件"] if a["类型"] == "音频")["完整已有转写"] == transcript
     gpt = replay.blocks(gemini=False, vision=True, can_read=True)
     assert [b["source"]["data"] for b in gpt if b["type"] == "image"] == [image.data]
     assert "resource_link" not in {b["type"] for b in gpt}
@@ -159,7 +163,7 @@ async def test_sdk_seed_is_single_message_and_failed_replay_does_not_pin_session
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["missing", "eof", "wrong-route"])
+@pytest.mark.parametrize("mode", ["missing", "eof", "wrong-route", "wrong-route-resume"])
 async def test_gpt_stream_requires_terminal_and_recovers_missing_transcript(isolated, monkeypatch, mode):
     from claude_agent_sdk import ResultMessage, SystemMessage
 
@@ -168,7 +172,7 @@ async def test_gpt_stream_requires_terminal_and_recovers_missing_transcript(isol
     key, model = "web:replay-sdk", "gpt-6.2-sol"
     session_store.append(key, "保留最早的正文", "对话细节")
     session_store.set_chosen_model(key, model, handoff="full")
-    if mode == "missing":
+    if mode in ("missing", "wrong-route-resume"):
         session_store.set_sdk_session_id(key, "lost")
     tid = session_store.start_turn(key, "新问题")
     turn = SharedTurn(key, tid)
@@ -205,12 +209,12 @@ async def test_gpt_stream_requires_terminal_and_recovers_missing_transcript(isol
     monkeypatch.setattr(agent.settings_store, "effective_external_mcp", lambda: {})
     monkeypatch.setattr(agent.settings_store, "effective_skills", lambda cwd=None: None)
     monkeypatch.setattr(agent.settings_store, "web_providers_raw", lambda: {"codex-gpt": {
-        "model": model, "base_url": "https://example.com" if mode == "wrong-route" else "http://127.0.0.1:8317",
+        "model": model, "base_url": "https://example.com" if mode.startswith("wrong-route") else "http://127.0.0.1:8317",
         "api_key": "synthetic", "vision": "1",
     }})
     events = agent.stream_turn([], "新问题", model=model, session_key=key, resume=turn.resume,
                                replay=turn.replay, cwd=str(isolated))
-    if mode == "wrong-route":
+    if mode.startswith("wrong-route"):
         with pytest.raises(RuntimeError, match="未发送历史"):
             async for event in events:
                 await turn.observe(event)

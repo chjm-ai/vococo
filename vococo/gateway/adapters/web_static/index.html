@@ -483,16 +483,6 @@ try{
   <main id="automationView" class="automation-workbench" hidden>
     <div id="awbContent"></div>
   </main>
-  <!-- 模型切换弹窗不隶属于某个视图，普通聊天时通话视图会被隐藏。 -->
-  <dialog id="modelHandoffDialog" class="chat-history-dialog" aria-labelledby="modelHandoffTitle">
-    <div class="chat-history-head"><strong id="modelHandoffTitle">切换模型通道</strong></div>
-    <p>聊天记录仍保留。选择是否把最多 6 轮近期聊天的文字片段交给新通道；不发送附件或工具记录。</p>
-    <form method="dialog" class="chat-history-list">
-      <button value="recent">带上最近对话文字</button>
-      <button value="fresh">从下一条消息开始</button>
-      <button value="cancel" autofocus>取消</button>
-    </form>
-  </dialog>
   <!-- 通话视图:语音通话(原独立 /voice 页,2026-07-09 并入主 SPA,见 00-overview.md
        §2 隔离约束的修订说明)。跟 #chatMain 互斥显隐,左上角复用同一套侧栏展开逻辑,
        原地叠加不打断通话——这正是要合并的原因。 -->
@@ -1336,12 +1326,6 @@ function hideUsageTip(){
 }
 var modelSwitching = new Set();
 function isModelSwitching(conv=S.conv){ return !!modelSwitching?.has(permConvId(conv)); }
-function chooseModelHandoff(){
-  const dialog=$("#modelHandoffDialog");
-  dialog.returnValue="cancel";
-  dialog.showModal();
-  return new Promise(resolve=>dialog.addEventListener("close",()=>resolve(dialog.returnValue),{once:true}));
-}
 async function pickModel(id){
   $("#modelPop").hidden=true;
   hideUsageTip();
@@ -1358,21 +1342,12 @@ async function pickModel(id){
   if(S.sending[origin] || S.pendingSending?.[origin] || S.voiceRec?.[origin]){
     window.alert("消息正在发送，请稍后再切换模型。"); return;
   }
-  const changeModel=async handoff=>{
-    const response=await api("/model", {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({conv, model:id, previous_model:old || undefined, engine_segment:segment, handoff})});
-    const data=await response.json();
-    return {response,data};
-  };
   modelSwitching.add(conv);
   updateSendBtn();
   try{
-    let {response,data}=await changeModel();
-    if(data.code==="handoff_required" && permConvId(S.conv)===conv){
-      const handoff=await chooseModelHandoff();
-      if(handoff==="cancel" || permConvId(S.conv)!==conv) return;
-      ({response,data}=await changeModel(handoff));
-    }
+    const response=await api("/model", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({conv, model:id, previous_model:old || undefined, engine_segment:segment})});
+    const data=await response.json();
     if(!response.ok) throw new Error(data.error || "模型切换失败");
     for(const item of (S.pending[origin]||[])){
       item.error="模型已切换，可按当前模型重试"; item.modelMismatch=true;
