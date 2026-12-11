@@ -1,0 +1,115 @@
+"""自研引擎的工具白名单，代码操作复用现有的受控宿主工具。"""
+import asyncio
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from pathlib import Path
+
+from .. import config
+from ..gateway import codex_tools, settings_store
+from ..memory import agents, session_store
+from ..tools import danger, repository_gate
+from . import business_repositories, worktree
+
+EFFECTS = {"write_file", "edit_file", "run_command"}
+_CODE_NAMES = {"list_files", "read_file", *EFFECTS}
+_MAX_RESULT = 12_000
+
+
+def _spec(name: str, description: str, properties: dict) -> dict:
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False,
+    }}}
+
+
+def _clean_result(text: str) -> str:
+    text = danger.redact_secrets(text)
+    text = session_store._HANDOFF_CREDENTIAL_URL.sub("[已省略凭据地址]", text)
+    text = session_store._HANDOFF_CREDENTIAL.sub("[已省略凭据]", text)
+    if len(text) > _MAX_RESULT:
+        text = text[:8000] + "\n[工具结果过长，已截取首尾]\n" + text[-3900:]
+    return text
+
+
+class _SessionCodeTools(codex_tools.CodeTools):
+    def _roots(self):
+        # 不继承原仓和共享业务目录，避免读取服务数据与其他会话副本。
+        workspace = worktree.conversation_workspace_path(self.key)
+        roots = {workspace} if workspace.resolve() == workspace else set()
+        own = session_store.get_worktree(self.key)
+        candidates = [Path(own)] if own else []
+        if owner := agents.agent_for_session(self.key):
+            candidates.extend(c.checkout for c in business_repositories.copies_for_session(owner, self.key))
+        for candidate in candidates:
+            if repository_gate.is_prepared_write(self.key, str(candidate), str(self.cwd)):
+                roots.add(candidate.resolve())
+        return roots
+
+
+class Tools:
+    def __init__(self, key: str, cwd: str | None):
+        self.key = key
+        self.code = _SessionCodeTools(key, cwd) if cwd else None
+
+    def _skill_allowed(self) -> bool:
+        denied = agents.runtime_for_session(self.key).get("disallowed_tools") or ()
+        return self.code is not None and not codex_tools._matches_denied(("Skill", "Read", "load_skill"), denied)
+
+    def specs(self) -> list[dict]:
+        definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
+        if not self.code:
+            return definitions
+        for entry in codex_tools.specs():
+            name = entry["name"]
+            if name in _CODE_NAMES and codex_tools._allowed(self.key, name):
+                definitions.append({"type": "function", "function": {"name": name,
+                    "description": entry["description"], "parameters": entry["inputSchema"]}})
+        if self._skill_allowed():
+            definitions.append(_spec("load_skill", "按明确名称读取本会话已启用技能的说明；不自动执行技能。",
+                                     {"name": {"type": "string"}}))
+        return definitions
+
+    def validate(self, name: str, args: dict) -> None:
+        if name == "get_current_time" and not args:
+            return
+        if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
+            return
+        if self.code and name in _CODE_NAMES:
+            codex_tools._arguments(name, args)
+            return
+        raise codex_tools.ToolDenied("工具未开放或参数无效。")
+
+    async def run(self, name: str, args: dict) -> tuple[bool, str]:
+        if name == "get_current_time" and args == {}:
+            return True, datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+        try:
+            if name == "load_skill" and self._skill_allowed():
+                return True, _clean_result(await asyncio.to_thread(self._skill, args))
+            if self.code and name in _CODE_NAMES:
+                ok, detail = await self.code.run(name, args)
+                return ok, _clean_result(detail)
+        except codex_tools.ToolDenied as exc:
+            return False, _clean_result(str(exc))
+        except (OSError, ValueError, TimeoutError):
+            return False, "工具未成功完成；如涉及写入，先检查文件现状再决定是否重试。"
+        return False, "工具未开放或参数无效。"
+
+    def _skill(self, args: dict) -> str:
+        name = args.get("name")
+        if set(args) != {"name"} or not isinstance(name, str) or not name or len(name) > 100:
+            raise codex_tools.ToolDenied("技能名称无效。")
+        enabled = agents.runtime_for_session(self.key).get("skills")
+        if enabled is None:
+            project = config.project_root_for(self.key)
+            enabled = settings_store.effective_skills(project or str(self.code.cwd), is_explicit_project=bool(project))
+        if isinstance(enabled, list) and name not in enabled:
+            raise codex_tools.ToolDenied("这个技能未在本会话启用。")
+        root = settings_store._SKILLS_DIR.resolve()
+        for folder in sorted(root.iterdir()):
+            if folder.name.startswith(".") or folder.name != name:
+                continue
+            # 已安装的根可软链；不能通过子目录或叶文件软链读取根外数据。
+            path = folder / "SKILL.md"
+            if path.resolve() == path:
+                return codex_tools._read(path)[0][:_MAX_RESULT]
+        raise codex_tools.ToolDenied("未找到这个已安装的技能。")

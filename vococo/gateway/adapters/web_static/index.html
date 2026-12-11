@@ -849,8 +849,8 @@ function renderEffortChip(){
   if(copy){ $("#effortPop").hidden=true; return; }
   const state=effortState(), btn=$("#effortBtn"), enabled=state.levels.length>0;
   if(S.models.chat_engine==="free"){
-    $("#effortName").textContent="关闭";
-    btn.disabled=true; btn.title="自研引擎试用版关闭思考";
+    $("#effortName").textContent=S.models.free_engine_effort==="low" ? "低" : "关闭";
+    btn.disabled=true; btn.title="自研引擎试用版按供应商使用固定思考档位";
     $("#effortPop").hidden=true;
     return;
   }
@@ -1344,9 +1344,9 @@ function renderChatEngine(){
   control.value=free ? "free" : "sdk";
   $("#chatEngineBox").hidden=!S.models.chat_engine_switchable && !free;
   control.disabled=isModelSwitching();
-  control.options[1].disabled=!free && !S.models.free_engine_available;
-  control.title=free ? "自研试用：仅文字与北京时间查询" :
-    S.models.free_engine_available ? "切换聊天引擎" : "先选择 DeepSeek 官方模型，再试用自研引擎";
+  control.options[1].textContent=free || S.models.free_engine_available ? "Vococo 自研" : "Vococo 自研（模型未接入）";
+  control.title=free ? "自研试用：聊天与普通任务，暂不支持上传附件" :
+    S.models.free_engine_available ? "切换会话引擎" : "请先选择已接入的 DeepSeek、GPT 或 Kimi 模型";
 }
 async function pickChatEngine(engine){
   const origin=S.conv, conv=permConvId(origin);

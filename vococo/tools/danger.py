@@ -1887,13 +1887,14 @@ async def _approve(
     if _is_group_session(ctx.session_key):
         return done("group_deny", False)
     cat = _category(reason)
-    if (reason == PUBLISH_REASON and operation_key and ctx.turn_id is not None
+    free = session_store.get_chat_engine(ctx.session_key) == "free"
+    if (not free and reason == PUBLISH_REASON and operation_key and ctx.turn_id is not None
             and getattr(ctx, 'publish_key', '') == operation_key):
         ctx.publish_key = ""
         return done("approved_once", True)
-    if _take_one_shot(ctx.session_key, cat, operation_key):
+    if not free and _take_one_shot(ctx.session_key, cat, operation_key):
         return done("approved_once", True)  # 铃铛里事后补批发的一次性许可
-    if _is_session_approved(ctx.session_key, cat):
+    if not free and _is_session_approved(ctx.session_key, cat):
         return done("session", True)  # 本会话已选「都允许」此类操作 → 免批直接放行
     from ..core import tasks as _tasks
 
@@ -1902,7 +1903,15 @@ async def _approve(
     prompt = f"⚠️ 需要批准:{reason}\n{detail}"
     if rule:
         prompt += f"\n\n📌 永远允许 = {rule[2]}"
-    p = clarify.register(ctx.session_key, choices, notice=_notice(prompt, reason, detail, tool, rule, operation_key))
+    if free:
+        # 自研轮没有事后操作重放；审批只绑定仍在等待的本次工具。
+        choices = [_OPT_ONCE, _OPT_DENY]
+        rule = None
+        prompt = f"⚠️ 需要批准:{reason}\n{detail}"
+        notice = None
+    else:
+        notice = _notice(prompt, reason, detail, tool, rule, operation_key)
+    p = clarify.register(ctx.session_key, choices, notice=notice)
     try:
         await ctx.adapter.present_choice(
             ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices))

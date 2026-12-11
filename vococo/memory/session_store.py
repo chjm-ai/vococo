@@ -1427,8 +1427,11 @@ def set_chat_engine(session_key: str, engine: str, model: str) -> None:
         return
     c = _conn()
     cutoff = c.execute("SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (session_key,)).fetchone()[0]
-    context = dict(segment=uuid.uuid4().hex, cutoff=cutoff,
-                   floor=engine_context(session_key).get("floor", 0), carry=True)
+    previous = engine_context(session_key)
+    floor = previous.get("floor", 0)
+    if previous and not previous.get("carry"):
+        floor = max(floor, previous.get("cutoff", 0))
+    context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=True)
     c.execute(
         "INSERT INTO session_meta(session_key, watermark_id, chosen_model, chat_engine, engine_context) "
         "VALUES (?,0,?,?,?) ON CONFLICT(session_key) DO UPDATE SET "

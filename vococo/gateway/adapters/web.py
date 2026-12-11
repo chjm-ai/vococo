@@ -1471,6 +1471,15 @@ class WebAdapter:
             expected = body.get("agy_trial_model", "")
             chat_engine = session_store.get_chat_engine(key)
             if chat_engine == free_engine.FREE:
+                if text.startswith("/clarify "):
+                    from .. import clarify
+
+                    parts = text.split()
+                    if (config.WEB_AUTH_TOKEN and len(parts) == 3 and not any(body.get(k) for k in
+                            ("images", "files", "audios", "videos", "library_refs", "publish_reply"))
+                            and clarify.resolve_current_button(key, parts[1], parts[2])):
+                        return web.json_response({"ok": True})
+                    return web.json_response({"error": "本轮审批已结束或不属于当前会话，未执行。"}, status=409)
                 if body.get("publish_reply"):
                     return web.json_response({"error": "旧审批需切回 Claude SDK 才能继续。"}, status=400)
                 if body.get("engine_segment") != segment or body.get("expected_model") != effective:
@@ -1821,7 +1830,7 @@ class WebAdapter:
                 body.get("engine_segment") != session_store.engine_context(key).get("segment")):
             return web.json_response({"error": "模型或引擎已变化，请刷新后重试。"}, status=409)
         if engine == free_engine.FREE and (not free_engine.accepts_session(key) or not free_engine.model_credentials(model)):
-            return web.json_response({"error": "只支持普通网页聊天，请先选择已配置的 DeepSeek 官方模型。"}, status=400)
+            return web.json_response({"error": "自研引擎需使用已接入的模型，暂支持普通网页聊天和任务。"}, status=400)
         if engine == free_engine.SDK and session_store.get_chat_engine(key) != free_engine.FREE:
             return web.json_response({"ok": True, **session_store.session_summary(key)})
         session_store.set_chat_engine(key, engine, model)
@@ -2797,6 +2806,7 @@ class WebAdapter:
                 # 旧版可能留有此模型不支持的值；不回显为已选，运行时也不会传它。
                 "value": value if value in levels else "",
             }
+        free_route = free_engine.model_credentials(chosen or active_model)
         return _compressed_json(
             {
                 "default": active_model,
@@ -2810,7 +2820,8 @@ class WebAdapter:
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
                 "chat_engine": session_store.get_chat_engine(key) if key else free_engine.SDK,
                 "chat_engine_switchable": bool(key and free_engine.accepts_session(key)),
-                "free_engine_available": bool(free_engine.model_credentials(chosen or active_model)),
+                "free_engine_available": bool(free_route),
+                "free_engine_effort": free_route.effort if free_route else "",
                 "blocked_commands": blocked_model_commands(chosen or active_model),
                 "choices": [[v, label, group] for v, label, group in choices],
             }
