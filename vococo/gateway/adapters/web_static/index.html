@@ -440,17 +440,21 @@ try{
                 </button>
                 <div id="effortPop" hidden></div>
               </div>
-              <div id="chatEngineBox" hidden>
-                <select id="chatEngine" aria-label="聊天引擎">
-                  <option value="sdk">Claude SDK</option>
-                  <option value="free">Vococo 自研</option>
-                </select>
-              </div>
               <div id="modelBox">
-                <button type="button" id="modelBtn" title="切换模型">
+                <button type="button" id="modelBtn" title="切换模型或引擎">
                   <span id="modelName">模型</span><span class="caret chev down"></span>
                 </button>
-                <div id="modelPop" hidden></div>
+                <div id="modelPop" hidden>
+                  <div id="chatEngineBox" hidden>
+                    <label for="chatEngine">聊天引擎</label>
+                    <select id="chatEngine" aria-describedby="chatEngineHint">
+                      <option value="sdk">Claude SDK</option>
+                      <option value="free">Vococo 自研</option>
+                    </select>
+                    <span id="chatEngineHint" hidden></span>
+                  </div>
+                  <div id="modelChoices"></div>
+                </div>
               </div>
               <button type="submit" id="sendBtn">↑</button>
             </div>
@@ -1225,7 +1229,7 @@ async function selectAgyHandoff(){
 function syncModelLock(){
   const job=(S.cronJobs||[]).find(x=>x.conv===S.conv) || null;
   $("#modelBtn").disabled=!!job;
-  $("#modelBtn").title=job ? "定时任务的模型由「编辑任务」设置,对话里不可切换" : "切换模型";
+  $("#modelBtn").title=job ? "定时任务的模型由「编辑任务」设置,对话里不可切换" : "切换模型或引擎";
   $("#effortBox").hidden=!!job;
   renderModelChip();
   renderEffortChip();
@@ -1278,8 +1282,10 @@ function renderModelPop(){
         '</button>';
     }).join("");
   });
-  pop.innerHTML = html || '<div style="padding:9px 11px;color:var(--dim);font-size:13px">暂无可选模型</div>';
-  pop.querySelectorAll(".mi").forEach(b=>{ b.onclick=()=>pickModel(b.dataset.m); });
+  const list=pop.querySelector("#modelChoices") || pop;
+  list.innerHTML = html || '<div class="mgrouplabel">暂无可选模型</div>';
+  if(typeof renderChatEngine==="function") renderChatEngine();
+  list.querySelectorAll(".mi").forEach(b=>{ b.onclick=()=>pickModel(b.dataset.m); });
   // Hover 卡片改走 JS 悬浮定位(挂在 body 下),不再用 CSS :hover——
   // #modelPop 为了让长列表能滚动设了 overflow-y:auto,浏览器会连带把 overflow-x
   // 也强制裁成非 visible(CSS 规范:两轴一边非 visible,另一边就跟着裁),
@@ -1339,18 +1345,23 @@ function hideUsageTip(){
 }
 var modelSwitching = new Set();
 function isModelSwitching(conv=S.conv){ return !!modelSwitching?.has(permConvId(conv)); }
+function chatEngineBusy(conv=S.conv){
+  return isModelSwitching(conv) || !!(S.sending[conv] || S.pendingSending?.[conv] || S.voiceRec?.[conv]);
+}
 function renderChatEngine(){
   const control=$("#chatEngine"), free=S.models.chat_engine==="free";
   control.value=free ? "free" : "sdk";
   $("#chatEngineBox").hidden=!S.models.chat_engine_switchable && !free;
-  control.disabled=isModelSwitching();
-  control.options[1].textContent=free || S.models.free_engine_available ? "Vococo 自研" : "Vococo 自研（模型未接入）";
-  control.title=free ? "自研试用：聊天与普通任务，暂不支持上传附件" :
-    S.models.free_engine_available ? "切换会话引擎" : "请先选择已接入的 DeepSeek、GPT 或 Kimi 模型";
+  control.disabled=chatEngineBusy();
+  control.options[1].disabled=!free && !S.models.free_engine_available;
+  const hint=$("#chatEngineHint");
+  hint.textContent=control.disabled ? "当前操作结束后可切换引擎。" :
+    control.options[1].disabled ? "当前模型未接入自研引擎，先切换到支持的模型。" : "";
+  hint.hidden=!hint.textContent;
 }
 async function pickChatEngine(engine){
   const origin=S.conv, conv=permConvId(origin);
-  if(isModelSwitching() || S.sending[origin] || S.pendingSending?.[origin] || S.voiceRec?.[origin]){
+  if((engine==="free" && !S.models.free_engine_available) || chatEngineBusy(origin)){
     renderChatEngine(); return;
   }
   const segment=S.models.engine_segment ?? null;

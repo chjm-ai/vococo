@@ -1280,6 +1280,11 @@
     background:var(--card);border:1px solid var(--line2);border-radius:var(--r-xl);padding:var(--sp-2);
     box-shadow:var(--shadow);animation:pop .16s ease;max-height:70vh;overflow-y:auto}
   #modelPop[hidden]{display:none}
+  @media(max-width:420px){
+    .inbar{position:relative}
+    #modelBox{position:static}
+    #modelPop{width:100%;min-width:0}
+  }
   #modelPop .mi{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
     text-align:left;padding:var(--sp-3) var(--sp-4);border-radius:var(--r-md);font-size:var(--fs-md);color:var(--text);transition:background var(--t-fast)}
   #modelPop .mi:hover{background:var(--panel2)}
@@ -1314,15 +1319,14 @@
   #modelPop .agy-cli-row .mgmeta{display:flex;align-items:center;gap:var(--sp-2);flex-shrink:0}
   #modelPop .agy-cli-row .mreset{max-width:13ch;overflow:hidden;text-overflow:ellipsis}
   #modelPop .mdivider{height:1px;margin:5px 7px;background:var(--line2)}
-  #chatEngineBox{flex-shrink:0}
-  #chatEngine{padding:var(--sp-1);border:1px solid var(--line2);
-    border-radius:var(--r-md);background:var(--panel);color:var(--dim);font-size:var(--fs-sm)}
+  #chatEngineBox{position:sticky;top:0;z-index:1;display:grid;grid-template-columns:auto minmax(0,1fr);
+    align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line2);
+    background:var(--card);color:var(--dim);font-size:var(--fs-sm)}
+  #chatEngineBox[hidden],#chatEngineHint[hidden]{display:none}
+  #chatEngine{max-width:100%;padding:var(--sp-2);border:1px solid var(--line2);
+    border-radius:var(--r-md);background:var(--panel);color:var(--text);font-size:var(--fs-md)}
+  #chatEngineHint{grid-column:1/-1}
   #chatEngine:focus-visible{outline:2px solid var(--focus-ring)}
-  @media(max-width:420px){
-    .inbar:has(#chatEngineBox:not([hidden])){flex-wrap:wrap}
-    .inbar:has(#chatEngineBox:not([hidden])) #sendBtn{margin-inline-start:auto}
-    #chatEngineBox{order:-1;flex-basis:100%}
-  }
   /* 思考深度选择器(模型切换胶囊左侧,样式与模型胶囊一致) */
   #effortBox{position:relative}
   #effortBtn{display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--dim);font-weight:500;
