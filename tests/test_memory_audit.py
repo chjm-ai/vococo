@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import anyio
 import pytest
 
-from vococo import config
+from vococo import config, providers
 from vococo.core import agent
 from vococo.cron import scheduler
 from vococo.memory import audit, audit_cli, audit_fix, session_store
@@ -152,6 +152,64 @@ async def test_analyze_isolates_history_settings_and_denies_every_tool(brain, mo
     rejected = [{"index": 1, "finding": _issue(), "reason": "测试补证"}] if repair else None
     assert await audit._analyze(audit._chunks(audit._documents(brain)[0]), rejected=rejected) == '{"findings": []}'
     assert len(calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("response_status,finish", [(200, "stop"), (200, "length"), (200, None),
+                                                    (200, "missing"), (429, "stop")])
+async def test_deepseek_audit_uses_configured_account_without_agent_or_thinking(brain, monkeypatch,
+                                                                           response_status, finish):
+    import aiohttp
+
+    monkeypatch.setattr(providers, "resolve", lambda *_: ("deepseek-flash", {
+        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic/", "ANTHROPIC_API_KEY": "test-key"}))
+    monkeypatch.setattr(audit, "_analyze_isolated", Mock(side_effect=AssertionError("不应切换请求路径")))
+    request = {}
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @property
+        def status(self):
+            return response_status
+
+        def post(self, url, **kwargs):
+            request.update(url=url, **kwargs)
+            return self
+
+        async def json(self):
+            choice = {"message": {"content": '{"findings": []}'}}
+            if finish != "missing":
+                choice["finish_reason"] = finish
+            return {"choices": [choice]}
+
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **_: Session())
+    chunks = [{"path": "memory/project/decision.md", "start": 2, "lines": ["当前使用方案甲。"]}]
+    accepted, failures = await audit._semantic_review(chunks)
+    assert accepted == []
+    assert bool(failures) == (response_status != 200 or finish != "stop")
+    assert request["url"] == "https://api.deepseek.com/chat/completions" and not request["allow_redirects"]
+    assert request["headers"] == {"Authorization": "Bearer test-key"}
+    payload = request["json"]
+    assert payload["model"] == "deepseek-flash" and payload["thinking"] == {"type": "disabled"}
+    assert payload["response_format"] == {"type": "json_object"} and "tools" not in payload
+    assert [message["role"] for message in payload["messages"]] == ["system", "user"]
+    assert "当前使用方案甲。" in payload["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("model,url,key", [
+    ("deepseek-flash", "https://other.example/anthropic", "key"),
+    ("deepseek-flash", "https://api.deepseek.com/anthropic", ""),
+    ("other-model", "https://api.deepseek.com/anthropic", "key"),
+])
+def test_deepseek_audit_never_redirects_other_configured_accounts(monkeypatch, model, url, key):
+    monkeypatch.setattr(providers, "resolve", lambda *_: (model, {
+        "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": key}))
+    assert audit._deepseek_route() is None
 
 
 @pytest.mark.anyio
