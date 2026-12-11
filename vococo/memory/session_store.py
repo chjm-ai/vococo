@@ -1480,13 +1480,14 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portabl
         "SELECT chosen_model, last_error FROM session_meta WHERE session_key=?",
         (session_key,),
     ).fetchone()
-    if handoff in ("recent", "fresh", "full"):
+    if handoff in ("recent", "fresh", "full", "isolated"):
         previous = engine_context(session_key)
         cutoff = c.execute(
             "SELECT COALESCE(MAX(id),0) FROM turns WHERE session_key=?", (session_key,)
         ).fetchone()[0]
+        # 仅明确选择从头开始才移动永久水位；不合格的目标只隔离自己的会话段。
         floor = cutoff if handoff == "fresh" else previous.get("floor", 0)
-        context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=handoff != "fresh")
+        context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=handoff in ("recent", "full"))
         if handoff == "full":
             context["full"] = True
             if portable:
@@ -1503,7 +1504,7 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portabl
     elif row and row[0] and any(
         row[0].startswith(prefix) != model.startswith(prefix) for prefix in ("agy-native:", "codex-native:")
     ):
-        return  # 跨通道必须经网页确认交接方式
+        return  # 跨通道由网页切换入口登记新的会话段
     if row and row[0] != model:
         # 老会话没记模型时也不能确认旧 transcript 的身份，保守地走历史恢复。
         c.execute(

@@ -1643,6 +1643,7 @@ class WebAdapter:
         if codex and not (model in codex_native.MODELS and codex_native.accepts_session(session_key)
                           and codex_native.cli_binary()):
             return web.json_response({"error": "该 Codex 原生模型或会话不可用"}, status=400)
+        effort = ""
         if native:
             spec = await self._agy_web_spec(session_key)
             hit = agy_trial.resolve_native_choice(spec, model)
@@ -1650,9 +1651,7 @@ class WebAdapter:
                 return web.json_response({"error": "该 Antigravity 模型或会话不可用"}, status=400)
             norm_id, _meta, suffix = hit
             if norm_id != model:
-                model = norm_id
-                if suffix:
-                    session_store.set_model_preferences(session_key, model, {"effort": suffix})
+                model, effort = norm_id, suffix
             if self.session_closing(session_key):
                 return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         elif trial and (model not in agy_trial.CHOICES or not agy_trial.enabled()
@@ -1667,26 +1666,28 @@ class WebAdapter:
             return web.json_response({"code": "model_mismatch", "error": "模型已在另一处变化，请重新选择。"}, status=409)
         was_agy = agy_trial.is_native_model(current)
         was_codex = codex_native.is_native_model(current)
-        if (current != model and (native or was_agy or codex or was_codex)
+        crossing = was_agy != native or was_codex != codex
+        # 已接力的 SDK 会话再次换模型，也要重新校验目标，不沿用上一站的交接权限。
+        resegment = crossing or (current != model and bool(old_context) and not (native or codex))
+        if (current != model and (native or codex or resegment)
                 and (agy_trial.native_pending(session_key) or self.has_queued(session_key)
                      or web_bridge.session_busy(session_key))):
             return web.json_response({"error": "会话正在回复或有消息待发送，请等本轮结束再切换。"}, status=409)
-        crossing = was_agy != native or was_codex != codex
-        handoff = body.get("handoff") if crossing else ""
-        portable = crossing and bool(codex or was_codex or old_context.get("portable"))
-        agy_model, sdk_model = (model, current) if native else (current, model)
-        if portable and (codex or native or providers.accepts_portable_history(model)):
-            handoff = "fresh" if handoff == "fresh" else "full"
-        elif crossing and engine_replay.is_gemini(agy_model) and providers.accepts_codex_history(sdk_model):
-            portable, handoff = False, "full"
-        elif crossing and handoff not in ("recent", "fresh"):
-            if session_store.session_summary(session_key)["turns"]:
-                return web.json_response({"code": "handoff_required", "error": "请先选择是否带上最近对话。"}, status=409)
-            handoff = "fresh"
+        handoff = ""
+        if resegment:
+            requested = body.get("handoff")
+            if requested == "recent":
+                return web.json_response({"error": "模型切换方式已更新，请刷新页面后重新选择。"}, status=409)
+            if requested == "fresh":  # 兼容旧客户端明确选择不交接
+                handoff = "fresh"
+            else:
+                handoff = "full" if native or codex or providers.accepts_portable_history(model) else "isolated"
         if self.session_closing(session_key):
             return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         session_store.backfill_chosen_models()  # 冻结老会话
-        session_store.set_chosen_model(session_key, model, handoff=handoff, portable=portable)
+        session_store.set_chosen_model(session_key, model, handoff=handoff, portable=handoff == "full")
+        if effort:
+            session_store.set_model_preferences(session_key, model, {"effort": effort})
         if not (trial or codex or crossing or old_context or session_store.agy_native_session(session_key)):
             settings_store.set_web_default_model(model)
         # 同步更新 GatewayRunner 的内存缓存,否则下一条消息还会用旧模型

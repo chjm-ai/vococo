@@ -1,4 +1,4 @@
-"""Gemini 与 GPT 共用的本机聊天回放；不重放模型内部消息或工具。"""
+"""跨模型的本机聊天回放；不重放模型内部消息或工具。"""
 from __future__ import annotations
 
 import base64
@@ -95,7 +95,8 @@ class Replay:
                 for attachment in _attachments(tid, *stored)
                 if attachment.path and not attachment.protected}
 
-    def blocks(self, *, gemini: bool, vision: bool, can_read: bool, paths: set[Path] | None = None) -> list[dict]:
+    def blocks(self, *, gemini: bool, vision: bool, can_read: bool, paths: set[Path] | None = None,
+               resource_links: bool = True) -> list[dict]:
         turns, media = [], []
         image_budget = _IMAGE_WIRE_BYTES
         for tid, user, assistant, failed, images, files, audios, videos in self._rows():
@@ -106,7 +107,7 @@ class Replay:
             for attachment in _attachments(tid, images, files, audios, videos):
                 ref = attachment.metadata(can_read=can_read)
                 block = attachment.block(gemini=gemini, vision=vision, can_read=can_read,
-                                         ref=ref, image_budget=image_budget)
+                                         ref=ref, image_budget=image_budget, resource_links=resource_links)
                 if paths is not None and attachment.path and ref.get("本机原件"):
                     paths.add(attachment.path)
                 if block:
@@ -177,7 +178,7 @@ class _Attachment:
         return ref
 
     def block(self, *, gemini: bool, vision: bool, can_read: bool, ref: dict,
-              image_budget: int) -> dict | None:
+              image_budget: int, resource_links: bool) -> dict | None:
         if not self.path or self.protected:
             return None
         # Gemini 原生图片块保持原样；动图可改用附件引用，不取静态首帧。
@@ -199,7 +200,7 @@ class _Attachment:
             if gemini:
                 return {"type": "image", "mimeType": self.mime, "data": data}
             return {"type": "image", "source": {"type": "base64", "media_type": self.mime, "data": data}}
-        if gemini and can_read:
+        if gemini and can_read and resource_links:
             return {"type": "resource_link", "uri": self.path.as_uri(), "name": ref["文件名"],
                     "mimeType": self.mime}
         return None

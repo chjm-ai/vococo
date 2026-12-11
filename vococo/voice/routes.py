@@ -477,7 +477,7 @@ async def _send_turn(request: web.Request, *, prepare_message=None, turn_lock=No
                     # 轮中若切了模型,set_chosen_model 已把 sdk_session_id 清掉(新旧模型
                     # 的 transcript 不兼容,resume 会延续旧模型的调用身份);这里不要再把
                     # 旧 sid 存回去,否则下一轮又 resume 旧 transcript,切换等于白切。
-                    if reply.sdk_session_id and _model_untouched:
+                    if reply.sdk_session_id and _model_untouched and not reply.is_error:
                         session.set_resume(reply.sdk_session_id)
                     done_payload = {"full_text": reply.text or full_text}
                     if reply.is_error:

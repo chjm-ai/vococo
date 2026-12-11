@@ -276,7 +276,10 @@ def accepts_codex_history(selection: str, *, endpoint: str | None = None) -> boo
 
 
 def accepts_portable_history(selection: str, *, endpoint: str | None = None) -> bool:
-    """只向用户可选择的已配置通道交接；允许 HTTPS 与本机中转。"""
+    """只向用户可选的安全通道交接；GPT 只允许已识别的本机 Codex 中转。"""
+    if selection.rsplit("/", 1)[-1].lower().startswith("gpt-"):
+        return accepts_codex_history(selection, endpoint=endpoint)
+
     from urllib.parse import urlsplit
     from .gateway.core import MODEL_CHOICES
 

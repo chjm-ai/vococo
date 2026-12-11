@@ -746,7 +746,7 @@ _ERRORS = {
     "agy_model_unavailable": "Antigravity 暂时没有返回这个模型，请稍后重试或换一个模型。",
     "agy_effort_unavailable": "这个会话暂时不支持所选思考档位，请换一档。",
     "agy_output_limit": "Antigravity 本轮输出过大（超过 8MB），已停止；请让它截短命令输出或分步执行。",
-    "agy_input_limit": "Antigravity 拒绝了超过单次上限的输入；没有删减历史并重试。",
+    "agy_input_limit": "Antigravity 拒绝了超过单次上限的输入；没有删减历史并重试。可换较大上下文的模型，或新建会话。",
     "agy_protocol_error": "Antigravity 返回了无法识别的数据，本轮已停止。",
     "agy_response_mismatch": "Antigravity 返回的响应编号不匹配，本轮结果可能不完整。",
     "agy_finish_invalid": "Antigravity 未返回有效的结束信号，本轮结果可能不完整。",
@@ -1100,8 +1100,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 session_store.set_model_preferences(key, entry_id, {"effort": suffix})
             context = session_store.engine_context(key)
             segment = context.get("segment")
-            replay = (engine_replay.Replay.for_context(key, context, turn_id)
-                      if context.get("portable") or engine_replay.is_gemini(entry_id) else None)
+            replay = engine_replay.Replay.for_context(key, context, turn_id)
             saved_bound = session_store.agy_native_session(key)
             same_segment = saved_bound if saved_bound and saved_bound.get("segment") == segment else None
             bound, recovered = same_segment, False
@@ -1312,6 +1311,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 if replay and sid is None:
                     blocks = await asyncio.to_thread(
                         replay.blocks, gemini=True, vision=True, can_read="read_file" not in denied_native,
+                        resource_links=engine_replay.is_gemini(entry_id),
                     )
                     if blocks:
                         replay_options["replay_blocks"] = blocks
