@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -365,16 +366,22 @@ async def _converse(
     if codex_path and codex_native.contains_credentials(stored_user):
         stored_user = "[含疑似凭据的消息未发送]"
     free_refusal = ""
+    free_attachment_context = ""
     if free_path:
         if not manual_web or source_access or store_user is not None or compact or task or restart_retry_of is not None:
-            free_refusal = "自研引擎仅支持普通网页会话手动发送文字。"
+            free_refusal = "自研引擎仅支持普通网页会话手动发送。"
         elif not free_engine.accepts_session(session_key):
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
         else:
-            free_refusal = free_engine.message_error(user_text, attachments=bool(images or audios or files or videos))
+            free_refusal = free_engine.message_error(user_text, attachments=bool(images or audios or videos))
+            if not free_refusal:
+                try:
+                    free_attachment_context = free_engine.file_context(files)
+                except free_engine.ProviderError as exc:
+                    free_refusal = str(exc)
         if free_engine.contains_credentials(stored_user):
             stored_user = "[含疑似凭据的消息未发送]"
-    replay_excluded = store_user is not None or compact or bool(free_refusal)
+    replay_excluded = store_user is not None or compact or bool(free_refusal or free_attachment_context)
     # 待发送队列自行恢复，老的轮次自动重试不能再次执行已领取过的消息。
     retry_model = model if manual_web and not (on_turn_started or free_path or agy_path or codex_path or source_access
                                                or replay_excluded or images or audios or files or videos) else None
@@ -385,7 +392,13 @@ async def _converse(
                                        restart_retry_of=restart_retry_of)
     if not turn_id:
         return None
-    if on_turn_started is not None:
+    if free_attachment_context:
+        try:
+            session_store.save_turn_files(turn_id, files)
+        except (OSError, sqlite3.Error):
+            free_refusal = "附件原件保存失败，未发送给模型。"
+    # 原件未落盘或复验未通过时，不确认已领取的附件消息，让队列保留待重试内容。
+    if on_turn_started is not None and not (free_path and files and free_refusal):
         on_turn_started(turn_id)
     cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     from ..core import dispatch
@@ -442,6 +455,7 @@ async def _converse(
             else:
                 async with aclosing(free_engine.stream_turn(
                     session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text, cwd=cwd,
+                    attachment_context=free_attachment_context,
                 )) as events:
                     async for ev in events:
                         await shared.observe(ev)

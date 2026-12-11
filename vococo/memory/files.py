@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import suppress
+from pathlib import Path
 
 from .. import config
 from . import _db
@@ -42,30 +44,33 @@ def save_turn_files(turn_id: int, files: list) -> list[dict]:
         return []
     config.FILES_DIR.mkdir(parents=True, exist_ok=True)
     entries: list[dict] = []
-    for idx, file in enumerate(files):
-        filename = str(getattr(file, "filename", "") or "").strip()
-        if not filename:
-            continue
-        media_type = str(getattr(file, "media_type", "") or "")
-        entry = {"name": filename, "media_type": media_type}
-        data = getattr(file, "data", None)
-        if data:
-            name = f"{turn_id}_{idx}.{_file_ext(filename, media_type)}"
-            path = config.FILES_DIR / name
-            path.write_bytes(data)
-            entry["file"] = name
-            try:
-                file.local_path = str(path)
-            except AttributeError:
-                pass
-        entries.append(entry)
-    if entries:
-        c = _db.conn()
-        c.execute(
-            "UPDATE turns SET files=? WHERE id=?",
-            (json.dumps(entries, ensure_ascii=False), turn_id),
-        )
-        c.commit()
+    created: list[tuple[object, Path]] = []
+    try:
+        for idx, file in enumerate(files):
+            filename = str(getattr(file, "filename", "") or "").strip()
+            if not filename:
+                continue
+            media_type = str(getattr(file, "media_type", "") or "")
+            entry = {"name": filename, "media_type": media_type}
+            if data := getattr(file, "data", None):
+                path = config.FILES_DIR / f"{turn_id}_{idx}.{_file_ext(filename, media_type)}"
+                with path.open("xb") as output:
+                    created.append((file, path))
+                    output.write(data)
+                entry["file"] = path.name
+            entries.append(entry)
+        if entries:
+            with _db.conn() as c:
+                c.execute("UPDATE turns SET files=? WHERE id=?", (json.dumps(entries, ensure_ascii=False), turn_id))
+    except (OSError, sqlite3.Error):
+        # 只回滚本次独占创建的落盘副本，不碰上传缓存或既有原件。
+        for _, path in created:
+            with suppress(OSError):
+                path.unlink()
+        raise
+    for file, path in created:
+        with suppress(AttributeError):
+            file.local_path = str(path)
     return entries
 
 

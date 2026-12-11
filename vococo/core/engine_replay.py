@@ -206,8 +206,13 @@ class _Attachment:
         return None
 
 
+def protected_attachment_text(name: str, text: str = "") -> bool:
+    basename = name.replace("\\", "/").rsplit("/", 1)[-1]
+    return bool(_PRIVATE_FILENAME.search(basename) or _safe_text(name) != name or _safe_text(text) != text)
+
+
 def _file_protected(name: str, path: Path | None) -> bool:
-    if _PRIVATE_FILENAME.search(name) or _safe_text(name) != name:
+    if protected_attachment_text(name):
         return True
     if path is None:
         return False
@@ -215,7 +220,7 @@ def _file_protected(name: str, path: Path | None) -> bool:
         text = decode_text(_read_original(path))
     except OSError:
         return True
-    return text is not None and _safe_text(text) != text
+    return text is not None and protected_attachment_text(name, text)
 
 
 def _attachments(tid, images, files, audios, videos):
