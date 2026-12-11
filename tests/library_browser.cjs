@@ -190,7 +190,7 @@ async function verifyCardActions(page){
         return route.fulfill({body:image,contentType:'image/png'});
       }
       if(url.pathname==='/library/history/preview'){ assert.equal(request.method(),'POST'); previewCalls++; data={scope:'支持范围',candidates:3,duplicates:1}; }
-      if(url.pathname==='/send'){
+      if(url.pathname==='/send' || url.pathname==='/outbox/send'){
         if(failSend) return route.fulfill({status:400,json:{error:'测试拒绝'}});
         sends.push(request.postDataJSON());
         if(delaySendResponse){
@@ -198,6 +198,7 @@ async function verifyCardActions(page){
           await new Promise(resolve=>{ releaseSend=resolve; markSendEntered(); });
         }
       }
+      if(url.pathname==='/outbox') data={items:[],accepted:false};
       if(url.pathname==='/history') data={turns:[]};
       if(url.pathname==='/conversations') data={main:{},conversations:[{conv:'one',title:'会话一'},{conv:'two',title:'会话二'}]};
       if(url.pathname==='/conv/perm') data={mode:'standard'};
@@ -372,40 +373,27 @@ async function verifyCardActions(page){
     assert.equal(await page.evaluate(()=>LIB.selected.id),'site-1','迟到详情响应不能覆盖新作品');
     await page.locator('[data-lib-action="close"]').click();
     await page.evaluate(()=>openConv('one'));
-    await page.evaluate(()=>{
-      S.stream=null; S.libraryRefs=[{id:'site-1',title:'新的未发送网站',kind:'website'}];
-      $('#ta').value='新的草稿'; saveComposerState();
-      queuePending('排队的图片',[],[],[],[{id:'img-1',title:'图片',kind:'image'}]);
-      return flushPending('one');
-    });
-    assert.deepEqual(sends.at(-1).library_refs,['img-1']);
-    assert.equal(await page.evaluate(()=>S.libraryRefs[0].id),'site-1','自动发送不能覆盖新引用');
-    assert.equal(await page.locator('#ta').inputValue(),'新的草稿');
-    await page.evaluate(()=>{ queuePending('失败队列',[],[],[],[{id:'img-1'}]); return openConv('two'); });
-    failSend=true;
-    await page.evaluate(()=>flushPending('one'));
-    assert.equal(await page.evaluate(()=>S.pending.one[0].libraryRefs[0].id),'img-1','后台发送失败保留队列');
-    const sentBeforeRetry=sends.length;
-    failSend=false;
-    await page.evaluate(()=>flushPending('one'));
-    assert.equal(sends.length,sentBeforeRetry,'失败消息不自动反复重发');
-    await page.evaluate(()=>openConv('one'));
-    await page.getByRole('button',{name:'重试',exact:true}).click();
-    await page.waitForFunction(()=>!S.pending.one);
-    assert.deepEqual(sends.at(-1).library_refs,['img-1']);
-    assert.equal(await page.evaluate(()=>S.libraryRefs[0].id),'site-1');
     delaySendResponse=true;
     await page.evaluate(()=>{
-      queuePending('队列第一条',[],[],[],[{id:'img-1'}]);
-      queuePending('队列第二条',[],[],[],[{id:'site-1'}]);
-      window.__pendingFlush=flushPending('one');
+      handleEvent({type:'start',conv:'one'});
+      S.libraryRefs=[{id:'img-1',title:'排队的图片'}];
+      $('#ta').value='排队的消息'; window.__pendingSend=send($('#ta').value);
     });
     await sendEntered;
-    await page.evaluate(()=>flushPending('one'));
+    assert.equal(await page.locator('#ta').inputValue(),'排队的消息','服务端确认之前不清空输入框');
+    const sentCount=sends.length;
+    await page.evaluate(()=>{
+      S.libraryRefs.push({id:'site-1',title:'新的未发送网站'});
+      $('#ta').value='新的草稿'; saveComposerState();
+      handleEvent({type:'done',conv:'one',text:'上一轮结束'});
+    });
     releaseSend();
-    await page.evaluate(()=>window.__pendingFlush);
-    assert.equal(await page.evaluate(()=>!!S.pending.one),false,'done先于HTTP回执时仍继续队列');
-    assert.deepEqual(sends.at(-1).library_refs,['site-1']);
+    await page.evaluate(()=>window.__pendingSend);
+    assert.deepEqual(sends.at(-1).library_refs,['img-1']);
+    assert.equal(sends.at(-1).persist_queue,true);
+    assert.equal(sends.length,sentCount,'done 事件不能让浏览器重新发送队列内容');
+    assert.equal(await page.evaluate(()=>S.libraryRefs[0].id),'site-1','确认入队不能覆盖新引用');
+    assert.equal(await page.locator('#ta').inputValue(),'新的草稿');
     await page.evaluate(()=>openLibrary());
     await page.locator('[data-lib-action="detail"][data-id="img-1"]').click();
     await page.waitForSelector('[data-lib-action="source"]');

@@ -15,6 +15,7 @@ const noop=()=>{};
 let payload,release;
 const context=vm.createContext({S,console,setTimeout,clearTimeout,Promise,_chatAnchor:null,
   scheduleConvsRender:noop,isModelSwitching:()=>false,discardStream:()=>S.stream=null,
+  updateSendBtn:noop,refreshPending:noop,endSidebarSend:noop,renderProjSelChip:noop,
   $:selector=>selector==='#ta'?input:callView,renderThumbs:noop,autoGrow:noop,closeCmdMenu:noop,
   saveDraft:(conv,text)=>drafts[conv]=text??input.value,restoreDraft:conv=>input.value=drafts[conv]||'',
   readDraft:conv=>drafts[conv]||'',clearDraft:conv=>delete drafts[conv],ensureStream:()=>S.stream={},
@@ -38,10 +39,10 @@ const plain=value=>JSON.parse(JSON.stringify(value));
     assert.deepEqual(plain(S.composerAttachments.two.libraryRefs),[{id:'two-art'}]);
   }else{
     const pending=context.send('原草稿',null,{reuseBubble:true});
-    assert.deepEqual(plain({images:S.images,audios:S.audios,files:S.files,libraryRefs:S.libraryRefs}),
-      {images:[],audios:[],files:[],libraryRefs:[]});
-    assert.equal(input.value,'');
+    assert.deepEqual(plain({images:S.images,audios:S.audios,files:S.files,libraryRefs:S.libraryRefs}),original);
+    assert.equal(input.value,'原草稿');
     assert.deepEqual(plain(S.inflightComposer.one),{text:'原草稿',...original});
+    assert.equal(payload.persist_queue,true);
     assert.equal(payload.conv,'one');
     assert.equal(payload.agent_id,ownership.agent_id);
     assert.equal(payload.project_hash,ownership.project_hash);
@@ -49,6 +50,15 @@ const plain=value=>JSON.parse(JSON.stringify(value));
     assert.deepEqual(payload.library_refs,['art']);
     if(scenario==='background'){
       S.conv='two';S.libraryRefs=[{id:'new-art'}];input.value='第二会话草稿';
+    }
+    if(scenario==='accepted'){
+      const newFile={id:'new-file'};
+      S.files=[...S.files,newFile]; input.value='新草稿';
+      release({ok:true}); await pending;
+      assert.equal(input.value,'新草稿');
+      assert.deepEqual(plain(S.files),[newFile]);
+      assert.equal(S.sending.one,undefined);
+      return;
     }
     release({ok:false,status:400,json:async()=>({error:'拒绝'})});
     await pending;
