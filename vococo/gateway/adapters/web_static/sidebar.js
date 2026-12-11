@@ -4,11 +4,12 @@
 
 // ── 项目 Git 状态 ─────────────────────────────────────────────────────────
 // 顶栏那颗 ⎇ 按钮:仅项目会话显示;点开弹层看改动明细
-function gitDotClass(d){ return (d.dirty>0||d.unmerged>0||d.unavailable>0) ? "gdot-warn" : "gdot-ok"; }
+function gitDotClass(d){ return (d.dirty>0||d.remote_pending>0||d.main_status?.pending>0||d.unavailable>0) ? "gdot-warn" : "gdot-ok"; }
 function gitTotalsLabel(d){
   let s='<span class="gdot '+gitDotClass(d)+'"></span>⎇ '+d.repo_count+' 仓库 · '+d.dirty+' 文件';
   if(d.added||d.removed) s+=' <span class="gadd">+'+d.added+'</span> <span class="gdel">-'+d.removed+'</span>';
-  if(d.unmerged) s+=' <span class="gahb">↑'+d.unmerged+'</span>';
+  if(d.remote_pending) s+=' <span class="gahb">远端待合 '+d.remote_pending+'</span>';
+  if(d.remote_unknown) s+=' <span class="gwarn">· '+d.remote_unknown+' 个远端待查</span>';
   if(d.unavailable) s+=' <span class="gwarn">· '+d.unavailable+' 待查</span>';
   return s;
 }
@@ -16,8 +17,10 @@ function gitSingleRepoLabel(row){
   const ready=row.state==='ready';
   const branch=ready?'<span class="git-repo-branch">· '+esc(row.branch.replace(/^vococo\//, ''))+'</span>':'';
   const scope=row.scope==='shared'?'共享 · ':'';
-  const state=ready ? (row.dirty ? row.dirty+' 文件' : row.unmerged ? '' : '干净') : gitRepoState(row);
-  const commits=ready&&row.unmerged?' <span class="gahb">↑'+row.unmerged+'</span>':'';
+  const state=ready ? (row.dirty ? row.dirty+' 文件' : '干净') : gitRepoState(row);
+  const pending=row.main_status?.pending;
+  const commits=!ready ? '' : pending>0 ? ' <span class="gahb">远端待合 '+pending+'</span>'
+    : pending==null ? ' <span class="gwarn">远端待查</span>' : '';
   return '<span class="gdot '+(ready?gitDotClass(row):'gdot-warn')+'"></span><span class="git-repo-label">'+
     '<span class="git-repo-name">⎇ '+esc(row.name)+'</span>'+branch+'</span>'+
     '<span class="git-repo-state">'+scope+state+commits+'</span>';
@@ -25,7 +28,7 @@ function gitSingleRepoLabel(row){
 function gitBtnLabel(d){
   if(d.repositories) return d.repositories.length===1 ? gitSingleRepoLabel(d.repositories[0]) : gitTotalsLabel(d);
   let s='<span class="gdot '+gitDotClass(d)+'"></span>⎇ '+esc(d.branch.replace(/^vococo\//, ""));
-  if(d.unmerged) s+=' <span class="gahb">↑'+d.unmerged+'</span>';   // 未合并提交(相对 main):标题栏直接可见
+  if(d.unmerged) s+=' <span class="gahb">本地主分支之外 '+d.unmerged+'</span>';
   if(d.dirty) s+=' •'+d.dirty;
   if(d.added||d.removed){
     s+=' <span style="color:var(--ok-fg)">+'+d.added+'</span>'
@@ -55,7 +58,7 @@ function applyGitBtn(d){
   btn.classList.toggle("single-repo", !!single);
   btn.title=single ? [single.name, single.branch, gitRepoState(single),
     single.scope==='shared'?'共享目录，可能包含其他会话改动':'当前会话副本'].filter(Boolean).join(' · ')
-    : d.repositories ? '代码变化：'+d.repo_count+' 个仓库，'+d.dirty+' 个文件，'+d.unmerged+' 个未合并提交'+(d.unavailable?'，'+d.unavailable+' 个仓库未计入汇总':'')+(d.repositories.some(row=>row.scope==='shared')?'；含共享目录，可能包含其他会话改动':'') : '项目 Git 状态';
+    : d.repositories ? '代码变化：'+d.repo_count+' 个仓库，'+d.dirty+' 个文件，远端待合 '+(d.remote_pending||0)+(d.remote_unknown?'（另有 '+d.remote_unknown+' 个远端待查）':'')+(d.unavailable?'，'+d.unavailable+' 个仓库未计入汇总':'')+(d.repositories.some(row=>row.scope==='shared')?'；含共享目录，可能包含其他会话改动':'') : '项目 Git 状态';
   if(!d.repositories && (!d.is_repo||d.error)){ btn.hidden=false; btn.textContent=d.error?'⎇ 读取失败':'⎇ 非 git 仓库'; return; }
   btn.hidden=false; btn.innerHTML=gitBtnLabel(d); btn.classList.toggle("dirty", (d.dirty>0)||(d.unmerged>0)||(d.unavailable>0));
 }
@@ -123,8 +126,20 @@ function renderGitFiles(d){
 function gitRepoState(d){
   if(d.state==='uninitialized') return '未初始化';
   if(d.state!=='ready') return '读取失败';
-  if(!d.dirty&&!d.unmerged) return '无变化';
-  return d.dirty+' 文件'+(d.unmerged?' · '+d.unmerged+' 提交未合并':'');
+  const main=d.main_status;
+  const pending=main?.pending;
+  return (d.dirty?d.dirty+' 文件':'干净')+(pending>0?' · 远端待合 '+pending:pending==null?' · 远端待查':'')+
+    (main?.behind?' · 原仓落后 '+main.behind:'');
+}
+function renderGitMain(d){
+  const main=d.main_status;
+  if(!main) return '<div class="gmore">没有可用的远端主分支快照</div>';
+  const pending=main.pending==null?'未知':main.pending+' 个提交';
+  const local=main.ahead||main.behind?[main.ahead?'领先 '+main.ahead:'',main.behind?'落后 '+main.behind:''].filter(Boolean).join('、'):'已对齐';
+  const action=main.sync_command ? '<button type="button" class="git-sync-btn" data-git-sync>复制快进命令</button>' :
+    main.behind && main.sync_blocker ? '<div class="gmore">'+esc(main.sync_blocker)+'</div>' : '';
+  return '<div class="gmore">尚未进入 '+esc(main.ref)+'：'+pending+'</div>'+
+    '<div class="gmore">原仓本地 '+esc(main.branch)+'：'+local+'（按最近获取的远端版本）</div>'+action;
 }
 function renderGitRepository(d, open){
   const ready=d.state==='ready';
@@ -133,17 +148,17 @@ function renderGitRepository(d, open){
   const lines=ready&&(d.added||d.removed)?'<span class="gadd">+'+d.added+'</span> <span class="gdel">-'+d.removed+'</span>':'';
   const status=ready?'': ' gwarn';
   const detail=ready ? renderGitFiles(d) : '<div class="gempty gwarn">'+(d.state==='uninitialized'?scope+'尚未初始化，未计入汇总':'无法读取'+scope+'，未计入汇总')+'</div>';
-  const commits=ready&&d.unmerged?'<div class="gmore">'+d.unmerged+' 个提交未合并</div>':'';
-  const upstream=ready&&(d.ahead||d.behind)?'<div class="gmore">相对上游 ↑'+d.ahead+' ↓'+d.behind+'</div>':'';
+  const main=ready?renderGitMain(d):'';
+  const upstream=ready&&(d.ahead||d.behind)?'<div class="gmore">会话分支相对自身上游 ↑'+d.ahead+' ↓'+d.behind+'</div>':'';
   return '<details class="grepo" data-repo="'+esc(d.project_path)+'"'+(open?' open':'')+'><summary>'+
     '<span class="grepo-name">'+esc(d.name)+branch+'</span><span class="grepo-stat'+status+'">'+gitRepoState(d)+(lines?'<br>'+lines:'')+'</span></summary>'+
     '<div class="grepo-body"><div class="gsub">'+esc(d.project_path)+'</div>'+
-    (d.path&&d.scope!=='shared'?'<div class="gsub">会话副本：'+esc(d.path)+'</div>':'')+detail+commits+upstream+'</div></details>';
+    (d.path&&d.scope!=='shared'?'<div class="gsub">会话副本：'+esc(d.path)+'</div>':'')+detail+main+upstream+'</div></details>';
 }
 function renderGitRepositories(d, pop){
   const hadList=!!pop.querySelector('.grepos');
   const expanded=new Set(Array.from(pop.querySelectorAll('details[open]'), node=>node.dataset.repo));
-  const changed=row=>row.dirty>0||row.unmerged>0;
+  const changed=row=>row.dirty>0||row.main_status?.pending>0||row.main_status?.behind>0;
   const rows=[...d.repositories].sort((a,b)=>Number(changed(b))-Number(changed(a)));
   pop.innerHTML='<div class="gph"><span class="gbr">代码变化</span></div>'+
     (d.unavailable?'<div class="gmore gwarn">'+d.unavailable+' 个仓库未计入汇总</div>':'')+
@@ -170,6 +185,20 @@ function renderGitPop(){
 $("#convGit").onclick=e=>{ e.stopPropagation(); const p=$("#gitPop"), opening=p.hidden;
   closeHeaderPopovers(opening ? p : null);
   if(opening){ renderGitPop(); p.hidden=false; refreshGitQuiet(S.conv); } };
+$("#gitPop").addEventListener("click", async e=>{
+  const button=e.target.closest("[data-git-sync]");
+  if(!button || button.disabled) return;
+  e.stopPropagation();
+  const source=button.closest("details").dataset.repo;
+  const command=S.git?.repositories?.find(repo=>repo.project_path===source)?.main_status?.sync_command;
+  if(!command) return;
+  try{
+    await navigator.clipboard.writeText(command);
+    button.textContent="已复制，请在终端执行";
+  }catch(err){
+    prompt("复制命令后，在没有其他 Git 操作时到终端执行：", command);
+  }
+});
 document.addEventListener("click", e=>{ const b=$("#gitBox"); if(b && !b.contains(e.target)) $("#gitPop").hidden=true; });
 
 // ── 会话列表 ─────────────────────────────────────────────────────────────

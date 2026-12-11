@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 from pathlib import Path
 
 
@@ -17,7 +18,7 @@ async def run_git(cwd: str, *args: str) -> tuple[int, str, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             "git", *args, cwd=cwd,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -102,6 +103,7 @@ async def git_status(cwd: str) -> dict:
         "ahead": ahead,
         "behind": behind,
         "unmerged": unmerged,
+        "default_branch": default_branch,
         "dirty": len(files),
         "files": files[:60],  # 改动太多只回前 60 条,够看
         "added": added,
@@ -142,17 +144,96 @@ def _session_repositories(session_key: str, agent: dict | None) -> list[dict]:
     approved = (source for source, grant in session_store.repository_grants(session_key, agent["id"]).items()
                 if grant == "approved")
     turn_sources = session_store.historical_turn_repository_sources(session_key, agent["id"])
+    seen = {primary["project_path"]} if primary else set()
     for source in dict.fromkeys([*sources, *approved, *turn_sources]):
-        if primary and source == primary["project_path"]:
-            continue
         try:
+            source = str(Path(source).expanduser().resolve())
+            if source in seen:
+                continue
+            seen.add(source)
             binding = copy_for_source(agent["id"], session_key, source)
             if not binding.checkout.is_dir():
                 continue  # Agent 配置只是候选，不能用原仓状态填充会话状态。
             repositories.append({"project_path": str(binding.source), "path": str(binding.checkout)})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             repositories.append({"project_path": source, "path": None, "state": "error"})
     return repositories
+
+
+async def _remote_main_ref(cwd: str, branch: str) -> str:
+    code, upstream, _ = await run_git(cwd, "for-each-ref", "--format=%(upstream)", f"refs/heads/{branch}")
+    if code:
+        return ""
+    ref = upstream.strip() or f"refs/remotes/origin/{branch}"
+    if ref.startswith("refs/remotes/") and ref.endswith(f"/{branch}"):
+        return ref
+    return ""
+
+
+async def _main_snapshot(cwd: str, branch: str) -> dict | None:
+    ref = await _remote_main_ref(cwd, branch)
+    if not ref:
+        return None
+    code, hashes, _ = await run_git(cwd, "rev-parse", f"refs/heads/{branch}^{{commit}}", f"{ref}^{{commit}}")
+    if code or not re.fullmatch(r"[0-9a-f]{40,64}\n[0-9a-f]{40,64}\n?", hashes):
+        return None
+    local, remote = hashes.split()
+    code, counts, _ = await run_git(cwd, "rev-list", "--left-right", "--count", f"{local}...{remote}")
+    if code or not re.fullmatch(r"\d+\s+\d+", counts.strip()):
+        return None
+    ahead, behind = map(int, counts.split())
+    code, pending, _ = await run_git(cwd, "rev-list", "--count", f"{remote}..HEAD")
+    return {"branch": branch, "ref": ref.removeprefix("refs/remotes/"), "local": local, "remote": remote,
+            "ahead": ahead, "behind": behind, "pending": int(pending) if not code and pending.strip().isdigit() else None}
+
+
+async def _checkout_identity(cwd: str) -> tuple[str, Path] | None:
+    code, output, _ = await run_git(cwd, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                    "--git-common-dir", "--absolute-git-dir")
+    lines = output.splitlines()
+    if code or len(lines) != 3 or Path(lines[0]).resolve() != Path(cwd).resolve():
+        return None
+    return str(Path(lines[1]).resolve()), Path(lines[2])
+
+
+async def _sync_blocker(source: str, cwd: str, snapshot: dict) -> str:
+    if snapshot["ahead"]:
+        return "本地主分支有独立提交，不能快进"
+    if not snapshot["behind"]:
+        return "本地主分支已同步"
+    if Path(source).resolve() == Path(cwd).resolve():
+        return "原仓与会话副本未隔离"
+    original, copy = await asyncio.gather(_checkout_identity(source), _checkout_identity(cwd))
+    if not original or not copy or original[0] != copy[0]:
+        return "原仓与会话副本不属于同一个 Git 仓库"
+    code, head, _ = await run_git(source, "symbolic-ref", "--quiet", "HEAD")
+    if code or head.strip() != f"refs/heads/{snapshot['branch']}":
+        return f"原仓没有检出 {snapshot['branch']}"
+    if any((original[1] / name).exists() for name in (
+        "rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"
+    )):
+        return "原仓有未完成的 Git 操作"
+    code, status, _ = await run_git(source, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                                     "--untracked-files=all", "--ignore-submodules=none")
+    if code or status:
+        return "原仓工作区不干净或无法读取"
+    return ""
+
+
+def _sync_command(source: str, snapshot: dict) -> str:
+    # 只生成供人在终端执行的命令；Web 服务不更新工作区。
+    branch = snapshot["branch"]
+    git = shlex.join(["git", "-C", source, "-c", "core.fsmonitor=false"])
+    return (
+        '(export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=; '
+        f'[ "$({git} symbolic-ref --quiet HEAD)" = {shlex.quote(f"refs/heads/{branch}")} ] && '
+        f'[ "$({git} rev-parse --verify HEAD)" = {shlex.quote(snapshot["local"])} ] && '
+        f'repo_state=$({git} status --porcelain=v1 --untracked-files=all --ignore-submodules=none) && '
+        '[ -z "$repo_state" ] && '
+        f'{git} -c {shlex.quote(f"branch.{branch}.mergeOptions=")} '
+        f'-c submodule.recurse=false merge --ff-only --no-squash --no-autostash --no-overwrite-ignore -- '
+        f'{shlex.quote(snapshot["remote"])} || {{ printf "%s\\n" "未能快进：请检查原仓状态并刷新 Git 面板。" >&2; exit 1; }})'
+    )
 
 
 async def _repository_status(repository: dict) -> dict:
@@ -163,15 +244,24 @@ async def _repository_status(repository: dict) -> dict:
         return {**row, "state": "error"}
     info = await git_status(cwd)
     state = "error" if info.get("error") or not info.get("is_repo") else "ready"
-    return {**row, **info, "state": state}
+    branch = info.get("default_branch")
+    main = await _main_snapshot(cwd, branch) if state == "ready" and branch else None
+    if main:
+        main["sync_blocker"] = await _sync_blocker(source, cwd, main)
+        if not main["sync_blocker"]:
+            main["sync_command"] = _sync_command(source, main)
+    return {**row, **info, "state": state, "main_status": main}
 
 
 def _aggregate_repositories(repositories: list[dict], name: str) -> dict:
     ready = [row for row in repositories if row["state"] == "ready"]
     totals = {field: sum(row[field] for row in ready)
               for field in ("dirty", "added", "removed", "unmerged")}
+    snapshots = [row.get("main_status") or {} for row in ready]
+    known = [main["pending"] for main in snapshots if main.get("pending") is not None]
     return {"is_project": True, "name": name, "repositories": repositories,
-            "repo_count": len(repositories), "unavailable": len(repositories) - len(ready), **totals}
+            "repo_count": len(repositories), "unavailable": len(repositories) - len(ready),
+            "remote_pending": sum(known), "remote_unknown": len(ready) - len(known), **totals}
 
 
 async def session_repository_status(session_key: str) -> dict:
