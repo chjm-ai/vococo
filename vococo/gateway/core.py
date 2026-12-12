@@ -366,7 +366,7 @@ async def _converse(
     if codex_path and codex_native.contains_credentials(stored_user):
         stored_user = "[含疑似凭据的消息未发送]"
     free_refusal = ""
-    free_attachment_context = ""
+    free_inputs = None
     if free_path:
         if not manual_web or source_access or store_user is not None or compact or task or restart_retry_of is not None:
             free_refusal = "自研引擎仅支持普通网页会话手动发送。"
@@ -374,14 +374,14 @@ async def _converse(
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
         else:
             free_refusal = free_engine.message_error(user_text, attachments=bool(images or audios or videos))
-            if not free_refusal:
+            if not free_refusal and files:
                 try:
-                    free_attachment_context = free_engine.file_context(files)
+                    free_inputs = await free_engine.prepare_attachments(session_key, files)
                 except free_engine.ProviderError as exc:
                     free_refusal = str(exc)
         if free_engine.contains_credentials(stored_user):
             stored_user = "[含疑似凭据的消息未发送]"
-    replay_excluded = store_user is not None or compact or bool(free_refusal or free_attachment_context)
+    replay_excluded = store_user is not None or compact or bool(free_refusal or free_inputs)
     # 待发送队列自行恢复，老的轮次自动重试不能再次执行已领取过的消息。
     retry_model = model if manual_web and not (on_turn_started or free_path or agy_path or codex_path or source_access
                                                or replay_excluded or images or audios or files or videos) else None
@@ -392,7 +392,7 @@ async def _converse(
                                        restart_retry_of=restart_retry_of)
     if not turn_id:
         return None
-    if free_attachment_context:
+    if free_inputs:
         try:
             session_store.save_turn_files(turn_id, files)
         except (OSError, sqlite3.Error):
@@ -455,7 +455,7 @@ async def _converse(
             else:
                 async with aclosing(free_engine.stream_turn(
                     session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text, cwd=cwd,
-                    attachment_context=free_attachment_context,
+                    attachments=free_inputs,
                 )) as events:
                     async for ev in events:
                         await shared.observe(ev)

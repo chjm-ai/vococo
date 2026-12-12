@@ -46,10 +46,25 @@ class _SessionCodeTools(codex_tools.CodeTools):
         return roots
 
 
+def attachment_read_allowed(key: str) -> bool:
+    denied = agents.runtime_for_session(key).get("disallowed_tools") or ()
+    return not codex_tools._matches_denied(("Read", "read_file", "read_attachment"), denied)
+
+
 class Tools:
-    def __init__(self, key: str, cwd: str | None):
+    def __init__(self, key: str, cwd: str | None, attachments=None):
         self.key = key
         self.code = _SessionCodeTools(key, cwd) if cwd else None
+        self.attachments = attachments
+
+    def can_page_attachment(self) -> bool:
+        if not self.attachments or not self.attachments.deferred:
+            return False
+        return attachment_read_allowed(self.key)
+
+    def _attachment_args(self, args: dict) -> bool:
+        return (self.can_page_attachment() and set(args) == {"index", "offset"}
+                and all(type(args[k]) is int for k in args))
 
     def _skill_allowed(self) -> bool:
         denied = agents.runtime_for_session(self.key).get("disallowed_tools") or ()
@@ -57,6 +72,9 @@ class Tools:
 
     def specs(self) -> list[dict]:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
+        if self.can_page_attachment():
+            definitions.append(_spec("read_attachment", "按本轮清单编号和 UTF-8 字节偏移读取未内联的附件正文。",
+                                     {"index": {"type": "integer"}, "offset": {"type": "integer"}}))
         if not self.code:
             return definitions
         for entry in codex_tools.specs():
@@ -72,6 +90,8 @@ class Tools:
     def validate(self, name: str, args: dict) -> None:
         if name == "get_current_time" and not args:
             return
+        if name == "read_attachment" and self._attachment_args(args):
+            return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
             return
         if self.code and name in _CODE_NAMES:
@@ -82,6 +102,9 @@ class Tools:
     async def run(self, name: str, args: dict) -> tuple[bool, str]:
         if name == "get_current_time" and args == {}:
             return True, datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+        if name == "read_attachment" and self._attachment_args(args):
+            ok, text = self.attachments.read(args["index"], args["offset"])
+            return ok, _clean_result(text)
         try:
             if name == "load_skill" and self._skill_allowed():
                 return True, _clean_result(await asyncio.to_thread(self._skill, args))

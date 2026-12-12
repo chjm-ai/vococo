@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlsplit
 from aiohttp import web
 
 from ... import config, providers
-from ...core import engine_replay, free_engine, model_preferences, title
+from ...core import attachment_policy, engine_replay, free_engine, model_preferences, title
 from ...core.agent import AgentReply, FileAttachment, upstream_label
 from ...memory import session_store, workbench
 from .. import agy_trial, codex_native, codex_tools
@@ -1569,7 +1569,7 @@ class WebAdapter:
                     return web.json_response({"ok": True, "answered": True})
             message = await self._prepare_message(request, body, before_accept=check_model,
                                                   consume_uploads=not save_queue,
-                                                  free_text_files=chat_engine == free_engine.FREE,
+                                                  free_attachment_key=key if chat_engine == free_engine.FREE else None,
                                                   native_images="codex" if codex_marker else agy_trial.is_native_model(trial_model))
             if isinstance(message, web.Response):
                 return message
@@ -1610,7 +1610,7 @@ class WebAdapter:
 
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
                                native_images: bool | str = False, consume_uploads: bool = True,
-                               free_text_files: bool = False) -> Incoming | web.Response:
+                               free_attachment_key: str | None = None) -> Incoming | web.Response:
         """共用附件解析；持久队列在 SQLite 提交之后消费上传缓存。"""
         def uploaded(cache, item_id):
             return cache.pop(item_id, None) if consume_uploads else cache.get(item_id)
@@ -1699,23 +1699,35 @@ class WebAdapter:
             self._pending_audio.update(consumed_audio)
             raise
         files: list[FileAttachment] = []
+        checked_uploads = {}
         for file_id in requested_file_ids:
-            pending = self._pending_files.get(file_id) if free_text_files else uploaded(self._pending_files, file_id)
+            pending = self._pending_files.get(file_id)
             if pending is None:
                 self._pending_audio.update(consumed_audio)
                 return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
+            checked_uploads[file_id] = pending
             data, filename, media_type, _ts = pending
             files.append(FileAttachment(data=data, filename=filename, media_type=media_type))
-        if free_text_files and files:
-            from ...core import free_engine
-
+        if error := attachment_policy.file_batch_error(files):
+            self._pending_audio.update(consumed_audio)
+            return web.json_response({"error": error}, status=400)
+        if free_attachment_key and files:
             try:
-                free_engine.file_context(files)
+                await free_engine.prepare_attachments(free_attachment_key, files)
+                if before_accept is not None:
+                    await before_accept()
             except free_engine.ProviderError as exc:
+                self._pending_audio.update(consumed_audio)
                 return web.json_response({"error": str(exc)}, status=400)
-            if consume_uploads:
-                for file_id in requested_file_ids:
-                    self._pending_files.pop(file_id, None)
+            except (asyncio.CancelledError, Exception):
+                self._pending_audio.update(consumed_audio)
+                raise
+            if any(self._pending_files.get(k) is not v for k, v in checked_uploads.items()):
+                self._pending_audio.update(consumed_audio)
+                return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
+        if consume_uploads:
+            for file_id in requested_file_ids:
+                self._pending_files.pop(file_id, None)
         videos: list[VideoAttachment] = []
         for v in body.get("videos") or []:
             pending = uploaded(self._pending_videos, v.get("id") or "")
