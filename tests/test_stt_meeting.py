@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -50,6 +51,61 @@ async def test_format_meeting_no_speaker_uses_plain_text(monkeypatch):
     trans = [{"channel_id": "0", "text": "整段转写文本", "sentences": []}]
     monkeypatch.setattr(stt, "_cleanup", _noop_cleanup)
     assert await stt._format_meeting(trans) == "整段转写文本"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raw,cleaned,expected_calls", [
+    ("password=synthetic-secret", "不该到达清洗", 0),
+    ("合成测试文本", "password=synthetic-secret", 1),
+    ("合成测试原句", "合成测试校对句", 1),
+])
+async def test_short_transcript_stops_sensitive_text_and_does_not_log_content(
+    isolated, monkeypatch, capsys, raw, cleaned, expected_calls,
+):
+    monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
+    cleanup = AsyncMock(return_value=cleaned)
+    monkeypatch.setattr(stt, "_cleanup", cleanup)
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def text(self):
+            return json.dumps({"output": {"choices": [{"message": {"content": [{"text": raw}]}}]}})
+
+    class Session(Response):
+        def post(self, _url, **kwargs):
+            assert kwargs["allow_redirects"] is False
+            return Response()
+
+    monkeypatch.setattr(stt.aiohttp, "ClientSession", lambda **_: Session())
+    text, error = await stt.transcribe(b"fixture sound", "memo.wav", "audio/wav")
+    assert cleanup.await_count == expected_calls
+    if "password=" in raw + cleaned:
+        assert text is None and "凭据" in error
+    else:
+        assert text == cleaned and not error
+    log = capsys.readouterr().out
+    assert raw not in log and cleaned not in log
+
+
+@pytest.mark.anyio
+async def test_audio_credentials_stop_before_probe_or_network(isolated, monkeypatch):
+    monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
+    probe = AsyncMock()
+    monkeypatch.setattr(stt, "probe_duration", probe)
+    monkeypatch.setattr(stt.aiohttp, "ClientSession", lambda **_: pytest.fail("不应请求转写服务"))
+    result = await stt.transcribe_attachment(b"fixture sound", "credentials.wav", "audio/wav", host="fixture.invalid")
+    assert result[0] is None and "凭据" in result[1]
+    probe.assert_not_called()
+    for convert, kwargs in ((stt.transcribe, {}), (stt.transcribe_meeting, {"host": "fixture.invalid"})):
+        result = await convert(b"metadata: fixture-only", "memo.wav", "audio/wav", **kwargs)
+        assert result[0] is None and "凭据" in result[1]
 
 
 @pytest.mark.anyio
@@ -131,8 +187,9 @@ async def test_attachment_falls_back_to_meeting_when_flash_says_too_long(isolate
 
 
 @pytest.mark.anyio
-async def test_meeting_success_cleans_public_file(isolated, monkeypatch):
-    """成功路径:提交→轮询 SUCCEEDED→格式化返回,公网临时文件与本地残留都清掉。"""
+@pytest.mark.parametrize("kind", ["clean", "with_speaker", "sentence_only"])
+async def test_meeting_result_cleans_public_file_without_retrying_sensitive_text(isolated, monkeypatch, kind):
+    """转写成功或检测到凭据时，都按原有流程撤下临时文件；敏感结果不触发再次外发。"""
     import aiohttp
 
     from vococo import config
@@ -147,10 +204,10 @@ async def test_meeting_success_cleans_public_file(isolated, monkeypatch):
 
     monkeypatch.setattr(stt, "_meeting_channels", fake_channels)
 
-    async def fake_format(trans):
-        return "[说话人1] 你好"
-
-    monkeypatch.setattr(stt, "_format_meeting", fake_format)
+    cleaner = AsyncMock(side_effect=_noop_cleanup)
+    short = AsyncMock()
+    monkeypatch.setattr(stt, "_cleanup", cleaner)
+    monkeypatch.setattr(stt, "transcribe", short)
 
     class _Resp:
         status = 200
@@ -179,11 +236,11 @@ async def test_meeting_success_cleans_public_file(isolated, monkeypatch):
             # 真实结果 JSON:transcripts → sentences(带 speaker_id)
             return json.dumps({"transcripts": [{
                 "channel_id": "0",
-                "text": "你好",
-                "sentences": [
+                "text": "" if kind == "sentence_only" else "你好",
+                "sentences": ([{"text": "password=synthetic-secret"}] if kind == "sentence_only" else [
                     {"speaker_id": 0, "text": "你好"},
-                    {"speaker_id": 1, "text": "再见"},
-                ],
+                    {"speaker_id": 1, "text": "再见" if kind == "clean" else "password=synthetic-secret"},
+                ]),
             }]})
 
     class _Sess:
@@ -206,7 +263,13 @@ async def test_meeting_success_cleans_public_file(isolated, monkeypatch):
     text, err = await stt.transcribe_meeting(
         b"audio-bytes", "m.m4a", "audio/m4a", host="vococo.example.com"
     )
-    assert text == "[说话人1] 你好"
+    if kind != "clean":
+        assert text is None and "凭据" in err
+        cleaner.assert_not_called()
+    else:
+        assert text == "[说话人1] 你好\n[说话人2] 再见" and not err
+        cleaner.assert_awaited_once()
+    short.assert_not_called()
     assert list(config.PUBLISHED_DIR.iterdir()) == []  # 公网临时文件已删
     # 本地探测/转码残留清空(.meeting 空目录留着无害)
     tmp_dir = config.AUDIO_DIR / ".meeting"
