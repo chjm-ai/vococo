@@ -16,6 +16,15 @@ import aiohttp
 from aiohttp import web
 
 from .. import config
+from ..core.engine_replay import protected_attachment_text
+from ..tools.danger import known_secret_bytes
+
+_SENSITIVE_TRANSCRIPT = "转写可能含凭据，未继续交给模型。"
+
+
+class SensitiveTranscript(ValueError):
+    pass
+
 
 _DASHSCOPE_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 
@@ -50,6 +59,22 @@ async def read_audio(request: web.Request) -> tuple[bytes | None, str, str]:
     return None, "", ""
 
 
+async def _audio_contains_credentials(audio: bytes, filename: str) -> bool:
+    def check():
+        return protected_attachment_text(filename) or any(secret in audio for secret in known_secret_bytes())
+
+    return await asyncio.to_thread(check)
+
+
+async def _checked_transcript(text: str) -> str:
+    if await asyncio.to_thread(protected_attachment_text, "", text):
+        raise SensitiveTranscript(_SENSITIVE_TRANSCRIPT)
+    cleaned = await _cleanup(text)
+    if cleaned != text and await asyncio.to_thread(protected_attachment_text, "", cleaned):
+        raise SensitiveTranscript(_SENSITIVE_TRANSCRIPT)
+    return cleaned
+
+
 async def transcribe(
     audio: bytes, filename: str, ctype: str, *, timeout_sec: int = 30
 ) -> tuple[str | None, str]:
@@ -66,6 +91,8 @@ async def transcribe(
     """
     if not config.DASHSCOPE_API_KEY:
         return None, "未配置语音转写:请在 .env 设 DASHSCOPE_API_KEY"
+    if await _audio_contains_credentials(audio, filename):
+        return None, "音频文件或文件名可能含凭据，未发给转写服务。"
     mime = (ctype or "audio/wav").split(";")[0].strip() or "audio/wav"
     b64 = base64.b64encode(audio).decode("ascii")
     payload = {
@@ -84,7 +111,7 @@ async def transcribe(
     t0 = time.monotonic()
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(_DASHSCOPE_URL, json=payload, headers=headers) as resp:
+            async with sess.post(_DASHSCOPE_URL, json=payload, headers=headers, allow_redirects=False) as resp:
                 body = await resp.text()
         t1 = time.monotonic()
         if resp.status != 200:
@@ -95,15 +122,12 @@ async def transcribe(
         choices = json.loads(body).get("output", {}).get("choices") or []
         parts = choices[0]["message"]["content"] if choices else []
         text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
-        cleaned = await _cleanup(text)
+        cleaned = await _checked_transcript(text)
         t2 = time.monotonic()
-        print(
-            f"[voice/stt] size={len(audio)/1024:.1f}KB stt={t1-t0:.2f}s clean={t2-t1:.2f}s\n"
-            f"  raw:     {text!r}\n"
-            f"  cleaned: {cleaned!r}",
-            flush=True,
-        )
+        print(f"[voice/stt] size={len(audio)/1024:.1f}KB stt={t1-t0:.2f}s clean={t2-t1:.2f}s", flush=True)
         return cleaned, ""
+    except SensitiveTranscript:
+        return None, _SENSITIVE_TRANSCRIPT
     except (aiohttp.ClientError, TimeoutError):
         return None, "转写服务连接失败"
     except (json.JSONDecodeError, ValueError, KeyError, IndexError):
@@ -130,7 +154,7 @@ async def _cleanup(text: str) -> str:
     timeout = aiohttp.ClientTimeout(total=15)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(url, json=payload, headers=headers) as resp:
+            async with sess.post(url, json=payload, headers=headers, allow_redirects=False) as resp:
                 body = await resp.text()
         if resp.status != 200:
             return text
@@ -238,6 +262,15 @@ async def _to_mono_wav(src: Path, dst: Path) -> bool:
     return True
 
 
+def _meeting_contains_credentials(transcripts: list[dict]) -> bool:
+    for track in transcripts:
+        text = track.get("text") or ""
+        sentences = [(sentence.get("text") or "").strip() for sentence in track.get("sentences") or []]
+        if any(protected_attachment_text("", value) for value in (text, "\n".join(sentences), "".join(sentences))):
+            return True
+    return False
+
+
 async def _format_meeting(transcripts: list[dict]) -> str:
     """把 paraformer 结果 JSON 的 transcripts(音轨数组)聚合成 [说话人N] 分段。
 
@@ -251,7 +284,7 @@ async def _format_meeting(transcripts: list[dict]) -> str:
         if (s.get("text") or "").strip() and s.get("speaker_id") is not None
     ]
     if not spk_ids:
-        return await _cleanup((tr.get("text") or "").strip())
+        return await _checked_transcript((tr.get("text") or "").strip())
     labels = {sid: i + 1 for i, sid in enumerate(dict.fromkeys(spk_ids))}
     lines: list[str] = []
     cur_spk, cur_text = None, []
@@ -271,7 +304,7 @@ async def _format_meeting(transcripts: list[dict]) -> str:
             cur_text[-1] += text
     if cur_text and cur_spk in labels:
         lines.append(f"[说话人{labels[cur_spk]}] {''.join(cur_text)}")
-    return await _cleanup("\n".join(lines))
+    return await _checked_transcript("\n".join(lines))
 
 
 async def transcribe_meeting(
@@ -297,6 +330,8 @@ async def transcribe_meeting(
     """
     if not config.DASHSCOPE_API_KEY:
         return None, "未配置语音转写:请在 .env 设 DASHSCOPE_API_KEY"
+    if await _audio_contains_credentials(audio, filename):
+        return None, "音频文件或文件名可能含凭据，未发给转写服务。"
     _cleanup_stale_meeting_files()
     pub_file: Path | None = None
     try:
@@ -368,6 +403,9 @@ async def transcribe_meeting(
                     if resp.status != 200:
                         raise RuntimeError(f"下载转写结果返回 {resp.status}")
                     transcripts = (json.loads(body) or {}).get("transcripts") or []
+                    # 格式化可能丢弃无标签的句段或其它音轨；先检查原始结果，不能因此重新发送录音。
+                    if await asyncio.to_thread(_meeting_contains_credentials, transcripts):
+                        return None, _SENSITIVE_TRANSCRIPT
                     text = await _format_meeting(transcripts)
                     if text:
                         print(
@@ -380,8 +418,10 @@ async def transcribe_meeting(
                 if status == "FAILED":
                     raise RuntimeError("转写任务失败")
             raise TimeoutError("会议转写超时")
-    except Exception as e:  # noqa: BLE001——降级是设计内路径,任何失败都回退
-        print(f"[voice/stt] 会议转写失败({e}),降级 qwen3-asr-flash", flush=True)
+    except SensitiveTranscript:
+        return None, _SENSITIVE_TRANSCRIPT
+    except Exception as e:  # noqa: BLE001——服务异常走原有短转写兜底
+        print(f"[voice/stt] 会议转写失败({type(e).__name__}),降级 qwen3-asr-flash", flush=True)
         return await transcribe(audio, filename, ctype, timeout_sec=180)
     finally:
         if pub_file is not None:
@@ -401,6 +441,8 @@ async def transcribe_attachment(
     探测失败(无 ffmpeg/格式太怪)当短录音处理;猜错了(其实是长录音)快速通道会
     因超过 5 分钟上限报错,此时兜底改走会议转写通道重试一次,不直接把错误甩给用户
     (2026-08-25 谈判策略录音探测失败误判成短录音,直接报错没重试的真实事故)。"""
+    if protected_attachment_text(filename):
+        return None, "音频文件名可能含凭据，未发给转写服务。"
     if config.DASHSCOPE_API_KEY and audio:
         duration = await probe_duration(audio, filename)
         if duration is not None and duration >= config.MEETING_ASR_MIN_SECONDS:
