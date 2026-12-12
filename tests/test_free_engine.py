@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from aiohttp import web
+from aiohttp import FormData, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import free_engine, free_provider
+from vococo.core import free_attachments, free_engine, free_provider
 from vococo.core.agent import AgentReply, Done, FileAttachment, TextDelta, ToolFinished
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
@@ -48,6 +48,7 @@ def rig(isolated, monkeypatch):
     app = web.Application()
     app.add_routes([web.post("/chat-engine", adapter._handle_engine_switch),
                     web.post("/send", adapter._handle_send), web.post("/abort", adapter._handle_abort),
+                    web.post("/upload_file", adapter._handle_upload_file),
                     web.get("/models", adapter._handle_models)])
     return key, adapter, runner, app
 
@@ -171,6 +172,84 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
     assert turn.user == "读数量" and turn.assistant == "数量是 42"
     assert [path.read_bytes() for path in config.FILES_DIR.glob("*.csv")] == [original]
     assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monkeypatch):
+    key, adapter, runner, app = rig
+    original = b"section\n" * 4000 + b"tail-marker"
+    requests = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        requests.append(body)
+        if len(requests) == 1:
+            text = body["messages"][-1]["content"]
+            assert "large.txt" in text and "tail-marker" not in text
+            assert {item["function"]["name"] for item in body["tools"]} == {"get_current_time", "read_attachment"}
+            args = json.dumps({"index": 1, "offset": len(original) - 11})
+            call = {"index": 0, "id": "page_1", "function": {"name": "read_attachment", "arguments": args}}
+            return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+        assert body["messages"][-1]["content"].endswith("tail-marker")
+        return httpx.Response(200, content=sse(event({"content": "已读取尾段。"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        form = FormData()
+        form.add_field("file", original, filename="large.txt", content_type="text/plain")
+        uploaded = await client.post("/upload_file", data=form)
+        assert uploaded.status == 200, await uploaded.text()
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对尾段"}
+        response = await client.post("/send", json={**body, "audios": [{"id": "unavailable"}]})
+        assert response.status == 400 and "音频" in (await response.json())["error"]
+        response = await client.post("/send", json={**body, "client_request_id": "large-text", "persist_queue": True,
+                                                   "files": [{"id": (await uploaded.json())["id"]}]})
+        assert response.status == 200, await response.text()
+        incoming = await asyncio.wait_for(anext(inbox), 3)
+        await runner._dispatch(adapter, incoming)
+    assert len(requests) == 2
+    assert [p.read_bytes() for p in config.FILES_DIR.glob("*.txt")] == [original]
+    assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["sdk", "free"])
+async def test_file_batch_count_limit_is_shared_at_send_and_keeps_uploads(rig, engine):
+    key, adapter, _, app = rig
+    for n in range(33):
+        adapter._pending_files[str(n)] = (b"sample", f"part-{n}.txt", "text/plain", 0.0)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        segment = None
+        if engine == "free":
+            segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                   "text": "读附件", "files": [{"id": str(n)} for n in range(33)]})
+        assert response.status == 400 and "最多 32 个" in (await response.json())["error"]
+    assert len(adapter._pending_files) == 33
+
+
+@pytest.mark.anyio
+async def test_large_attachment_is_rejected_before_acceptance_when_read_is_disabled(rig, monkeypatch):
+    key, adapter, _, app = rig
+    adapter._pending_files["long-doc"] = (b"normal text\n" * 3000, "large.txt", "text/plain", 0.0)
+    monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda _: False)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                   "text": "读文件", "files": [{"id": "long-doc"}]})
+        assert response.status == 400 and "禁止分段读取" in (await response.json())["error"]
+    assert "long-doc" in adapter._pending_files
+
+
+def test_attachment_page_does_not_split_utf8_or_allow_other_attachment_numbers():
+    text = "a" * 3999 + "中文"
+    docs = free_attachments.Attachments("", {1: text.encode()})
+    ok, body = docs.read(1, 0)
+    assert ok and body.endswith("中") and "offset=4002" in body
+    ok, body = docs.read(1, 4002)
+    assert ok and body.endswith("文")
+    assert not docs.read(1, 4000)[0] and not docs.read(2, 0)[0]
 
 
 @pytest.mark.anyio

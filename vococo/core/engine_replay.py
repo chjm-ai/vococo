@@ -206,9 +206,19 @@ class _Attachment:
         return None
 
 
+# 大附件只做判定，不用历史回放的替换表达式扫描整份正文。
+# 从固定前缀开始匹配，避免长标识符或不完整私钥反复回扫。
+_ATTACHMENT_CREDENTIAL = re.compile(
+    r'''(?i)(?:://[^\s/@?#]+@|-----BEGIN [A-Z ]*PRIVATE KEY-----|'''
+    r'''\b(?:proxy-)?authorization["']?\s*[:=]|\b(?:bearer|basic)\s+["']?\S{8}|'''
+    r'''(?:\b(?:api[_-]?key|password|passwd|secret)|token)["']?\s*[:=]\s*["']?\S{8})'''
+)
+
+
 def protected_attachment_text(name: str, text: str = "") -> bool:
     basename = name.replace("\\", "/").rsplit("/", 1)[-1]
-    return bool(_PRIVATE_FILENAME.search(basename) or _safe_text(name) != name or _safe_text(text) != text)
+    return bool(_PRIVATE_FILENAME.search(basename) or _safe_text(name) != name
+                or _ATTACHMENT_CREDENTIAL.search(text) or redact_secrets(text, preserve_lines=True) != text)
 
 
 def _file_protected(name: str, path: Path | None) -> bool:

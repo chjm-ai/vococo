@@ -10,6 +10,8 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from .. import config
+
 TEXT_BYTES = 24_000
 TOTAL_UNITS = 40_000  # UTF-8 字节按最坏单字节 token 估计，图片另留保守余量。
 IMAGE_UNITS = 3_000
@@ -20,6 +22,15 @@ _DATA_URL = re.compile(r"data:[^,\s<>\"']*;base64,[A-Za-z0-9+/=\r\n]+", re.IGNOR
 _TOOL_EXTENSIONS = {".html", ".htm", ".xhtml", ".svg", ".pdf", ".doc", ".docx",
                     ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".gz", ".7z", ".rar"}
 _BINARY_MAGIC = (b"%PDF-", b"PK\x03\x04", b"\x7fELF", b"\xd0\xcf\x11\xe0", b"\x1f\x8b")
+
+
+def file_batch_error(files) -> str:
+    total = config.FILE_MAX_BYTES * 4
+    if len(files) > 32 or sum(len(file.data) for file in files) > total:
+        return f"普通文件每条消息最多 32 个、合计 {total // (1024 * 1024)} MiB，请拆分发送。"
+    if any(len(file.data) > config.FILE_MAX_BYTES for file in files):
+        return f"单个普通文件不能超过 {config.FILE_MAX_BYTES // (1024 * 1024)} MiB。"
+    return ""
 
 
 def text_limit(image_count: int = 0, total_units: int = TOTAL_UNITS) -> int:
