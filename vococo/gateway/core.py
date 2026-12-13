@@ -373,10 +373,10 @@ async def _converse(
         elif not free_engine.accepts_session(session_key):
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
         else:
-            free_refusal = free_engine.message_error(user_text, attachments=bool(images or audios or videos))
-            if not free_refusal and files:
+            free_refusal = free_engine.message_error(user_text, attachments=bool(images or videos))
+            if not free_refusal and (files or audios):
                 try:
-                    free_inputs = await free_engine.prepare_attachments(session_key, files)
+                    free_inputs = await free_engine.prepare_attachments(session_key, files, audios)
                 except free_engine.ProviderError as exc:
                     free_refusal = str(exc)
         if free_engine.contains_credentials(stored_user):
@@ -394,11 +394,14 @@ async def _converse(
         return None
     if free_inputs:
         try:
-            session_store.save_turn_files(turn_id, files)
-        except (OSError, sqlite3.Error):
+            if audios:
+                session_store.save_turn_media(turn_id, files, audios)
+            else:
+                session_store.save_turn_files(turn_id, files)
+        except (OSError, sqlite3.Error, ValueError):
             free_refusal = "附件原件保存失败，未发送给模型。"
     # 原件未落盘或复验未通过时，不确认已领取的附件消息，让队列保留待重试内容。
-    if on_turn_started is not None and not (free_path and files and free_refusal):
+    if on_turn_started is not None and not (free_path and (files or audios) and free_refusal):
         on_turn_started(turn_id)
     cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     from ..core import dispatch
