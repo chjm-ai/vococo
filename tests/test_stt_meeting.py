@@ -110,6 +110,14 @@ async def test_audio_credentials_stop_before_probe_or_network(isolated, monkeypa
         assert result[0] is None and "凭据" in result[1]
 
 
+def _silent_wav(seconds):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\0\0" * (8000 * seconds))
+    return buffer.getvalue()
+
+
 @pytest.mark.anyio
 async def test_private_attachment_probes_real_audio_and_never_uses_public_route(isolated, monkeypatch):
     monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
@@ -120,24 +128,84 @@ async def test_private_attachment_probes_real_audio_and_never_uses_public_route(
     monkeypatch.setattr(stt, "transcribe", short)
     monkeypatch.setattr(stt, "transcribe_meeting", public)
 
-    def wav(seconds):
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as writer:
-            writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-            writer.writeframes(b"\0\0" * (8000 * seconds))
-        return buffer.getvalue()
-
-    assert await stt.transcribe_private_attachment(wav(1), "memo.wav", "audio/wav") == ("转写完成", "")
+    monkeypatch.setattr(stt, "_PRIVATE_MAX_SECONDS", 3)
+    assert await stt.transcribe_private_attachment(_silent_wav(1), "memo.wav", "audio/wav") == ("转写完成", "")
+    memo = isolated / "memo.m4a"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                    "-t", "1", "-c:a", "aac", str(memo)], check=True)
+    assert await stt.transcribe_private_attachment(memo.read_bytes(), "memo.m4a", "audio/mp4") == ("转写完成", "")
     video = isolated / "fixture.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64",
                     "-f", "lavfi", "-i", "anullsrc", "-t", "1", "-c:v", "mpeg4", str(video)], check=True)
-    for audio, error in ((wav(3), "长录音未发送"), (b"not an audio file", "无法确认"),
-                         (video.read_bytes(), "无法确认")):
+    multi = isolated / "multiple.mka"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                    "-map", "0:a:0", "-map", "0:a:0", "-t", "1", "-c:a", "pcm_s16le", str(multi)], check=True)
+    for audio, error in ((_silent_wav(4), "超限未发送"), (b"not an audio file", "无法确认"),
+                         (video.read_bytes(), "无法确认"), (multi.read_bytes(), "无法确认")):
         text, note = await stt.transcribe_private_attachment(audio, "memo.wav", "audio/wav")
         assert text is None and error in note
-    short.assert_awaited_once()
+    assert short.await_count == 2
     public.assert_not_called()
     assert not stt.config.PUBLISHED_DIR.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["complete", "part_failed", "credential_split", "revoked"])
+async def test_private_long_audio_transcribes_real_segments_without_publishing(isolated, monkeypatch, case):
+    monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
+    monkeypatch.setattr(stt.config, "PUBLISHED_DIR", isolated / "published")
+    monkeypatch.setattr(stt.config, "ASR_FLASH_MAX_SECONDS", 2)
+    public = AsyncMock()
+    monkeypatch.setattr(stt, "transcribe_meeting", public)
+    checked, sent = [], []
+
+    async def recheck():
+        checked.append(True)
+        if case == "revoked" and len(checked) == 2:
+            raise ValueError("旧的上传请求")
+
+    async def transcribe(data, name, mime, *, timeout_sec, before_upload, cleanup, require_completion):
+        await before_upload()
+        assert mime == "audio/wav" and not cleanup and timeout_sec == 180 and require_completion
+        with wave.open(io.BytesIO(data), "rb") as stream:
+            assert stream.getframerate() == 16000 and stream.getnchannels() == 1
+            assert 0 < stream.getnframes() < 2 * stream.getframerate()
+        sent.append(name)
+        index = len(sent)
+        if case == "part_failed" and index == 2:
+            return None, "模拟转写失败"
+        if case == "credential_split":
+            return ("尾" if index == 1 else "password=synt" if index == 2 else "hetic-secret"), ""
+        return f"文字{index}", ""
+
+    monkeypatch.setattr(stt, "transcribe", transcribe)
+    if case == "revoked":
+        with pytest.raises(ValueError, match="旧的上传请求"):
+            await stt.transcribe_private_attachment(_silent_wav(3), "memo.wav", "audio/wav", before_upload=recheck)
+        assert len(sent) == 1
+    else:
+        result, error = await stt.transcribe_private_attachment(
+            _silent_wav(3), "memo.wav", "audio/wav", before_upload=recheck,
+        )
+        if case == "complete":
+            assert result == "[00:00] 文字1\n\n[00:01] 文字2\n\n[00:02] 文字3" and not error
+        elif case == "part_failed":
+            assert result is None and "未提交部分" in error and len(sent) == 2
+        else:
+            assert result is None and "凭据" in error
+    public.assert_not_called()
+    assert not stt.config.PUBLISHED_DIR.exists()
+    assert not list(stt.config.AUDIO_DIR.rglob("private-asr-*"))
+
+
+def test_long_audio_segments_require_finished_asr_response():
+    for choices in ([], [{"message": {"content": [{"text": ""}]}}],
+                    [{"finish_reason": "length", "message": {"content": [{"text": "不完整"}]}}],
+                    [{"finish_reason": "stop", "message": {"content": []}}]):
+        with pytest.raises(ValueError):
+            stt._flash_transcript(json.dumps({"output": {"choices": choices}}), require_completion=True)
+    silent = {"output": {"choices": [{"finish_reason": "stop", "message": {"content": [{"text": ""}]}}]}}
+    assert stt._flash_transcript(json.dumps(silent), require_completion=True) == ""
 
 
 @pytest.mark.anyio
