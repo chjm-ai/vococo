@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import math
 import secrets
+import tempfile
 import time
+import wave
 from contextlib import suppress
 from pathlib import Path
 
@@ -69,17 +72,32 @@ async def _audio_contains_credentials(audio: bytes, filename: str) -> bool:
     return await asyncio.to_thread(check)
 
 
-async def _checked_transcript(text: str) -> str:
+async def _checked_transcript(text: str, *, cleanup: bool = True) -> str:
     if await asyncio.to_thread(protected_attachment_text, "", text):
         raise SensitiveTranscript(_SENSITIVE_TRANSCRIPT)
+    if not cleanup:
+        return text
     cleaned = await _cleanup(text)
     if cleaned != text and await asyncio.to_thread(protected_attachment_text, "", cleaned):
         raise SensitiveTranscript(_SENSITIVE_TRANSCRIPT)
     return cleaned
 
 
+def _flash_transcript(body: str, require_completion: bool) -> str:
+    choices = json.loads(body).get("output", {}).get("choices") or []
+    parts = choices[0]["message"]["content"] if choices else []
+    if require_completion:
+        # 只有明确结束、明确返回文本字段的响应才允许空逐字稿（例如静音段）。
+        if (len(choices) != 1 or choices[0].get("finish_reason") != "stop"
+                or not isinstance(parts, list) or not parts
+                or any(not isinstance(p, dict) or not isinstance(p.get("text"), str) for p in parts)):
+            raise ValueError("incomplete ASR result")
+    return "".join(p.get("text", "") for p in parts if "text" in p).strip()
+
+
 async def transcribe(
     audio: bytes, filename: str, ctype: str, *, timeout_sec: int = 30, before_upload=None,
+    cleanup: bool = True, require_completion: bool = False,
 ) -> tuple[str | None, str]:
     """转写音频,返回 (text, error)。text 为 None 表示失败,error 是给用户看的提示。
 
@@ -125,10 +143,8 @@ async def transcribe(
             if resp.status == 400 and "too long" in body:
                 return None, "音频超过转写服务时长限制,暂不支持"
             return None, f"转写服务返回 {resp.status}"
-        choices = json.loads(body).get("output", {}).get("choices") or []
-        parts = choices[0]["message"]["content"] if choices else []
-        text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
-        cleaned = await _checked_transcript(text)
+        text = _flash_transcript(body, require_completion)
+        cleaned = await _checked_transcript(text, cleanup=cleanup)
         t2 = time.monotonic()
         print(f"[voice/stt] size={len(audio)/1024:.1f}KB stt={t1-t0:.2f}s clean={t2-t1:.2f}s", flush=True)
         return cleaned, ""
@@ -136,8 +152,8 @@ async def transcribe(
         return None, _SENSITIVE_TRANSCRIPT
     except (aiohttp.ClientError, TimeoutError):
         return None, "转写服务连接失败"
-    except (json.JSONDecodeError, ValueError, KeyError, IndexError):
-        return None, "转写返回解析失败"
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None, "转写结果缺失或未完整结束"
 
 
 async def _cleanup(text: str) -> str:
@@ -206,6 +222,81 @@ def _cleanup_stale_meeting_files() -> None:
                     pass
 
 
+_PRIVATE_MAX_SECONDS = 3600
+_PRIVATE_FORMATS = "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg,flac,amr,matroska,webm"
+
+
+_PCM_BYTES_PER_SECOND = 32000  # 16 kHz 单声道 PCM，每样本 2 字节。
+
+
+def _write_audio(source, audio: bytes):
+    source.write(audio)
+    source.seek(0)
+
+
+async def _decode_private_pcm(audio: bytes, pcm):
+    # 使用匿名文件描述符，不在可枚举目录中留下原件或切片；进程崩溃后由内核回收。
+    with tempfile.TemporaryFile() as source:
+        await anyio.to_thread.run_sync(_write_audio, source, audio)
+        await anyio.run_process([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "fd,pipe",
+            "-format_whitelist", _PRIVATE_FORMATS, "-fd", "0", "-i", "fd:",
+            "-t", str(_PRIVATE_MAX_SECONDS + 2), "-map", "0:a:0", "-map_metadata", "-1",
+            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+        ], stdin=source, stdout=pcm, stderr=asyncio.subprocess.DEVNULL)
+    size = pcm.seek(0, 2)
+    pcm.seek(0)
+    if not 0 < size <= _PRIVATE_MAX_SECONDS * _PCM_BYTES_PER_SECOND:
+        raise ValueError("invalid audio size")
+
+
+def _wav_chunk(pcm, length):
+    frames = pcm.read(length)
+    if not frames:
+        return b""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        stream.writeframes(frames)
+    return buffer.getvalue()
+
+
+def _parts_contain_credentials(parts):
+    texts = [text for _, text in parts]
+    if protected_attachment_text("", "\n".join(texts)):
+        return True
+    for start in range(len(texts)):
+        # 每个切点都可作为词边界；同时拼回跨越该边界拆开的值。
+        if protected_attachment_text("", "".join(texts[start:])):
+            return True
+    return False
+
+
+async def _transcribe_private_long(audio: bytes, before_upload) -> tuple[str | None, str]:
+    from subprocess import CalledProcessError
+
+    seconds = min(240, max(1, int(config.ASR_FLASH_MAX_SECONDS) - 1))
+    with tempfile.TemporaryFile() as pcm:
+        try:
+            await _decode_private_pcm(audio, pcm)
+        except (OSError, ValueError, CalledProcessError):
+            return None, "长录音无法在本机完整切段，未发送给转写服务。"
+        parts, index = [], 0
+        while data := await anyio.to_thread.run_sync(_wav_chunk, pcm, seconds * _PCM_BYTES_PER_SECOND):
+            text, error = await transcribe(data, f"part-{index:03d}.wav", "audio/wav", timeout_sec=180,
+                                           before_upload=before_upload, cleanup=False, require_completion=True)
+            if text is None:
+                return None, f"第 {index + 1} 段转写未完成：{error or '服务未返回文字'}。未提交部分逐字稿。"
+            if text:
+                parts.append((index * seconds, text))
+            index += 1
+        if not parts:
+            return None, "音频未识别出文字。"
+        if await asyncio.to_thread(_parts_contain_credentials, parts):
+            return None, _SENSITIVE_TRANSCRIPT
+        return "\n\n".join(f"[{sec // 60:02d}:{sec % 60:02d}] {text}" for sec, text in parts), ""
+
+
 async def transcribe_private_attachment(audio: bytes, filename: str, ctype: str, *,
                                         before_upload=None) -> tuple[str | None, str]:
     """只走现有直传 ASR，不生成公网文件或降级到会议转写。"""
@@ -218,24 +309,49 @@ async def transcribe_private_attachment(audio: bytes, filename: str, ctype: str,
     duration = await probe_duration(audio, filename, private=True)
     if duration is None:
         return None, "无法确认音频格式或时长，未发给转写服务。"
+    if duration > _PRIVATE_MAX_SECONDS:
+        return None, "自研暂只支持最长 60 分钟的单段音频，超限未发送。"
     if duration >= config.ASR_FLASH_MAX_SECONDS:
-        return None, "自研暂只支持不足 4 分半的音频，长录音未发送。"
+        try:
+            with anyio.fail_after(90):
+                return await _transcribe_private_long(audio, before_upload)
+        except TimeoutError:
+            return None, "长录音转写超时，未提交部分逐字稿；请拆分录音后再试。"
     text, error = await transcribe(audio, filename, ctype, timeout_sec=180, before_upload=before_upload)
     return (text, "") if text else (None, error or "音频未识别出文字。")
 
 
+async def _probe_private_duration(audio: bytes) -> float | None:
+    from subprocess import CalledProcessError
+
+    try:
+        with tempfile.TemporaryFile() as source, anyio.fail_after(20):
+            await anyio.to_thread.run_sync(_write_audio, source, audio)
+            result = await anyio.run_process([
+                "ffprobe", "-v", "quiet", "-print_format", "json", "-protocol_whitelist", "fd",
+                "-format_whitelist", _PRIVATE_FORMATS, "-fd", "0",
+                "-show_entries", "format=duration:stream=codec_type", "-i", "fd:",
+            ], stdin=source, stderr=asyncio.subprocess.DEVNULL)
+        info = json.loads(result.stdout)
+        if [s.get("codec_type") for s in info.get("streams", [])] != ["audio"]:
+            return None
+        duration = float(info.get("format", {}).get("duration", 0) or 0)
+        return duration if math.isfinite(duration) and duration > 0 else None
+    except (OSError, ValueError, TypeError, CalledProcessError, TimeoutError):
+        return None
+
+
 async def probe_duration(audio: bytes, filename: str, *, private: bool = False) -> float | None:
-    """ffprobe 探测音频时长(秒);ffmpeg 缺失或格式太怪返回 None(调用方当短录音处理)。"""
+    """用 ffprobe 探测音频时长；私密通道只接受单音轨，不落有名临时文件。"""
+    if private:
+        return await _probe_private_duration(audio)
     suffix = _safe_suffix(filename)
     p = _meeting_tmp_dir() / f"probe{secrets.token_hex(12)}{suffix}"
     proc = None
     try:
         await anyio.to_thread.run_sync(p.write_bytes, audio)
-        # 私密附件只探测本地媒体容器，不打开播放列表或网络协议。
-        restrictions = ["-protocol_whitelist", "file", "-format_whitelist",
-                        "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg,flac,amr,matroska,webm"] if private else []
         proc = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "quiet", "-print_format", "json", *restrictions,
+            "ffprobe", "-v", "quiet", "-print_format", "json",
             "-show_entries", "format=duration:stream=codec_type", "-i", str(p),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
@@ -243,8 +359,6 @@ async def probe_duration(audio: bytes, filename: str, *, private: bool = False) 
         if proc.returncode != 0:
             return None
         info = json.loads(out or b"{}")
-        if private and {s.get("codec_type") for s in info.get("streams", [])} != {"audio"}:
-            return None
         d = float(info.get("format", {}).get("duration", 0) or 0)
         return d if math.isfinite(d) and d > 0 else None
     except (OSError, TypeError, ValueError, TimeoutError):

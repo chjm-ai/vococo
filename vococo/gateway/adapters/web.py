@@ -1615,7 +1615,7 @@ class WebAdapter:
         file_rows = {item["id"]: self._pending_files[item["id"]] for item in body.get("files") or []}
         audio_rows = {item["id"]: self._pending_audio[item["id"]] for item in body["audios"]}
         if len(audio_rows) > 4 or sum(len(row[0]) for row in audio_rows.values()) > config.AUDIO_MAX_BYTES:
-            return web.json_response({"error": "自研每条消息最多 4 段短音频，合计不能超过音频上传上限。"}, status=400)
+            return web.json_response({"error": "自研每条消息最多 4 段音频，合计不能超过音频上传上限。"}, status=400)
         files = [FileAttachment(data, mime, name) for data, name, mime, _ in file_rows.values()]
 
         async def recheck():
