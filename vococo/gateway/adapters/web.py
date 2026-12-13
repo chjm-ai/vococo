@@ -667,6 +667,7 @@ class WebAdapter:
         # id -> (bytes, filename, media_type, transcript, 存入时刻);
         # 每次新增顺手清一遍超过 1 小时没被 /send 消费掉的(用户选了没发/半路放弃)。
         self._pending_audio: dict[str, tuple[bytes, str, str, str, float]] = {}
+        self._private_audio_lock = asyncio.Lock()
         # 通用文件附件同样只在「选择 → 发送」之间短暂保留；类型不做白名单。
         # id -> (bytes, filename, media_type, 存入时刻)
         self._pending_files: dict[str, tuple[bytes, str, str, float]] = {}
@@ -1487,8 +1488,8 @@ class WebAdapter:
                 if not free_engine.accepts_session(key) or not free_engine.model_credentials(effective):
                     return web.json_response({"error": "自研引擎在此会话或模型上不可用，请切回 Claude SDK。"}, status=400)
                 error = free_engine.message_error(text, attachments=any(
-                    body.get(k) for k in ("images", "audios", "videos", "library_refs")))
-                if command and body.get("files"):
+                    body.get(k) for k in ("images", "videos", "library_refs")))
+                if command and (body.get("files") or body.get("audios")):
                     error = "命令和附件请分开发送，本轮未发送。"
                 elif command and text.split()[0] not in ("/clear", "/reset", "/new", "/history", "/status", "/help"):
                     error = "自研引擎试用版不支持这条命令，请使用网页控件或切回 Claude SDK。"
@@ -1608,6 +1609,46 @@ class WebAdapter:
     def _upload_caches(self):
         return (("files", self._pending_files), ("audios", self._pending_audio), ("videos", self._pending_videos))
 
+    async def _prepare_free_audio(self, body: dict, key: str, before_accept, consume_uploads: bool):
+        from ...voice import stt
+
+        file_rows = {item["id"]: self._pending_files[item["id"]] for item in body.get("files") or []}
+        audio_rows = {item["id"]: self._pending_audio[item["id"]] for item in body["audios"]}
+        if len(audio_rows) > 4 or sum(len(row[0]) for row in audio_rows.values()) > config.AUDIO_MAX_BYTES:
+            return web.json_response({"error": "自研每条消息最多 4 段短音频，合计不能超过音频上传上限。"}, status=400)
+        files = [FileAttachment(data, mime, name) for data, name, mime, _ in file_rows.values()]
+
+        async def recheck():
+            if before_accept is not None:
+                await before_accept()
+            if any(cache.get(upload) is not row for cache, rows in (
+                (self._pending_audio, audio_rows), (self._pending_files, file_rows),
+            ) for upload, row in rows.items()):
+                raise free_engine.ProviderError("附件上传已失效，请重新上传后再发送。")
+
+        try:
+            if files:
+                await free_engine.prepare_attachments(key, files)
+            async with self._private_audio_lock:
+                audios = []
+                for data, name, mime, _, _ in audio_rows.values():
+                    await recheck()
+                    transcript, error = await stt.transcribe_private_attachment(data, name, mime, before_upload=recheck)
+                    if transcript is None:
+                        raise free_engine.ProviderError(error)
+                    audios.append(AudioAttachment(data, mime, name, transcript))
+                await free_engine.prepare_attachments(key, files, audios)
+                await recheck()
+                if consume_uploads:
+                    for cache, rows in ((self._pending_audio, audio_rows), (self._pending_files, file_rows)):
+                        for upload in rows:
+                            cache.pop(upload)
+        except free_engine.ProviderError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        conv = str(body.get("conv") or "main")
+        text = (body.get("text") or "").strip() or "(语音/音频，无文字说明，请解读转写内容)"
+        return Incoming(self.platform, conv, text, audios=audios, files=files)
+
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
                                native_images: bool | str = False, consume_uploads: bool = True,
                                free_attachment_key: str | None = None) -> Incoming | web.Response:
@@ -1624,6 +1665,8 @@ class WebAdapter:
                 return web.json_response({"error": "附件上传已失效，请重新上传后再发送"}, status=400)
             if len(set(ids)) != len(ids):
                 return web.json_response({"error": "附件不能重复提交"}, status=400)
+        if free_attachment_key and body.get("audios"):
+            return await self._prepare_free_audio(body, free_attachment_key, before_accept, consume_uploads)
         conv = str(body.get("conv") or "main")
         text = (body.get("text") or "").strip()
         images = [

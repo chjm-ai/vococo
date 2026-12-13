@@ -8,11 +8,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import secrets
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import aiohttp
+import anyio
 from aiohttp import web
 
 from .. import config
@@ -76,7 +79,7 @@ async def _checked_transcript(text: str) -> str:
 
 
 async def transcribe(
-    audio: bytes, filename: str, ctype: str, *, timeout_sec: int = 30
+    audio: bytes, filename: str, ctype: str, *, timeout_sec: int = 30, before_upload=None,
 ) -> tuple[str | None, str]:
     """转写音频,返回 (text, error)。text 为 None 表示失败,error 是给用户看的提示。
 
@@ -108,6 +111,9 @@ async def transcribe(
         "Content-Type": "application/json",
     }
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    if before_upload is not None:
+        # 异步探测和凭据扫描之后、发起网络请求之前再核验会话与上传快照。
+        await before_upload()
     t0 = time.monotonic()
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess:
@@ -200,33 +206,57 @@ def _cleanup_stale_meeting_files() -> None:
                     pass
 
 
-async def probe_duration(audio: bytes, filename: str) -> float | None:
+async def transcribe_private_attachment(audio: bytes, filename: str, ctype: str, *,
+                                        before_upload=None) -> tuple[str | None, str]:
+    """只走现有直传 ASR，不生成公网文件或降级到会议转写。"""
+    if not config.DASHSCOPE_API_KEY:
+        return None, "未配置音频转写服务。"
+    if not audio or len(audio) > config.AUDIO_MAX_BYTES:
+        return None, "音频为空或超过上传上限。"
+    if await _audio_contains_credentials(audio, filename):
+        return None, "音频文件或文件名可能含凭据，未发给转写服务。"
+    duration = await probe_duration(audio, filename, private=True)
+    if duration is None:
+        return None, "无法确认音频格式或时长，未发给转写服务。"
+    if duration >= config.ASR_FLASH_MAX_SECONDS:
+        return None, "自研暂只支持不足 4 分半的音频，长录音未发送。"
+    text, error = await transcribe(audio, filename, ctype, timeout_sec=180, before_upload=before_upload)
+    return (text, "") if text else (None, error or "音频未识别出文字。")
+
+
+async def probe_duration(audio: bytes, filename: str, *, private: bool = False) -> float | None:
     """ffprobe 探测音频时长(秒);ffmpeg 缺失或格式太怪返回 None(调用方当短录音处理)。"""
     suffix = _safe_suffix(filename)
-    p = _meeting_tmp_dir() / f"probe{secrets.token_hex(4)}{suffix}"
+    p = _meeting_tmp_dir() / f"probe{secrets.token_hex(12)}{suffix}"
+    proc = None
     try:
-        await asyncio.to_thread(p.write_bytes, audio)
+        await anyio.to_thread.run_sync(p.write_bytes, audio)
+        # 私密附件只探测本地媒体容器，不打开播放列表或网络协议。
+        restrictions = ["-protocol_whitelist", "file", "-format_whitelist",
+                        "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg,flac,amr,matroska,webm"] if private else []
         proc = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "quiet", "-print_format", "json",
-            "-show_format", "-show_streams", str(p),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            "ffprobe", "-v", "quiet", "-print_format", "json", *restrictions,
+            "-show_entries", "format=duration:stream=codec_type", "-i", str(p),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
+        out, _ = await asyncio.wait_for(proc.communicate(), 20)
         if proc.returncode != 0:
             return None
         info = json.loads(out or b"{}")
-        try:
-            d = float(info.get("format", {}).get("duration", 0) or 0)
-            return d if d > 0 else None
-        except (TypeError, ValueError):
+        if private and {s.get("codec_type") for s in info.get("streams", [])} != {"audio"}:
             return None
-    except (OSError, json.JSONDecodeError):
+        d = float(info.get("format", {}).get("duration", 0) or 0)
+        return d if math.isfinite(d) and d > 0 else None
+    except (OSError, TypeError, ValueError, TimeoutError):
         return None
     finally:
-        try:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with anyio.CancelScope(shield=True), suppress(TimeoutError):
+                await asyncio.wait_for(proc.communicate(), 2)
+        with suppress(OSError):
             p.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 async def _meeting_channels(p: Path) -> int | None:

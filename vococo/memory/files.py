@@ -18,7 +18,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .. import config
-from . import _db
+from . import _db, audio as audio_store
 
 _FILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")  # 落盘名白名单,挡路径穿越
 
@@ -34,44 +34,64 @@ def _file_ext(filename: str, media_type: str = "") -> str:
     return ext or "bin"
 
 
-def save_turn_files(turn_id: int, files: list) -> list[dict]:
-    """把该轮附件写盘,并把 {file,name,media_type} 记进 turns.files;返回写入的列表。
+def _file_entries(turn_id, files, write):
+    rows = []
+    for idx, file in enumerate(files or ()):
+        filename = str(getattr(file, "filename", "") or "").strip()
+        if not filename:
+            continue
+        media_type = str(getattr(file, "media_type", "") or "")
+        entry = {"name": filename, "media_type": media_type}
+        if data := getattr(file, "data", None):
+            path = config.FILES_DIR / f"{turn_id}_{idx}.{_file_ext(filename, media_type)}"
+            entry["file"] = write(path, data, file, "local_path")
+        rows.append(entry)
+    return rows
 
-    同时把落盘的本机绝对路径回填到附件对象的 .local_path —— 模型靠它用工具直接
-    处理原始文件(见 core/agent.py 拼 prompt 的地方)。
-    """
-    if not files:
-        return []
-    config.FILES_DIR.mkdir(parents=True, exist_ok=True)
-    entries: list[dict] = []
-    created: list[tuple[object, Path]] = []
+
+def _audio_entries(turn_id, audios, write):
+    rows = []
+    for idx, audio in enumerate(audios or ()):
+        ext = audio_store._audio_ext(audio.media_type, audio.filename)
+        stem = config.AUDIO_DIR / f"{turn_id}_{idx}"
+        raw = write(stem.with_suffix(f".{ext}"), audio.data, audio, "local_path")
+        text = write(stem.with_suffix(".transcript.txt"), audio.transcript.encode("utf-8"), audio, "transcript_path")
+        rows.append({"file": raw, "filename": audio.filename, "text": audio.transcript, "transcript_file": text})
+    return rows
+
+
+def save_turn_media(turn_id: int, files, audios=None) -> list[dict]:
+    """整批写附件并登记；失败仅回滚本批独占创建的副本。"""
+    created: list[tuple[Path, object, str]] = []
+
+    def write(path, data, owner, attr):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as output:
+            created.append((path, owner, attr))
+            output.write(data)
+        return path.name
+
     try:
-        for idx, file in enumerate(files):
-            filename = str(getattr(file, "filename", "") or "").strip()
-            if not filename:
-                continue
-            media_type = str(getattr(file, "media_type", "") or "")
-            entry = {"name": filename, "media_type": media_type}
-            if data := getattr(file, "data", None):
-                path = config.FILES_DIR / f"{turn_id}_{idx}.{_file_ext(filename, media_type)}"
-                with path.open("xb") as output:
-                    created.append((file, path))
-                    output.write(data)
-                entry["file"] = path.name
-            entries.append(entry)
-        if entries:
+        file_rows = _file_entries(turn_id, files, write)
+        audio_rows = _audio_entries(turn_id, audios, write)
+        if file_rows or audio_rows:
             with _db.conn() as c:
-                c.execute("UPDATE turns SET files=? WHERE id=?", (json.dumps(entries, ensure_ascii=False), turn_id))
-    except (OSError, sqlite3.Error):
-        # 只回滚本次独占创建的落盘副本，不碰上传缓存或既有原件。
-        for _, path in created:
+                c.execute("UPDATE turns SET files=COALESCE(?,files), audios=COALESCE(?,audios) WHERE id=?",
+                          (json.dumps(file_rows, ensure_ascii=False) if file_rows else None,
+                           json.dumps(audio_rows, ensure_ascii=False) if audio_rows else None, turn_id))
+    except (OSError, sqlite3.Error, ValueError):
+        for path, _, _ in created:
             with suppress(OSError):
                 path.unlink()
         raise
-    for file, path in created:
+    for path, owner, attr in created:
         with suppress(AttributeError):
-            file.local_path = str(path)
-    return entries
+            setattr(owner, attr, str(path))
+    return file_rows
+
+
+def save_turn_files(turn_id: int, files: list) -> list[dict]:
+    return save_turn_media(turn_id, files)
 
 
 def clone_turn_files(turn_id: int, entries: list) -> list[dict]:

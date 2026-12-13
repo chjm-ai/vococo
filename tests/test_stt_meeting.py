@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import subprocess
+import wave
 from unittest.mock import AsyncMock
 
 import pytest
@@ -106,6 +108,47 @@ async def test_audio_credentials_stop_before_probe_or_network(isolated, monkeypa
     for convert, kwargs in ((stt.transcribe, {}), (stt.transcribe_meeting, {"host": "fixture.invalid"})):
         result = await convert(b"metadata: fixture-only", "memo.wav", "audio/wav", **kwargs)
         assert result[0] is None and "凭据" in result[1]
+
+
+@pytest.mark.anyio
+async def test_private_attachment_probes_real_audio_and_never_uses_public_route(isolated, monkeypatch):
+    monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
+    monkeypatch.setattr(stt.config, "PUBLISHED_DIR", isolated / "published")
+    monkeypatch.setattr(stt.config, "ASR_FLASH_MAX_SECONDS", 2)
+    short = AsyncMock(return_value=("转写完成", ""))
+    public = AsyncMock()
+    monkeypatch.setattr(stt, "transcribe", short)
+    monkeypatch.setattr(stt, "transcribe_meeting", public)
+
+    def wav(seconds):
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as writer:
+            writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            writer.writeframes(b"\0\0" * (8000 * seconds))
+        return buffer.getvalue()
+
+    assert await stt.transcribe_private_attachment(wav(1), "memo.wav", "audio/wav") == ("转写完成", "")
+    video = isolated / "fixture.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64",
+                    "-f", "lavfi", "-i", "anullsrc", "-t", "1", "-c:v", "mpeg4", str(video)], check=True)
+    for audio, error in ((wav(3), "长录音未发送"), (b"not an audio file", "无法确认"),
+                         (video.read_bytes(), "无法确认")):
+        text, note = await stt.transcribe_private_attachment(audio, "memo.wav", "audio/wav")
+        assert text is None and error in note
+    short.assert_awaited_once()
+    public.assert_not_called()
+    assert not stt.config.PUBLISHED_DIR.exists()
+
+
+@pytest.mark.anyio
+async def test_private_transcription_rechecks_at_the_network_boundary(isolated, monkeypatch):
+    monkeypatch.setattr(stt.config, "DASHSCOPE_API_KEY", "fixture-only")
+    monkeypatch.setattr(stt, "probe_duration", AsyncMock(return_value=1.0))
+    monkeypatch.setattr(stt.aiohttp, "ClientSession", lambda **_: pytest.fail("未经最终复验不得连接"))
+    recheck = AsyncMock(side_effect=ValueError("已失效"))
+    with pytest.raises(ValueError, match="已失效"):
+        await stt.transcribe_private_attachment(b"fixture", "memo.wav", "audio/wav", before_upload=recheck)
+    recheck.assert_awaited_once()
 
 
 @pytest.mark.anyio

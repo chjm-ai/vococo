@@ -3,7 +3,7 @@ import json
 import sqlite3
 from contextlib import aclosing
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import httpx
 import pytest
@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
 from vococo.core import free_attachments, free_engine, free_provider
-from vococo.core.agent import AgentReply, Done, FileAttachment, TextDelta, ToolFinished
+from vococo.core.agent import AgentReply, AudioAttachment, Done, FileAttachment, TextDelta, ToolFinished
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
@@ -202,7 +202,7 @@ async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monk
         assert uploaded.status == 200, await uploaded.text()
         body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对尾段"}
         response = await client.post("/send", json={**body, "audios": [{"id": "unavailable"}]})
-        assert response.status == 400 and "音频" in (await response.json())["error"]
+        assert response.status == 400 and "附件上传已失效" in (await response.json())["error"]
         response = await client.post("/send", json={**body, "client_request_id": "large-text", "persist_queue": True,
                                                    "files": [{"id": (await uploaded.json())["id"]}]})
         assert response.status == 200, await response.text()
@@ -280,6 +280,76 @@ async def test_failed_attachment_save_keeps_outbox_retryable(rig, monkeypatch, e
         await adapter._pump_outbox()
         retried = await asyncio.wait_for(anext(inbox), 3)
         assert retried.files[0].data == b"data"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_private_short_audio_uses_only_transcript_and_saves_mixed_turn(rig, monkeypatch, queued):
+    key, adapter, runner, app = rig
+    raw = b"synth-audio-original"
+    adapter._pending_audio["voice"] = (raw, "memo.wav", "audio/wav", "", 0.0)
+    adapter._pending_files["text"] = (b"extra notes", "notes.txt", "text/plain", 0.0)
+    asr = AsyncMock(return_value=("已确认周五交货。", ""))
+    monkeypatch.setattr("vococo.voice.stt.transcribe_private_attachment", asr)
+    calls = []
+
+    def provider(req):
+        calls.append(req.content)
+        content = json.loads(req.content)["messages"][-1]["content"]
+        assert "已确认周五交货" in content and "extra notes" in content
+        assert raw not in req.content and "data:audio/" not in content
+        return httpx.Response(200, content=sse(event({"content": "周五交货。"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "总结录音和笔记",
+                "audios": [{"id": "voice"}], "files": [{"id": "text"}]}
+        if queued:
+            body.update(client_request_id="play", persist_queue=True)
+        result = await client.post("/send", json=body)
+        assert result.status == 200, await result.text()
+        await runner._dispatch(adapter, await asyncio.wait_for(anext(inbox), 3))
+    assert len(calls) == 1
+    asr.assert_awaited_once_with(raw, "memo.wav", "audio/wav", before_upload=ANY)
+    assert not adapter._pending_audio and not adapter._pending_files
+    assert [path.read_bytes() for path in config.AUDIO_DIR.glob("*.wav")] == [raw]
+    assert [path.read_bytes() for path in config.FILES_DIR.glob("*.txt")] == [b"extra notes"]
+    assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+async def test_private_audio_collision_during_asr_does_not_consume_replacement(rig, monkeypatch):
+    key, adapter, _, app = rig
+    adapter._pending_audio["voice"] = (b"original", "old.wav", "audio/wav", "", 0.0)
+    replacement = (b"replacement", "new.wav", "audio/wav", "", 1.0)
+
+    async def asr(*_, before_upload):
+        adapter._pending_audio["voice"] = replacement
+        await before_upload()
+        pytest.fail("已失效的上传不得继续发送给转写服务")
+
+    monkeypatch.setattr("vococo.voice.stt.transcribe_private_attachment", asr)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        result = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                   "text": "总结录音", "audios": [{"id": "voice"}]})
+        assert result.status == 400 and "上传已失效" in (await result.json())["error"]
+    assert adapter._pending_audio["voice"] is replacement and adapter._inbox.empty()
+
+
+def test_mixed_attachment_failure_rolls_back_only_new_files(rig):
+    key, *_ = rig
+    turn = session_store.start_turn(key, "读音频与文件")
+    config.AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    conflict = config.AUDIO_DIR / f"{turn}_0.transcript.txt"
+    conflict.write_text("原内容", encoding="utf-8")
+    files = [FileAttachment(b"notes", "text/plain", "notes.txt")]
+    audios = [AudioAttachment(b"audio", "audio/wav", "note.wav", "录音逐字稿")]
+    with pytest.raises(FileExistsError):
+        session_store.save_turn_media(turn, files, audios)
+    assert not list(config.FILES_DIR.glob("*.txt")) and not list(config.AUDIO_DIR.glob("*.wav"))
+    assert conflict.read_text(encoding="utf-8") == "原内容"
 
 
 def test_file_save_rolls_back_only_its_new_files(rig):

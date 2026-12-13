@@ -53,7 +53,7 @@ def contains_credentials(text: str) -> bool:
 
 def message_error(text: str, *, attachments: bool) -> str:
     if attachments:
-        return "自研引擎尚未接入图片、音频、视频或作品引用，请移除这些附件或切回 Claude SDK。"
+        return "自研引擎尚未接入图片、视频或作品引用，请移除这些附件或切回 Claude SDK。"
     if len(text) > MAX_TEXT:
         return "这段文字过长，请分段发送。"
     if contains_credentials(text):
@@ -61,8 +61,8 @@ def message_error(text: str, *, attachments: bool) -> str:
     return ""
 
 
-async def prepare_attachments(key: str, files) -> free_attachments.Attachments:
-    attachments = await free_attachments.prepare(files)
+async def prepare_attachments(key: str, files, audios=()) -> free_attachments.Attachments:
+    attachments = await free_attachments.prepare(files, audios)
     if attachments.deferred and not free_tools.attachment_read_allowed(key):
         raise ProviderError("此会话禁止分段读取附件；请改发较小的纯文本文件。")
     return attachments
