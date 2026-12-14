@@ -1378,6 +1378,7 @@ async function pickChatEngine(engine){
       S.models.chat_engine=data.chat_engine; S.models.engine_segment=data.engine_segment ?? null;
       if(S.models.engine_segment!==segment) $("#wrap").querySelectorAll(".tfregen").forEach(btn=>btn.remove());
       updateUsageMeta({...data,conv}); renderChatEngine(); renderEffortChip(); drawPending();
+      resetGitBtn(); refreshGit(S.conv);
     }
   }catch(error){
     if(permConvId(S.conv)===conv) window.alert(error.message || "引擎切换失败");

@@ -52,6 +52,15 @@ async function fetchGitStatus(conv){
 function applyGitBtn(d){
   const btn=$("#convGit"), pbtn=$("#convProjName");
   if(!d || !d.is_project){ btn.hidden=true; pbtn.hidden=true; return; }
+  if(d.isolated_git){
+    pbtn.hidden=true;
+    btn.classList.remove("single-repo", "multi-repo");
+    btn.classList.toggle("dirty", d.state!=='ready'||d.dirty>0);
+    btn.title="隔离 Git 状态，仅检查部分已追踪文件";
+    btn.textContent=d.state!=='ready'?'⎇ 状态不可用':d.dirty?'⎇ '+d.dirty+' 个已追踪文件':'⎇ 未发现已追踪改动';
+    btn.hidden=false;
+    return;
+  }
   pbtn.textContent=d.name; pbtn.hidden=!!d.repositories;
   const single=d.repositories?.length===1 ? d.repositories[0] : null;
   btn.classList.toggle("multi-repo", !!d.repositories);
@@ -168,6 +177,13 @@ function renderGitPop(){
   const d=S.git, pop=$("#gitPop");
   if(!d || !d.is_project){ pop.hidden=true; return; }
   pop.classList.toggle('multi-repo', !!d.repositories);
+  if(d.isolated_git){
+    const detail=d.state!=='ready'?'<div class="gempty gwarn">当前会话副本无法安全读取</div>'
+      :d.dirty?renderGitFiles(d):'<div class="gempty">检查范围内未发现改动</div>';
+    pop.innerHTML='<div class="gph"><span class="gbr">隔离 Git 状态</span></div>'+detail+
+      '<div class="gmore">仅检查已追踪文件，不含私密路径、未跟踪文件和子模块；原仓和远端状态未检查。</div>';
+    return;
+  }
   if(d.repositories){ renderGitRepositories(d,pop); return; }
   if(d.error){ pop.innerHTML='<div class="gempty gwarn">Git 状态读取失败</div>'; return; }
   if(!d.is_repo){ pop.innerHTML='<div class="gph"><span class="gbr">'+esc(d.name)+'</span></div>'+

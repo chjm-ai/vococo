@@ -10,11 +10,17 @@ import asyncio
 import os
 import re
 import shlex
+from contextvars import ContextVar
 from pathlib import Path
+
+# 仅 SDK 状态汇总设置；切换引擎后不再启动下一条旧 Git 命令。
+_status_current = ContextVar("git_status_current", default=None)
 
 
 async def run_git(cwd: str, *args: str) -> tuple[int, str, str]:
     """在 cwd 里跑一条 git 命令,返回 (returncode, stdout, stderr)。"""
+    if (is_current := _status_current.get()) is not None and not is_current():
+        return 125, "", "会话引擎已变化"
     try:
         proc = await asyncio.create_subprocess_exec(
             "git", *args, cwd=cwd,
@@ -139,7 +145,7 @@ def _session_repositories(session_key: str, agent: dict | None) -> list[dict]:
     repositories = [primary] if primary else []
     if not agent or not session_copy_root(agent["id"], session_key).is_dir():
         return repositories
-    sources = session_sources(agent, session_key)
+    sources = session_sources(agent, session_key, is_current=_status_current.get())
     # 面板只读：回合中的自动权限隔离不能隐藏该会话已获批的工作树，也不授予写权限。
     approved = (source for source, grant in session_store.repository_grants(session_key, agent["id"]).items()
                 if grant == "approved")
@@ -264,12 +270,52 @@ def _aggregate_repositories(repositories: list[dict], name: str) -> dict:
             "remote_pending": sum(known), "remote_unknown": len(ready) - len(known), **totals}
 
 
+async def _isolated_repository_status(key: str, is_current) -> dict:
+    from ..core import isolated_git_status
+    from ..memory import session_store
+
+    if not session_store.get_worktree(key):
+        return {"is_project": False}
+    base = {"is_project": True, "isolated_git": True}
+    try:
+        if not isolated_git_status.allowed(key):
+            return {**base, "state": "unavailable"}
+        dirty, files = await isolated_git_status.tracked_files(key, is_current=is_current)
+    except (OSError, ValueError, TimeoutError):
+        return {**base, "state": "unavailable"}
+    return {**base, "state": "ready", "dirty": dirty, "files": files}
+
+
 async def session_repository_status(session_key: str) -> dict:
     """标题栏只汇总当前会话已准备的 Git 副本。"""
-    from ..memory import agents, chats
+    from ..memory import chats, session_store
 
-    if chats.mode(session_key) == "chat":
+    engine = session_store.get_chat_engine(session_key)
+    if (chats.mode(session_key, probe_legacy_git=False) if engine == "free" else chats.mode(session_key)) == "chat":
         return {"is_project": False}
+    segment = session_store.engine_context(session_key).get("segment")
+
+    def is_current():
+        return (session_store.get_chat_engine(session_key) == engine
+                and session_store.engine_context(session_key).get("segment") == segment)
+
+    if engine == "free":
+        def free_is_current():
+            return is_current() and chats.mode(session_key, probe_legacy_git=False) != "chat"
+
+        result = await _isolated_repository_status(session_key, free_is_current)
+        return result if free_is_current() else {"is_project": False}
+    token = _status_current.set(is_current)
+    try:
+        result = await _sdk_repository_status(session_key)
+        return result if is_current() else {"is_project": False}
+    finally:
+        _status_current.reset(token)
+
+
+async def _sdk_repository_status(session_key: str) -> dict:
+    from ..memory import agents
+
     agent = agents.agent_for_session(session_key)
     repositories = await asyncio.to_thread(_session_repositories, session_key, agent)
     if not repositories:

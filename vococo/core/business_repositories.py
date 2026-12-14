@@ -42,13 +42,15 @@ def normalize_repositories(value) -> list[str]:
     return paths
 
 
-def repository_sources(agent: dict) -> list[str]:
+def repository_sources(agent: dict, *, is_current=None) -> list[str]:
     """只识别关联目录本身，不递归扫描；保留旧仓库配置的兼容读取。"""
     roots = list(agent.get("repositories", []))
     for link in agent.get("links", []):
         path = Path(link["path"]).expanduser().resolve()
         if not path.is_dir():
             continue
+        if is_current is not None and not is_current():
+            return []
         try:
             result = subprocess.run(
                 ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
@@ -61,11 +63,13 @@ def repository_sources(agent: dict) -> list[str]:
     return list(dict.fromkeys(roots))
 
 
-def session_sources(agent: dict, session_key: str) -> list[str]:
+def session_sources(agent: dict, session_key: str, *, is_current=None) -> list[str]:
     from ..memory import session_store
     from . import permissions
 
-    roots = repository_sources(agent)
+    roots = repository_sources(agent) if is_current is None else repository_sources(agent, is_current=is_current)
+    if is_current is not None and not is_current():
+        return []
     access = session_store.active_source_access(session_key)
     if access and access.get("mode") != permissions.FULL:
         turn = session_store.active_repository_turn(session_key)
