@@ -151,7 +151,7 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
         segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
         body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "读数量"}
-        for upload, hint in (("private", "凭据"), ("private-name", "凭据"), ("auth-header", "凭据"), ("pdf", "只支持")):
+        for upload, hint in (("private", "凭据"), ("private-name", "凭据"), ("auth-header", "凭据"), ("pdf", "PDF 的可见内容")):
             rejected = await client.post("/send", json={**body, "files": [{"id": upload}]})
             assert rejected.status == 400 and hint in (await rejected.json())["error"]
             assert upload in adapter._pending_files
