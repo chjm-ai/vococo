@@ -1820,6 +1820,8 @@ async def _approve(
     operation_key: str | None = None,
     receipt: ApprovalReceipt | None = None,
     lark_scoped: bool = False,
+    force_prompt: bool = False,
+    private_detail: bool = False,
 ) -> bool:
     """审批底座:有交互通道 → 弹「允许一次 / 本次会话都允许 / [永远允许] / 拒绝」并阻塞等。
 
@@ -1834,17 +1836,26 @@ async def _approve(
     每个分支的结果都记进审批记录(memory/approvals.py)。
     """
     def done(decision: str, ok: bool) -> bool:
-        _audit(tool, "escalate", reason, detail, decision)
+        _audit(tool, "escalate", reason, "[仅在本轮查看参数]" if private_detail else detail, decision)
         return ok
 
     from ..memory import session_store
 
     key = _current_session_key()
+    if private_detail:
+        from ..gateway import clarify
+
+        ctx = clarify.current()
+        if (not ctx or ctx.session_key != key or getattr(ctx.adapter, "platform", None) != "web"
+                or session_store.get_chat_engine(key) != "free"):
+            return done("private_approval_unavailable", False)
     try:
         scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
     except Exception:
         return done("remote_check_error", False)
     if scoped:
+        if private_detail:
+            return done("private_approval_unavailable", False)
         return await _approve_continuation(reason, detail, tool, operation_key, done)
     source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
     if source_decision is not None:
@@ -1855,7 +1866,7 @@ async def _approve(
     try:
         from ..core import permissions
 
-        if permissions.auto_allows(_current_session_key(), _category(reason)):
+        if not force_prompt and permissions.auto_allows(_current_session_key(), _category(reason)):
             return done("full_access", True)
     except Exception as exc:  # noqa: BLE001 —— 判定出错就走正常审批,不放宽
         print(f"[danger] 完全访问判定失败:{exc}", flush=True)
@@ -1914,7 +1925,7 @@ async def _approve(
     p = clarify.register(ctx.session_key, choices, notice=notice)
     try:
         await ctx.adapter.present_choice(
-            ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices))
+            ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices), private=private_detail)
         )
     except Exception:
         clarify.abandon(p.clarify_id)
@@ -2089,7 +2100,7 @@ async def _ask_approval(
 
 async def require_approval(
     reason: str, detail: str, *, restrict_noninteractive: bool = True, immutable_tool: str = "",
-    receipt: ApprovalReceipt | None = None,
+    receipt: ApprovalReceipt | None = None, force_prompt: bool = False, private_detail: bool = False,
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
@@ -2099,7 +2110,8 @@ async def require_approval(
     # 只有调用方能保证详情包含完整、不可变的待执行参数时，才允许补批复用。
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
-                          operation_key=operation_key, receipt=receipt,
+                          operation_key=operation_key, receipt=receipt, force_prompt=force_prompt,
+                          private_detail=private_detail,
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 

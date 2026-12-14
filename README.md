@@ -89,13 +89,15 @@ Bash 与同步子代理使用正常系统网络和命令，不再注入业务沙
 | `brain` | `agent_id`：任务桥绑定的 Agent；`origin`：MCP 的 HTTPS 来源地址 |
 | `publishing` | `share_origin`：分享地址；`kimmy`：SSH 主机、发布目录、域名和部署脚本校验契约 |
 | `preferences` | `persona`、`memory_sections`、`memory_rules`（`{dir}` 为记忆目录）、`decision_rules`、`people_folders` |
-| `mcp` | `task_keywords`：工具名到关键词列表；`groups`：组名到工具名列表，`"all"` 表示所有已注册外部 MCP |
+| `mcp` | `task_keywords`：工具名到关键词列表；`groups`：组名到工具名列表，`"all"` 表示所有已注册外部 MCP；`free_read_only`：自研引擎的外部只读工具审核名单 |
 | `local_services` | `display_names`：launchd 标签到显示名；`proxy_launchd_label`：本机代理标签，不含 `gui/UID/`；未配置则不自动重启 |
 | `upwork` | `cdp_port`、`chrome_bin`、`chrome_profile`、`output_dir`、`search_queries`、`match_keywords`；路径为绝对路径，关键词列表可为空 |
 | `xhs_health` | `crawl_dir`：爬虫项目绝对路径；`cron_jobs_path`：正式任务 JSON 绝对路径；`publish_job_id`：发布任务编号；`publish_log_path`：远程发布日志位置（仅用于提示，不读取或执行） |
 | `cron_job_defaults` | 按现有任务编号补入 `failure_policy`、`track_script_runs`；仅补缺失字段，不覆盖已有策略、不创建任务 |
 | `video_assets` | `library_dir`：视频素材库绝对路径；`VOCOCO_VIDEO_ASSETS_DIR` 可覆盖 |
 | `session_routing` | `env_file`：开发验收复用的认证文件绝对路径；`VOCOCO_SESSION_ENV_FILE` 可覆盖，仅在本安装没有 `.env` 时使用 |
+
+自研普通任务开放工作台项目/待办、定时状态和作品库的内部查询。外部 MCP 首批只接无状态 Streamable HTTP JSON 的只读文本工具（不接 SSE、stdio 或跳转）：服务器须在设置中注册并启用，使用现有 `set_external_mcp` 在该会话显式挂载后才会发现；不按关键词自动挂载。自研暂不执行挂载/变更工具，可在同一会话切回 Claude SDK 操作再切回自研。主人的实例配置按注册服务器名、完整 URL 和具体工具审核，例如 `mcp.free_read_only.example = {"url":"https://example.invalid/mcp","tools":{"lookup":"查询公开目录"}}`。协议里的只读标记不能替代审核；自研仅接受有限标量参数的工具，实际调用前要批准外发参数。无配置不连接外部服务器；附件轮、聊天模式、后台任务及受限续接不挂载。
 
 旧安装升级前，从**改动前的提交**提取原值，只新建权限为 `0600` 的文件，不覆盖、不联网：
 

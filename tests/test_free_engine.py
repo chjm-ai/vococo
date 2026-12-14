@@ -509,6 +509,37 @@ def test_free_reset_rotates_segment_and_return_handoff_ignores_private_turns(rig
 
 
 @pytest.mark.anyio
+async def test_task_exposes_builtin_mcp_read_and_not_write(rig, monkeypatch):
+    from vococo.cron import scheduler
+
+    key, adapter, runner, app = rig
+    monkeypatch.setattr(chats, "mode", lambda _: "task")
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    monkeypatch.setattr(scheduler, "load_jobs", lambda: [{"id": "fixture", "name": "任务合成名", "enabled": True}])
+    seen = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        seen.append(body)
+        names = {item["function"]["name"] for item in body["tools"]}
+        assert "list_cron_jobs" in names and "add_cron_job" not in names
+        if len(seen) == 1:
+            call = {"index": 0, "id": "mcp_list", "function": {"name": "list_cron_jobs", "arguments": "{}"}}
+            return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+        assert "任务合成名" in body["messages"][-1]["content"]
+        return httpx.Response(200, content=sse(event({"content": "有一个任务。"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                    "text": "查定时任务"})
+        assert response.status == 200
+        await runner._dispatch(adapter, await asyncio.wait_for(anext(inbox), 3))
+    assert len(seen) == 2 and session_store.load_recent(key)[-1].assistant == "有一个任务。"
+
+
+@pytest.mark.anyio
 async def test_task_reads_multiple_steps_and_returns_tool_feedback(rig, monkeypatch):
     key, adapter, runner, app = rig
     monkeypatch.setattr(chats, "mode", lambda _: "task")

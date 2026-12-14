@@ -9,7 +9,7 @@ from .. import config
 from ..gateway import codex_tools, settings_store
 from ..memory import agents, session_store
 from ..tools import danger, repository_gate
-from . import business_repositories, worktree
+from . import business_repositories, free_mcp, worktree
 
 EFFECTS = {"write_file", "edit_file", "run_command"}
 _CODE_NAMES = {"list_files", "read_file", *EFFECTS}
@@ -56,6 +56,13 @@ class Tools:
         self.key = key
         self.code = _SessionCodeTools(key, cwd) if cwd else None
         self.attachments = attachments
+        self.mcp: dict[str, free_mcp.ReadTool] = {}
+        self.turn_id: int | None = None
+
+    async def enable_mcp(self, turn_id: int):
+        if not self.attachments:
+            self.mcp = await free_mcp.discover(self.key, turn_id)
+            self.turn_id = turn_id
 
     def can_page_attachment(self) -> bool:
         if not self.attachments or not self.attachments.deferred:
@@ -72,6 +79,7 @@ class Tools:
 
     def specs(self) -> list[dict]:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
+        definitions.extend(tool.spec() for tool in self.mcp.values())
         if self.can_page_attachment():
             definitions.append(_spec("read_attachment", "按本轮清单编号和 UTF-8 字节偏移读取未内联的附件正文。",
                                      {"index": {"type": "integer"}, "offset": {"type": "integer"}}))
@@ -92,6 +100,8 @@ class Tools:
             return
         if name == "read_attachment" and self._attachment_args(args):
             return
+        if name in self.mcp and self.mcp[name].valid(args):
+            return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
             return
         if self.code and name in _CODE_NAMES:
@@ -105,6 +115,9 @@ class Tools:
         if name == "read_attachment" and self._attachment_args(args):
             ok, text = self.attachments.read(args["index"], args["offset"])
             return ok, _clean_result(text)
+        if self.turn_id is not None and name in self.mcp:
+            ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
+            return ok, _clean_result(detail)
         try:
             if name == "load_skill" and self._skill_allowed():
                 return True, _clean_result(await asyncio.to_thread(self._skill, args))
