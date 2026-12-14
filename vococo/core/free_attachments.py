@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import anyio
 
-from . import attachment_policy, engine_replay
+from . import attachment_policy, document_text, engine_replay
 from .free_provider import ProviderError
 
 _PAGE_BYTES = 4000
@@ -41,10 +43,24 @@ class Attachments:
 
 
 def _decoded_entries(files, audios):
+    # 预检、转写后和执行前都可能复验；将每次文档解析墙钟限制在 6 秒。
+    deadline = time.monotonic() + 6
     for file in files:
+        if engine_replay.protected_attachment_text(file.filename):
+            raise ProviderError("附件可能含凭据，未发送。")
+        extension = Path(file.filename).suffix.lower()
+        if extension == ".pdf":
+            raise ProviderError("自研尚未支持 PDF 的可见内容读取，消息未发送。")
+        if extension in document_text.FORMATS:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise ProviderError("本轮文档解析超出时间预算，请拆分发送。")
+            text = document_text.extract(file.filename, file.data, timeout=budget)
+            yield file.filename, text, 0, "文档提取文字（不含原版式、图片和嵌入对象；表格原值未套用显示格式）"
+            continue
         text = attachment_policy.decode_text(file.data)
         if text is None:
-            raise ProviderError("自研引擎目前只支持文本文件；PDF、办公文档等请使用 Claude SDK。")
+            raise ProviderError("自研暂只支持文本、DOCX、XLSX、PPTX；其他文件请用 Claude SDK。")
         yield file.filename, text, len(file.data), "文本文件"
     for audio in audios:
         if not audio.transcript:
