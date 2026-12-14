@@ -1559,7 +1559,7 @@ class WebAdapter:
                 if (session_store.get_chosen_model(key) != selected
                         or session_store.engine_context(key).get("segment") != segment):
                     raise ModelChangedError
-                if chat_engine == free_engine.FREE and body.get("images"):
+                if chat_engine == free_engine.FREE and (body.get("images") or body.get("files")):
                     if free_engine.model_credentials(effective) != route:
                         raise ModelChangedError
 
@@ -1576,6 +1576,7 @@ class WebAdapter:
             message = await self._prepare_message(request, body, before_accept=check_model,
                                                   consume_uploads=not save_queue,
                                                   free_attachment_key=key if chat_engine == free_engine.FREE else None,
+                                                  free_pdf=chat_engine == free_engine.FREE and free_engine.supports_images(route),
                                                   native_images="codex" if codex_marker else agy_trial.is_native_model(trial_model))
             if isinstance(message, web.Response):
                 return message
@@ -1614,7 +1615,7 @@ class WebAdapter:
     def _upload_caches(self):
         return (("files", self._pending_files), ("audios", self._pending_audio), ("videos", self._pending_videos))
 
-    async def _prepare_free_media(self, body: dict, key: str, before_accept, consume_uploads: bool):
+    async def _prepare_free_media(self, body: dict, key: str, before_accept, consume_uploads: bool, free_pdf: bool):
         from ...voice import stt
 
         file_rows = {item["id"]: self._pending_files[item["id"]] for item in body.get("files") or []}
@@ -1640,7 +1641,7 @@ class WebAdapter:
 
         try:
             if files or images:
-                await free_engine.prepare_attachments(key, files, images=images)
+                await free_engine.prepare_attachments(key, files, images=images, allow_pdf=free_pdf, preflight=True)
             async with (self._private_audio_lock if audio_rows else nullcontext()):
                 audios = []
                 for data, name, mime, _, _ in audio_rows.values():
@@ -1650,7 +1651,7 @@ class WebAdapter:
                         raise free_engine.ProviderError(error)
                     audios.append(AudioAttachment(data, mime, name, transcript))
                 if audios:
-                    await free_engine.prepare_attachments(key, files, audios, images)
+                    await free_engine.prepare_attachments(key, files, audios, images, allow_pdf=free_pdf, preflight=True)
                 await recheck()
                 if consume_uploads:
                     for cache, rows in ((self._pending_audio, audio_rows), (self._pending_files, file_rows)):
@@ -1666,7 +1667,7 @@ class WebAdapter:
 
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
                                native_images: bool | str = False, consume_uploads: bool = True,
-                               free_attachment_key: str | None = None) -> Incoming | web.Response:
+                               free_attachment_key: str | None = None, free_pdf: bool = False) -> Incoming | web.Response:
         """共用附件解析；持久队列在 SQLite 提交之后消费上传缓存。"""
         def uploaded(cache, item_id):
             return cache.pop(item_id, None) if consume_uploads else cache.get(item_id)
@@ -1681,7 +1682,7 @@ class WebAdapter:
             if len(set(ids)) != len(ids):
                 return web.json_response({"error": "附件不能重复提交"}, status=400)
         if free_attachment_key and any(body.get(k) for k in ("files", "audios", "images")):
-            return await self._prepare_free_media(body, free_attachment_key, before_accept, consume_uploads)
+            return await self._prepare_free_media(body, free_attachment_key, before_accept, consume_uploads, free_pdf)
         conv = str(body.get("conv") or "main")
         text = (body.get("text") or "").strip()
         images = [

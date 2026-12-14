@@ -65,8 +65,9 @@ def supports_images(route) -> bool:
     return bool(route and route.vision)
 
 
-async def prepare_attachments(key: str, files, audios=(), images=()) -> free_attachments.Attachments:
-    attachments = await free_attachments.prepare(files, audios, images)
+async def prepare_attachments(key: str, files, audios=(), images=(), *, allow_pdf=False,
+                              preflight=False) -> free_attachments.Attachments:
+    attachments = await free_attachments.prepare(files, audios, images, allow_pdf=allow_pdf, preflight=preflight)
     if attachments.deferred and not free_tools.attachment_read_allowed(key):
         raise ProviderError("此会话禁止分段读取附件；请改发较小的纯文本文件。")
     return attachments
