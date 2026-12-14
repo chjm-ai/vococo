@@ -14,6 +14,16 @@ from vococo.memory import chats, session_store, workbench
 from vococo.tools import danger
 
 
+def test_structured_results_are_complete_and_scan_decoded_values():
+    value = {"structuredContent": {"data": ["合成文字", {"amount": 42}]}}
+    text = free_mcp._result_text(value, ())
+    assert text.startswith("结构化结果：") and '"amount": 42' in text
+    with pytest.raises(ValueError):
+        free_mcp._result_text({"structuredContent": {"value": "a" * 9000}}, ())
+    with pytest.raises(ValueError):
+        free_mcp._result_text({"structuredContent": {"items": [{"value": "合成\n凭据"}]}}, ("合成\n凭据",))
+
+
 @contextmanager
 def _turn(monkeypatch, *, mode="task", adapter=None):
     key = chats.create("general")["key"]
@@ -209,7 +219,7 @@ async def test_streamable_http_mcp_requires_explicit_selection_and_approval(isol
                 if redirected:
                     raise web.HTTPTemporaryRedirect(location="/shifted")
                 value = "X" * 150_000 if huge else secret if leak else "本机合成查询结果"
-                result = {"content": [{"type": "text", "text": value}]}
+                result = {"structuredContent": {"records": [{"value": value}]}}
             case _:
                 pytest.fail("unexpected protocol method")
         headers = {"Set-Cookie": "fixture=test-value"} if cookie else {}

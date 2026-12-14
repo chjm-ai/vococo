@@ -244,6 +244,36 @@ def approval_detail(value: dict) -> str:
     return f"{fence}json\n{payload}\n{fence}"
 
 
+def _result_text(value: dict, values: tuple[str, ...]) -> str:
+    blocks = [item["text"] for item in value.get("content", [])
+              if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)]
+    structured = value.get("structuredContent")
+    if structured is not None:
+        if not isinstance(structured, dict):
+            raise ValueError("invalid structured content")
+        wire = json.dumps(structured, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if len(wire.encode("utf-8")) > 8_000:
+            raise ValueError("structured content exceeded budget")
+        pending, decoded = [structured], []
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, str):
+                decoded.append(item)
+        if _credential_text("\n".join(decoded), values):
+            raise ValueError("structured content contains credentials")
+        blocks.append("结构化结果：\n" + wire)
+    text = "\n".join(blocks)
+    if (not text or len(text) > 32_000 or (structured is not None and len(text) > 10_000)
+            or _credential_text(text, values)):
+        raise ValueError("ineligible MCP response")
+    return text
+
+
 async def _invoke_external(key, turn_id, tool, args):
     server = tool.server
     def active():
@@ -272,13 +302,10 @@ async def _invoke_external(key, turn_id, tool, args):
             if not active() or specs.get(tool.name) != tool or not tool.valid(args):
                 return agy_tools._result("工具定义、凭据或会话状态已变化，没有调用。", error=True)
             value = await client.rpc("tools/call", {"name": tool.host_name, "arguments": args})
-    blocks = [item["text"] for item in value.get("content", [])
-              if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)]
-    if not blocks:
-        return agy_tools._result("外部工具未返回可用文字。", error=True)
-    text = "\n".join(blocks)
-    if len(text) > 32_000 or _credential_text(text, (*server.values, *_connector_values())):
-        return agy_tools._result("外部结果过长或可能含凭据，未交给模型。", error=True)
+    try:
+        text = _result_text(value, (*server.values, *_connector_values()))
+    except (ValueError, TypeError):
+        return agy_tools._result("外部结果格式无效、过长或可能含凭据，未交给模型。", error=True)
     return agy_tools._result(text, error=bool(value.get("isError")))
 
 
