@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sqlite3
@@ -18,7 +19,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .. import config
-from . import _db, audio as audio_store
+from . import _db, audio as audio_store, images as image_store
 
 _FILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")  # 落盘名白名单,挡路径穿越
 
@@ -60,7 +61,16 @@ def _audio_entries(turn_id, audios, write):
     return rows
 
 
-def save_turn_media(turn_id: int, files, audios=None) -> list[dict]:
+def _image_entries(turn_id, images, write):
+    names = []
+    for idx, image in enumerate(images or ()):
+        ext = image_store._img_ext(image.media_type)
+        path = config.IMAGES_DIR / f"{turn_id}_{idx}.{ext}"
+        names.append(write(path, base64.b64decode(image.data, validate=True), image, "local_path"))
+    return names
+
+
+def save_turn_media(turn_id: int, files, audios=None, images=None) -> list[dict]:
     """整批写附件并登记；失败仅回滚本批独占创建的副本。"""
     created: list[tuple[Path, object, str]] = []
 
@@ -74,11 +84,13 @@ def save_turn_media(turn_id: int, files, audios=None) -> list[dict]:
     try:
         file_rows = _file_entries(turn_id, files, write)
         audio_rows = _audio_entries(turn_id, audios, write)
-        if file_rows or audio_rows:
+        image_names = _image_entries(turn_id, images, write)
+        if file_rows or audio_rows or image_names:
+            encoded = tuple(json.dumps(rows, ensure_ascii=False) if rows else None
+                            for rows in (file_rows, audio_rows, image_names))
             with _db.conn() as c:
-                c.execute("UPDATE turns SET files=COALESCE(?,files), audios=COALESCE(?,audios) WHERE id=?",
-                          (json.dumps(file_rows, ensure_ascii=False) if file_rows else None,
-                           json.dumps(audio_rows, ensure_ascii=False) if audio_rows else None, turn_id))
+                c.execute("UPDATE turns SET files=COALESCE(?,files), audios=COALESCE(?,audios), "
+                          "images=COALESCE(?,images) WHERE id=?", (*encoded, turn_id))
     except (OSError, sqlite3.Error, ValueError):
         for path, _, _ in created:
             with suppress(OSError):

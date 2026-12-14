@@ -89,6 +89,15 @@ def test_invalid_image_without_path_fails_explicitly():
         policy.prepare_images([agent.ImageAttachment("invalid", "image/png")])
 
 
+def test_picture_decoder_frame_error_becomes_invalid_input(monkeypatch):
+    def broken_frame(*_, **__):
+        raise IndexError("missing frame data")
+
+    monkeypatch.setattr(policy, "_image_preview", broken_frame)
+    with pytest.raises(ValueError, match="重新上传"):
+        policy.prepare_images([image(path="")], strip_metadata=True)
+
+
 @pytest.mark.anyio
 async def test_images_and_text_share_total_budget():
     images = [image() for _ in range(policy.MAX_IMAGES)]

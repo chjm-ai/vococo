@@ -16,6 +16,7 @@ class ChatRoute:
     url: str
     api_key: str = field(repr=False)
     effort: str = "off"
+    vision: bool = False
 
     def body(self, messages: list[dict], tools: list[dict], max_tokens: int) -> dict:
         payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": True,
@@ -54,7 +55,8 @@ def resolve(selection: str) -> ChatRoute | None:
     if model == "kimi-k3.1-pro" and source == ("https", "api.moonshot.cn", "/anthropic"):
         return ChatRoute(model, "https://api.moonshot.cn/v1/chat/completions", key)
     if model.startswith("gpt-") and source == ("http", "127.0.0.1:8317", ""):
-        return ChatRoute(model, "http://127.0.0.1:8317/v1/chat/completions", key, effort="low")
+        return ChatRoute(model, "http://127.0.0.1:8317/v1/chat/completions", key, effort="low",
+                         vision=model == "gpt-6.2-sol")
     return None
 
 

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import json
 import sqlite3
 from contextlib import aclosing
@@ -9,6 +11,7 @@ import httpx
 import pytest
 from aiohttp import FormData, web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image, PngImagePlugin
 
 from vococo import config
 from vococo.core import free_attachments, free_engine, free_provider
@@ -280,6 +283,56 @@ async def test_failed_attachment_save_keeps_outbox_retryable(rig, monkeypatch, e
         await adapter._pump_outbox()
         retried = await asyncio.wait_for(anext(inbox), 3)
         assert retried.files[0].data == b"data"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_image_input_requires_verified_route_and_only_sends_clean_preview(rig, monkeypatch, queued):
+    key, adapter, runner, app = rig
+    buf = io.BytesIO()
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Description", "keep-local-only-synthetic")
+    Image.new("RGB", (48, 48), (22, 44, 220)).save(buf, format="PNG", pnginfo=info)
+    original = buf.getvalue()
+    img = {"data": base64.b64encode(original).decode(), "media_type": "image/png"}
+    adapter._pending_files["notes"] = (b"fixture note", "notes.txt", "text/plain", 0.0)
+    made = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        text, preview = body["messages"][-1]["content"]
+        assert "fixture note" in text["text"]
+        wire = base64.b64decode(preview["image_url"]["url"].split(",", 1)[1])
+        with Image.open(io.BytesIO(wire)) as im:
+            assert im.getpixel((0, 0)) == (22, 44, 220)
+            assert "Description" not in im.info
+        assert b"keep-local-only-synthetic" not in wire
+        made.append(wire)
+        return httpx.Response(200, content=sse(event({"content": "蓝色"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "描述上传图片",
+                "images": [img], "files": [{"id": "notes"}]}
+        denied = await client.post("/send", json=body)
+        assert denied.status == 400 and "未验证图片能力" in (await denied.json())["error"]
+        monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
+            model, "https://example.invalid/chat", "fixture", vision=True))
+        bmp = io.BytesIO()
+        Image.new("RGB", (16, 16), "blue").save(bmp, format="BMP")
+        for invalid in ({**img, "data": "not-base64"}, {**img, "media_type": "image/jpeg"},
+                        {**img, "data": base64.b64encode(bmp.getvalue()).decode()}):
+            malformed = await client.post("/send", json={**body, "images": [invalid]})
+            assert malformed.status == 400 and not made and "notes" in adapter._pending_files
+        if queued:
+            body.update(client_request_id="free-vision", persist_queue=True)
+        ok = await client.post("/send", json=body)
+        assert ok.status == 200, await ok.text()
+        await runner._dispatch(adapter, await asyncio.wait_for(anext(inbox), 3))
+    assert len(made) == 1 and made[0] != original
+    assert [p.read_bytes() for p in config.IMAGES_DIR.glob("*.png")] == [original]
+    assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
 
 
 @pytest.mark.anyio
