@@ -9,12 +9,13 @@ from .. import config
 from ..gateway import codex_tools, settings_store
 from ..memory import agents, session_store
 from ..tools import danger, repository_gate
-from . import business_repositories, free_mcp, free_workbench, worktree
+from . import business_repositories, free_mcp, free_workbench, isolated_git_status, worktree
 
 _CODE_EFFECTS = {"write_file", "edit_file", "run_command"}
 _WORKBENCH_WRITES = {free_workbench.CREATE, free_workbench.UPDATE}
 EFFECTS = _CODE_EFFECTS | _WORKBENCH_WRITES
 _CODE_NAMES = {"list_files", "read_file", *_CODE_EFFECTS}
+_GIT_MODES = ("status", "staged_stat", "unstaged_stat")
 _MAX_RESULT = 12_000
 
 
@@ -83,6 +84,13 @@ class Tools:
         return (self.can_page_attachment() and set(args) == {"index", "offset"}
                 and all(type(args[k]) is int for k in args))
 
+    def _git_allowed(self) -> bool:
+        return (self.turn_id is not None and free_mcp.manual_task_active(self.key, self.turn_id)
+                and isolated_git_status.allowed(self.key))
+
+    def _git_args(self, args: dict) -> bool:
+        return set(args) == {"mode"} and args["mode"] in _GIT_MODES and self._git_allowed()
+
     def _skill_allowed(self) -> bool:
         denied = agents.runtime_for_session(self.key).get("disallowed_tools") or ()
         return self.code is not None and not codex_tools._matches_denied(("Skill", "Read", "load_skill"), denied)
@@ -91,6 +99,9 @@ class Tools:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
         definitions.extend(tool.spec() for tool in self.mcp.values())
         definitions.extend(self.workbench.values())
+        if self._git_allowed():
+            definitions.append(_spec("git_status", "隔离查看本会话已登记项目工作树的已追踪状态或 diff 统计；不读原仓配置、不写入。",
+                                     {"mode": {"type": "string", "enum": list(_GIT_MODES)}}))
         if self.can_page_attachment():
             definitions.append(_spec("read_attachment", "按本轮清单编号和 UTF-8 字节偏移读取未内联的附件正文。",
                                      {"index": {"type": "integer"}, "offset": {"type": "integer"}}))
@@ -115,6 +126,8 @@ class Tools:
             return
         if name in self.workbench and free_workbench.valid(name, args):
             return
+        if name == "git_status" and self._git_args(args):
+            return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
             return
         if self.code and name in _CODE_NAMES:
@@ -132,6 +145,11 @@ class Tools:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
             return ok, _clean_result(detail)
         try:
+            if name == "git_status" and self._git_args(args):
+                result = await isolated_git_status.inspect(self.key, args["mode"], is_current=self._git_allowed)
+                if not self._git_allowed():
+                    return False, "原轮结束或工具权限已变，没有交回 Git 结果。"
+                return True, _clean_result(result)
             if self.turn_id is not None and name in self.workbench:
                 ok, detail = await free_workbench.invoke(self.key, self.turn_id, name, args)
                 return ok, _clean_result(detail)
@@ -140,7 +158,7 @@ class Tools:
             if self.code and name in _CODE_NAMES:
                 ok, detail = await self.code.run(name, args)
                 return ok, _clean_result(detail)
-        except codex_tools.ToolDenied as exc:
+        except (codex_tools.ToolDenied, isolated_git_status.StatusError) as exc:
             return False, _clean_result(str(exc))
         except (OSError, ValueError, TimeoutError):
             return False, "工具未成功完成；如涉及写入，先检查文件现状再决定是否重试。"
