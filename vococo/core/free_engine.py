@@ -219,7 +219,7 @@ class Turn:
     async def invoke(self, tools, name: str, args: dict) -> tuple[bool, str]:
         if name not in free_tools.EFFECTS and not name.startswith("mcp__"):
             return await tools.run(name, args)
-        signature = hashlib.sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps([name, free_tools.effect_args(name, args)], sort_keys=True).encode()).hexdigest()
         if previous := self.effects.get(signature):
             return previous[0], f"同轮已收到同样的操作，未重复执行。前次结果：{previous[1]}"
         result = self.effects[signature] = await tools.run(name, args)
@@ -238,7 +238,8 @@ class Turn:
 
 async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn):
     definitions = tools.specs()
-    expanded = tools.code or tools.mcp or any(item["function"]["name"] == "read_attachment" for item in definitions)
+    expanded = (tools.code or tools.mcp or tools.workbench
+                or any(item["function"]["name"] == "read_attachment" for item in definitions))
     limit, tool_limit, output_limit = (_MAX_TASK_STEPS, _MAX_TOOLS, 4096) if expanded else (2, 1, 2048)
     names = {item["function"]["name"] for item in definitions}
     for i in range(limit):
@@ -294,6 +295,8 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
             if tools.mcp:
                 messages[0]["content"] += ("\n已开放的 MCP 工具只用于本轮需要的查询。"
                                            "外部 MCP 参数会发给相应服务器，不要夹带凭据或无关资料。")
+            if tools.workbench:
+                messages[0]["content"] += "\n人工待办只按用户要求改；工具未确认成功前不要说已写入。"
         async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10), follow_redirects=False,
                                      trust_env=False) as client:
             async for ev in _loop(client, route, messages, tools, turn):

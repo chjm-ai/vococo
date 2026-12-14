@@ -1017,9 +1017,9 @@ def _workbench_date_filter(tasks: list[dict], ref: str) -> list[dict]:
         },
     },
 )
-async def list_workbench_tasks(args: dict) -> dict:
+async def list_workbench_tasks(args: dict, *, roll_overdue: bool = True) -> dict:
     ref = (args.get("project") or "").strip()
-    tasks = workbench.list_tasks()
+    tasks = workbench.list_tasks() if roll_overdue else workbench.list_tasks(roll_overdue=False)
     if ref:
         project = _resolve_workbench_project(ref, workbench.list_projects())
         if not project:

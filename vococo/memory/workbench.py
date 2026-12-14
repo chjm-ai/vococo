@@ -236,11 +236,12 @@ def dismiss_rollover(kind: str) -> int:
     return cur.rowcount
 
 
-def list_tasks() -> list[dict]:
+def list_tasks(*, roll_overdue: bool = True) -> list[dict]:
     """全量任务(个人规模全量拉取即可;按日/周/月分组、按项目筛选交给前端)。
     不含已软删除(回收站)的任务,那份数据走 list_deleted_tasks() 单独懒加载。
     """
-    _roll_overdue_tasks()
+    if roll_overdue:
+        _roll_overdue_tasks()
     rows = _db.conn().execute(
         f"SELECT {_TASK_COLUMNS} FROM workbench_tasks WHERE deleted_at IS NULL ORDER BY sort_order ASC"
     ).fetchall()
@@ -265,10 +266,12 @@ def get_task(task_id: str) -> dict | None:
 def create_task(
     project_id: str, title: str, *, detail: str = "", status: str = "todo",
     date: str | None = None, month: str | None = None, week: str | None = None,
-    parent_id: str | None = None, assignee: str = "human",
+    parent_id: str | None = None, assignee: str = "human", expected_project_name: str | None = None,
 ) -> dict | None:
     title = title.strip()
     if not title or status not in _STATUSES:
+        return None
+    if expected_project_name is not None and (assignee != "human" or parent_id is not None or status != "todo"):
         return None
     if assignee not in _ASSIGNEES:
         assignee = "human"
@@ -278,24 +281,30 @@ def create_task(
         "SELECT COALESCE(MAX(sort_order), -1) FROM workbench_tasks WHERE project_id=?", (project_id,)
     ).fetchone()[0]
     task_id = _new_id("wt")
-    c.execute(
+    cur = c.execute(
         "INSERT INTO workbench_tasks(id, project_id, title, detail, status, date, month, week, "
         "images, sort_order, created_at, updated_at, deleted_at, completed_at, "
-        "parent_id, assignee, session_ids) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "parent_id, assignee, session_ids) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
+        "WHERE ? IS NULL OR EXISTS (SELECT 1 FROM workbench_projects WHERE id=? AND name=? AND archived=0)",
         (task_id, project_id, title, detail, status, date, month, week,
          "[]", max_order + 1, now, now, None,
          now if status in ("done", "cancelled") else None,
-         parent_id, assignee, "[]"),
+         parent_id, assignee, "[]", expected_project_name, project_id, expected_project_name),
     )
     c.commit()
-    return get_task(task_id)
+    return get_task(task_id) if cur.rowcount else None
 
 
 _UPDATABLE_FIELDS = {"title", "detail", "status", "date", "month", "week", "project", "assignee", "parentId"}
 
 
-def update_task(task_id: str, **fields) -> dict | None:
-    """部分更新;只接受白名单字段,status 校验枚举,project 映射到 project_id 列。"""
+def update_task(task_id: str, *, expected_human_task: tuple[float, str, str] | None = None,
+                **fields) -> dict | None:
+    """部分更新；自研批准后的修改用带项目名和时间戳的条件写入。"""
+    if expected_human_task is not None and (
+        set(fields) - {"title", "detail", "status", "date", "month", "week"} or fields.get("status") == "cancelled"
+    ):
+        return None
     sets, params = [], []
     for key, value in fields.items():
         if key not in _UPDATABLE_FIELDS:
@@ -321,8 +330,14 @@ def update_task(task_id: str, **fields) -> dict | None:
     sets.append("updated_at=?")
     params.append(time.time())
     params.append(task_id)
+    where = "id=?"
+    if expected_human_task is not None:
+        where += (" AND deleted_at IS NULL AND assignee='human' AND updated_at=? AND project_id=?"
+                  " AND (project_id='' OR EXISTS (SELECT 1 FROM workbench_projects p"
+                  " WHERE p.id=workbench_tasks.project_id AND p.name=? AND p.archived=0))")
+        params.extend(expected_human_task)
     c = _db.conn()
-    cur = c.execute(f"UPDATE workbench_tasks SET {', '.join(sets)} WHERE id=?", params)
+    cur = c.execute(f"UPDATE workbench_tasks SET {', '.join(sets)} WHERE {where}", params)
     c.commit()
     return get_task(task_id) if cur.rowcount else None
 

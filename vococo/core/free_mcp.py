@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ def _denied(key):
     return set(agents.runtime_for_session(key).get("disallowed_tools") or ())
 
 
-def _current(key, turn_id):
+def manual_task_active(key, turn_id):
     ctx = clarify.current()
     return bool(ctx and ctx.session_key == key and ctx.turn_id == turn_id
                 and getattr(ctx.adapter, "platform", None) == "web"
@@ -180,7 +181,7 @@ def _external_specs(server, tools, denied) -> dict[str, ReadTool]:
 
 
 async def discover(key, turn_id) -> dict[str, ReadTool]:
-    if not _current(key, turn_id):
+    if not manual_task_active(key, turn_id):
         return {}
     denied = _denied(key)
     local = agy_tools._registry() if settings_store.vococo_enabled() else {}
@@ -195,7 +196,7 @@ async def discover(key, turn_id) -> dict[str, ReadTool]:
         async with asyncio.timeout(10):
             for server in servers:
                 def active():
-                    return _current(key, turn_id) and _selected(key, server) and bool(_approved(server))
+                    return manual_task_active(key, turn_id) and _selected(key, server) and bool(_approved(server))
 
                 if not active():
                     continue
@@ -222,8 +223,10 @@ async def _invoke_local(key, turn_id, tool, args):
         return agy_tools._result("工具已关闭。", error=True)
 
     async def handler(values):
-        if not _current(key, turn_id) or agy_tools._denied(tool.host_name, _denied(key)):
+        if not manual_task_active(key, turn_id) or agy_tools._denied(tool.host_name, _denied(key)):
             return agy_tools._result("本轮已结束或工具已关闭。", error=True)
+        if tool.host_name == "list_workbench_tasks":
+            return await registered.handler(values, roll_overdue=False)
         return await registered.handler(values)
 
     bound = SimpleNamespace(input_schema=registered.input_schema, handler=handler)
@@ -232,10 +235,19 @@ async def _invoke_local(key, turn_id, tool, args):
     return await agy_tools._call(binding, {"name": tool.host_name, "arguments": args})
 
 
+def approval_detail(value: dict) -> str:
+    payload = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    # 双向控制等不可见格式字符要明示，不能让审批文字与实际参数的顺序看起来不同。
+    payload = "".join(json.dumps(ch, ensure_ascii=True)[1:-1] if unicodedata.category(ch) == "Cf" else ch
+                      for ch in payload)
+    fence = "`" * max(3, max((len(run) + 1 for run in re.findall(r"`+", payload)), default=0))
+    return f"{fence}json\n{payload}\n{fence}"
+
+
 async def _invoke_external(key, turn_id, tool, args):
     server = tool.server
     def active():
-        return (_current(key, turn_id) and _selected(key, server)
+        return (manual_task_active(key, turn_id) and _selected(key, server)
                 and not agy_tools._matches_denied((tool.name, tool.host_name), _denied(key))
                 and _approved(server).get(tool.host_name) == tool.description)
 
@@ -246,10 +258,8 @@ async def _invoke_external(key, turn_id, tool, args):
     if danger._hard_guard(tool.name, args, cwd) or danger.classify(tool.name, args, cwd=cwd)[0] != "allow":
         return agy_tools._result("宿主规则阻止了该查询。", error=True)
     url = urlsplit(server.spec["url"])
-    payload = json.dumps({"注册目标": server.name, "来源": f"{url.scheme}://{url.netloc}",
-                          "工具": tool.host_name, "完整参数": args}, ensure_ascii=False, indent=2, sort_keys=True)
-    fence = "`" * max(3, max((len(run) + 1 for run in re.findall(r"`+", payload)), default=0))
-    detail = f"{fence}json\n{payload}\n{fence}"
+    detail = approval_detail({"注册目标": server.name, "来源": f"{url.scheme}://{url.netloc}",
+                              "工具": tool.host_name, "完整参数": args})
     if not await danger.require_approval("自研向已登记 MCP 外发查询参数", detail,
                                          force_prompt=True, private_detail=True):
         return agy_tools._result("外发未批准；没有调用服务器工具。", error=True)
@@ -274,7 +284,7 @@ async def _invoke_external(key, turn_id, tool, args):
 
 async def invoke(key, turn_id, tool: ReadTool, args: dict) -> tuple[bool, str]:
     try:
-        if not _current(key, turn_id) or not tool.valid(args):
+        if not manual_task_active(key, turn_id) or not tool.valid(args):
             return False, "参数不符合工具定义、含疑似凭据，或原轮已结束。"
         result = (await _invoke_external(key, turn_id, tool, args) if tool.server
                   else await _invoke_local(key, turn_id, tool, args))
