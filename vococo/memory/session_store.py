@@ -728,6 +728,14 @@ def active_source_access(session_key: str) -> dict:
     return json.loads(row[0]) if row and row[0] and row[1] else {}
 
 
+def has_live_manual_turn(session_key: str, turn_id: int) -> bool:
+    """有活动的本轮人工请求才允许自研发出 MCP 调用。"""
+    return _conn().execute(
+        "SELECT 1 FROM turns WHERE session_key=? AND id=? AND in_progress=1 AND replay_excluded=0 "
+        "AND COALESCE(source_access,'{}')='{}'", (session_key, turn_id),
+    ).fetchone() is not None
+
+
 def active_repository_turn(session_key: str) -> tuple[tuple[int, float], list] | None:
     """只接受本机续接轮；仓库批准与可被转发的来源快照分开存。"""
     row = _conn().execute(

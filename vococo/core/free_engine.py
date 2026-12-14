@@ -217,7 +217,7 @@ class Turn:
     steps: int = 0
 
     async def invoke(self, tools, name: str, args: dict) -> tuple[bool, str]:
-        if name not in free_tools.EFFECTS:
+        if name not in free_tools.EFFECTS and not name.startswith("mcp__"):
             return await tools.run(name, args)
         signature = hashlib.sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
         if previous := self.effects.get(signature):
@@ -238,7 +238,7 @@ class Turn:
 
 async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn):
     definitions = tools.specs()
-    expanded = tools.code or any(item["function"]["name"] == "read_attachment" for item in definitions)
+    expanded = tools.code or tools.mcp or any(item["function"]["name"] == "read_attachment" for item in definitions)
     limit, tool_limit, output_limit = (_MAX_TASK_STEPS, _MAX_TOOLS, 4096) if expanded else (2, 1, 2048)
     names = {item["function"]["name"] for item in definitions}
     for i in range(limit):
@@ -289,6 +289,11 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
                 raise ProviderError("当前自研模型未验证图片能力，图片未发送。")
             messages[-1]["content"] = [{"type": "text", "text": text}, *attachments.image_blocks()]
         tools = free_tools.Tools(session_key, cwd, attachments)
+        if chats.mode(session_key) == "task":
+            await tools.enable_mcp(turn_id)
+            if tools.mcp:
+                messages[0]["content"] += ("\n已开放的 MCP 工具只用于本轮需要的查询。"
+                                           "外部 MCP 参数会发给相应服务器，不要夹带凭据或无关资料。")
         async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10), follow_redirects=False,
                                      trust_env=False) as client:
             async for ev in _loop(client, route, messages, tools, turn):

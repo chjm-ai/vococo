@@ -1032,6 +1032,8 @@ class WebAdapter:
                 "options": [[cmd, label] for cmd, label in choice.options],
             }
         )
+        if choice.private:
+            return  # 只在已登录会话内显示，不把待审批的原始数据送到系统推送。
         # 场景②「需要审批/确认」:高优先级,SW 前台也会弹,确保不漏。
         # 对应铃铛里有这条通知时:通知上带「允许一次 / 拒绝」按钮(安卓/电脑),点通知本身打开铃铛
         url, extra = None, None
