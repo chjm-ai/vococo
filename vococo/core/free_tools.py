@@ -9,10 +9,12 @@ from .. import config
 from ..gateway import codex_tools, settings_store
 from ..memory import agents, session_store
 from ..tools import danger, repository_gate
-from . import business_repositories, free_mcp, worktree
+from . import business_repositories, free_mcp, free_workbench, worktree
 
-EFFECTS = {"write_file", "edit_file", "run_command"}
-_CODE_NAMES = {"list_files", "read_file", *EFFECTS}
+_CODE_EFFECTS = {"write_file", "edit_file", "run_command"}
+_WORKBENCH_WRITES = {free_workbench.CREATE, free_workbench.UPDATE}
+EFFECTS = _CODE_EFFECTS | _WORKBENCH_WRITES
+_CODE_NAMES = {"list_files", "read_file", *_CODE_EFFECTS}
 _MAX_RESULT = 12_000
 
 
@@ -46,6 +48,12 @@ class _SessionCodeTools(codex_tools.CodeTools):
         return roots
 
 
+def effect_args(name: str, args: dict) -> dict:
+    if name not in _WORKBENCH_WRITES:
+        return args
+    return free_workbench.effect_args(name, args)
+
+
 def attachment_read_allowed(key: str) -> bool:
     denied = agents.runtime_for_session(key).get("disallowed_tools") or ()
     return not codex_tools._matches_denied(("Read", "read_file", "read_attachment"), denied)
@@ -57,11 +65,13 @@ class Tools:
         self.code = _SessionCodeTools(key, cwd) if cwd else None
         self.attachments = attachments
         self.mcp: dict[str, free_mcp.ReadTool] = {}
+        self.workbench: dict[str, dict] = {}
         self.turn_id: int | None = None
 
     async def enable_mcp(self, turn_id: int):
         if not self.attachments:
             self.mcp = await free_mcp.discover(self.key, turn_id)
+            self.workbench = {item["function"]["name"]: item for item in free_workbench.specs(self.key, turn_id)}
             self.turn_id = turn_id
 
     def can_page_attachment(self) -> bool:
@@ -80,6 +90,7 @@ class Tools:
     def specs(self) -> list[dict]:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
         definitions.extend(tool.spec() for tool in self.mcp.values())
+        definitions.extend(self.workbench.values())
         if self.can_page_attachment():
             definitions.append(_spec("read_attachment", "按本轮清单编号和 UTF-8 字节偏移读取未内联的附件正文。",
                                      {"index": {"type": "integer"}, "offset": {"type": "integer"}}))
@@ -102,6 +113,8 @@ class Tools:
             return
         if name in self.mcp and self.mcp[name].valid(args):
             return
+        if name in self.workbench and free_workbench.valid(name, args):
+            return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
             return
         if self.code and name in _CODE_NAMES:
@@ -119,6 +132,9 @@ class Tools:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
             return ok, _clean_result(detail)
         try:
+            if self.turn_id is not None and name in self.workbench:
+                ok, detail = await free_workbench.invoke(self.key, self.turn_id, name, args)
+                return ok, _clean_result(detail)
             if name == "load_skill" and self._skill_allowed():
                 return True, _clean_result(await asyncio.to_thread(self._skill, args))
             if self.code and name in _CODE_NAMES:

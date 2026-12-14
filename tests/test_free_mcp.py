@@ -7,9 +7,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from vococo.core import free_mcp
+from vococo.core import free_mcp, free_tools, free_workbench
+from vococo.core.free_engine import Turn
 from vococo.gateway import clarify, settings_store
-from vococo.memory import chats, session_store
+from vococo.memory import chats, session_store, workbench
 from vococo.tools import danger
 
 
@@ -47,6 +48,94 @@ async def test_builtin_mcp_reads_real_fixture_and_checks_permissions(isolated, m
     assert not (await free_mcp.invoke(key, turn_id, read, {}))[0]
     with _turn(monkeypatch, mode="chat") as (chat_key, chat_turn):
         assert not await free_mcp.discover(chat_key, chat_turn)
+
+
+@pytest.mark.anyio
+async def test_workbench_query_does_not_roll_overdue_tasks(isolated, monkeypatch):
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    project = workbench.create_project("普通项目")
+    task = workbench.create_task(project["id"], "历史待办", date="2020-01-01")
+    with _turn(monkeypatch) as (key, turn_id):
+        tools = await free_mcp.discover(key, turn_id)
+        result = await free_mcp.invoke(key, turn_id, tools["list_workbench_tasks"], {})
+    assert result[0] and "历史待办" in result[1]
+    assert workbench.get_task(task["id"])["date"] == "2020-01-01"
+
+
+@pytest.mark.anyio
+async def test_create_human_task_requires_approval_and_deduplicates_same_effect(isolated, monkeypatch):
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    ask = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(danger, "require_approval", ask)
+    project = workbench.create_project("合成项目")
+    create = free_workbench.CREATE
+    with _turn(monkeypatch) as (key, turn_id):
+        rejected = {"project": project["id"], "title": "人工待办", "assignee": "ai"}
+        assert not (await free_workbench.invoke(key, turn_id, create, rejected))[0]
+        ask.assert_not_awaited()
+        args = {"project": project["id"], "title": "人工待办", "date": "2030-01-09"}
+        assert not (await free_workbench.invoke(key, turn_id, create, args))[0]
+        assert not workbench.list_tasks(roll_overdue=False)
+        tools = free_tools.Tools(key, None)
+        await tools.enable_mcp(turn_id)
+        turn = Turn("deepseek-flash")
+        first = await turn.invoke(tools, create, args)
+        duplicate = await turn.invoke(tools, create, {**args, "title": " 人工待办 ", "detail": ""})
+        assert first[0] and duplicate[0] and "未重复执行" in duplicate[1]
+    task, = workbench.list_tasks(roll_overdue=False)
+    assert task["assignee"] == "human" and task["week"] == "2030-01-07"
+    assert ask.await_count == 2 and ask.await_args.kwargs["private_detail"] is True
+
+
+@pytest.mark.anyio
+async def test_update_human_task_rejects_stale_approval_and_leaves_ai_tasks_untouched(isolated, monkeypatch):
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    project = workbench.create_project("合成项目")
+    task = workbench.create_task(project["id"], "当前标题")
+    auto = workbench.create_task(project["id"], "AI 任务", assignee="ai")
+    update = free_workbench.UPDATE
+
+    async def change_while_pending(_, preview, **kwargs):
+        assert "当前标题" in preview and "改备注" in preview
+        workbench.update_task(task["id"], title="另一个窗口已改过")
+        return True
+
+    ask = AsyncMock(side_effect=change_while_pending)
+    monkeypatch.setattr(danger, "require_approval", ask)
+    with _turn(monkeypatch) as (key, turn_id):
+        args = {"task": task["id"], "detail": "初版", "reason": "改备注"}
+        assert not (await free_workbench.invoke(key, turn_id, update, {**args, "task": auto["id"]}))[0]
+        ask.assert_not_called()
+        ok, note = await free_workbench.invoke(key, turn_id, update, args)
+        assert not ok and "目标已变化" in note and workbench.get_task(task["id"])["detail"] == ""
+        ask.side_effect = None
+        ask.return_value = True
+        ok, note = await free_workbench.invoke(key, turn_id, update, {**args, "status": "done"})
+        assert ok and task["id"] in note
+    updated = workbench.get_task(task["id"])
+    assert updated["title"] == "另一个窗口已改过" and updated["status"] == "done" and updated["detail"] == "初版"
+    assert workbench.get_task(auto["id"])["assignee"] == "ai"
+
+
+@pytest.mark.anyio
+async def test_ungrouped_updates_are_version_scoped_and_clear_derived_schedule(isolated, monkeypatch):
+    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
+    ask = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", ask)
+    task = workbench.create_task("", "未分组事项", date="2030-01-09", month="2030-01", week="2030-01-07")
+    with _turn(monkeypatch) as (key, turn_id):
+        tools = free_tools.Tools(key, None)
+        await tools.enable_mcp(turn_id)
+        turn = Turn("deepseek-flash")
+        common = {"task": task["id"], "reason": "按用户确认调整"}
+        update = free_workbench.UPDATE
+        for status in ("done", "todo", "done"):
+            assert (await turn.invoke(tools, update, {**common, "status": status}))[0]
+            assert workbench.get_task(task["id"])["status"] == status
+        assert (await turn.invoke(tools, update, {**common, "date": ""}))[0]
+    current = workbench.get_task(task["id"])
+    assert current["date"] is None and current["week"] is None and current["month"] is None
+    assert ask.await_count == 4
 
 
 @pytest.mark.anyio
