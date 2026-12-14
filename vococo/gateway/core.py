@@ -374,13 +374,15 @@ async def _converse(
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
         else:
             free_refusal = free_engine.message_error(user_text, attachments=bool(videos))
-            if not free_refusal and images:
+            vision = False
+            if not free_refusal and (images or files):
                 route = free_engine.model_credentials(model or session_store.get_chosen_model(session_key) or config.MODEL)
-                if not free_engine.supports_images(route):
+                vision = free_engine.supports_images(route)
+                if images and not vision:
                     free_refusal = "当前自研模型未验证图片能力，图片未发送。"
             if not free_refusal and (files or audios or images):
                 try:
-                    free_inputs = await free_engine.prepare_attachments(session_key, files, audios, images)
+                    free_inputs = await free_engine.prepare_attachments(session_key, files, audios, images, allow_pdf=vision)
                 except free_engine.ProviderError as exc:
                     free_refusal = str(exc)
         if free_engine.contains_credentials(stored_user):
