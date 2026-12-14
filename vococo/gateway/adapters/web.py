@@ -1485,11 +1485,13 @@ class WebAdapter:
                     return web.json_response({"error": "旧审批需切回 Claude SDK 才能继续。"}, status=400)
                 if body.get("engine_segment") != segment or body.get("expected_model") != effective:
                     raise ModelChangedError
-                if not free_engine.accepts_session(key) or not free_engine.model_credentials(effective):
+                route = free_engine.model_credentials(effective)
+                if not free_engine.accepts_session(key) or not route:
                     return web.json_response({"error": "自研引擎在此会话或模型上不可用，请切回 Claude SDK。"}, status=400)
-                error = free_engine.message_error(text, attachments=any(
-                    body.get(k) for k in ("images", "videos", "library_refs")))
-                if command and (body.get("files") or body.get("audios")):
+                if body.get("images") and not free_engine.supports_images(route):
+                    return web.json_response({"error": "当前自研模型未验证图片能力；请选 GPT-6.2 Sol 或切回 Claude SDK。"}, status=400)
+                error = free_engine.message_error(text, attachments=any(body.get(k) for k in ("videos", "library_refs")))
+                if command and any(body.get(k) for k in ("files", "audios", "images")):
                     error = "命令和附件请分开发送，本轮未发送。"
                 elif command and text.split()[0] not in ("/clear", "/reset", "/new", "/history", "/status", "/help"):
                     error = "自研引擎试用版不支持这条命令，请使用网页控件或切回 Claude SDK。"
@@ -1557,6 +1559,9 @@ class WebAdapter:
                 if (session_store.get_chosen_model(key) != selected
                         or session_store.engine_context(key).get("segment") != segment):
                     raise ModelChangedError
+                if chat_engine == free_engine.FREE and body.get("images"):
+                    if free_engine.model_credentials(effective) != route:
+                        raise ModelChangedError
 
             await check_model()
             if (save_queue and chat_engine != free_engine.FREE and text
@@ -1609,11 +1614,18 @@ class WebAdapter:
     def _upload_caches(self):
         return (("files", self._pending_files), ("audios", self._pending_audio), ("videos", self._pending_videos))
 
-    async def _prepare_free_audio(self, body: dict, key: str, before_accept, consume_uploads: bool):
+    async def _prepare_free_media(self, body: dict, key: str, before_accept, consume_uploads: bool):
         from ...voice import stt
 
         file_rows = {item["id"]: self._pending_files[item["id"]] for item in body.get("files") or []}
-        audio_rows = {item["id"]: self._pending_audio[item["id"]] for item in body["audios"]}
+        audio_rows = {item["id"]: self._pending_audio[item["id"]] for item in body.get("audios") or []}
+        raw_images = body.get("images") or []
+        image_types = ("image/png", "image/jpeg", "image/webp", "image/gif")
+        if (not isinstance(raw_images, list) or len(raw_images) > attachment_policy.MAX_IMAGES
+                or any(not isinstance(item, dict) or not isinstance(item.get("data"), str) or not item["data"]
+                       or item.get("media_type", "image/jpeg") not in image_types for item in raw_images)):
+            return web.json_response({"error": "图片格式或数量不正确。"}, status=400)
+        images = [ImageAttachment(item["data"], item.get("media_type", "image/jpeg")) for item in raw_images]
         if len(audio_rows) > 4 or sum(len(row[0]) for row in audio_rows.values()) > config.AUDIO_MAX_BYTES:
             return web.json_response({"error": "自研每条消息最多 4 段音频，合计不能超过音频上传上限。"}, status=400)
         files = [FileAttachment(data, mime, name) for data, name, mime, _ in file_rows.values()]
@@ -1627,9 +1639,9 @@ class WebAdapter:
                 raise free_engine.ProviderError("附件上传已失效，请重新上传后再发送。")
 
         try:
-            if files:
-                await free_engine.prepare_attachments(key, files)
-            async with self._private_audio_lock:
+            if files or images:
+                await free_engine.prepare_attachments(key, files, images=images)
+            async with (self._private_audio_lock if audio_rows else nullcontext()):
                 audios = []
                 for data, name, mime, _, _ in audio_rows.values():
                     await recheck()
@@ -1637,7 +1649,8 @@ class WebAdapter:
                     if transcript is None:
                         raise free_engine.ProviderError(error)
                     audios.append(AudioAttachment(data, mime, name, transcript))
-                await free_engine.prepare_attachments(key, files, audios)
+                if audios:
+                    await free_engine.prepare_attachments(key, files, audios, images)
                 await recheck()
                 if consume_uploads:
                     for cache, rows in ((self._pending_audio, audio_rows), (self._pending_files, file_rows)):
@@ -1646,8 +1659,10 @@ class WebAdapter:
         except free_engine.ProviderError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         conv = str(body.get("conv") or "main")
-        text = (body.get("text") or "").strip() or "(语音/音频，无文字说明，请解读转写内容)"
-        return Incoming(self.platform, conv, text, audios=audios, files=files)
+        text = (body.get("text") or "").strip()
+        if not text:
+            text = "请解读本轮上传的附件。"
+        return Incoming(self.platform, conv, text, audios=audios, files=files, images=images)
 
     async def _prepare_message(self, request: web.Request, body: dict, *, before_accept=None,
                                native_images: bool | str = False, consume_uploads: bool = True,
@@ -1665,8 +1680,8 @@ class WebAdapter:
                 return web.json_response({"error": "附件上传已失效，请重新上传后再发送"}, status=400)
             if len(set(ids)) != len(ids):
                 return web.json_response({"error": "附件不能重复提交"}, status=400)
-        if free_attachment_key and body.get("audios"):
-            return await self._prepare_free_audio(body, free_attachment_key, before_accept, consume_uploads)
+        if free_attachment_key and any(body.get(k) for k in ("files", "audios", "images")):
+            return await self._prepare_free_media(body, free_attachment_key, before_accept, consume_uploads)
         conv = str(body.get("conv") or "main")
         text = (body.get("text") or "").strip()
         images = [
@@ -1742,32 +1757,16 @@ class WebAdapter:
             self._pending_audio.update(consumed_audio)
             raise
         files: list[FileAttachment] = []
-        checked_uploads = {}
         for file_id in requested_file_ids:
             pending = self._pending_files.get(file_id)
             if pending is None:
                 self._pending_audio.update(consumed_audio)
                 return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
-            checked_uploads[file_id] = pending
             data, filename, media_type, _ts = pending
             files.append(FileAttachment(data=data, filename=filename, media_type=media_type))
         if error := attachment_policy.file_batch_error(files):
             self._pending_audio.update(consumed_audio)
             return web.json_response({"error": error}, status=400)
-        if free_attachment_key and files:
-            try:
-                await free_engine.prepare_attachments(free_attachment_key, files)
-                if before_accept is not None:
-                    await before_accept()
-            except free_engine.ProviderError as exc:
-                self._pending_audio.update(consumed_audio)
-                return web.json_response({"error": str(exc)}, status=400)
-            except (asyncio.CancelledError, Exception):
-                self._pending_audio.update(consumed_audio)
-                raise
-            if any(self._pending_files.get(k) is not v for k, v in checked_uploads.items()):
-                self._pending_audio.update(consumed_audio)
-                return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
         if consume_uploads:
             for file_id in requested_file_ids:
                 self._pending_files.pop(file_id, None)

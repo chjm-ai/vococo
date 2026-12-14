@@ -76,16 +76,20 @@ def file_text(file, remaining: int) -> str:
     return text
 
 
-def _image_preview(image):
+def _image_preview(image, *, strip_metadata: bool = False):
     if len(image.data) > 16 * 1024 * 1024:
         raise ValueError("图片编码过大")
     raw = base64.b64decode(image.data, validate=True)
-    with Image.open(io.BytesIO(raw)) as source:
+    # 自研只打开已接入的位图解码器；不能由请求填写的 MIME 决定实际格式。
+    formats = ("PNG", "JPEG", "WEBP", "GIF") if strip_metadata else None
+    with Image.open(io.BytesIO(raw), formats=formats) as source:
+        if strip_metadata and Image.MIME.get(source.format) != image.media_type:
+            raise ValueError("图片声明与实际格式不符")
         if source.width * source.height > 40_000_000:
             raise ValueError("图片像素过多")
         animated = getattr(source, "is_animated", False)
         mime = Image.MIME.get(source.format)
-        if (not animated and source.format in {"PNG", "JPEG", "WEBP"}
+        if (not strip_metadata and not animated and source.format in {"PNG", "JPEG", "WEBP"}
                 and max(source.size) <= MAX_IMAGE_EDGE and len(raw) <= MAX_IMAGE_BYTES
                 and image.media_type == mime and not source.getexif().get(274)):
             return image, False
@@ -93,6 +97,11 @@ def _image_preview(image):
         background = Image.new("RGBA", oriented.size, "white")
         preview = Image.alpha_composite(background, oriented).convert("RGB")
         preview.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
+        if strip_metadata and source.format == "PNG" and len(raw) <= MAX_IMAGE_BYTES:
+            output = io.BytesIO()
+            preview.save(output, format="PNG")
+            if output.tell() <= MAX_IMAGE_BYTES:
+                return replace(image, data=base64.b64encode(output.getvalue()).decode(), media_type="image/png"), True
         for quality in (85, 65, 45):
             output = io.BytesIO()
             preview.save(output, format="JPEG", quality=quality)
@@ -102,15 +111,16 @@ def _image_preview(image):
     raise ValueError("图片预览仍过大")
 
 
-def prepare_images(images: list, *, total_units: int = TOTAL_UNITS) -> tuple[list, str]:
+def prepare_images(images: list, *, total_units: int = TOTAL_UNITS, strip_metadata: bool = False) -> tuple[list, str]:
     previews, notes = [], []
     limit = min(MAX_IMAGES, max(0, total_units // IMAGE_UNITS))
     for index, image in enumerate(images, 1):
         try:
             if len(previews) >= limit:
                 raise ValueError("超过本轮图片总预算")
-            preview, changed = _image_preview(image)
-        except (ValueError, OSError, binascii.Error, Image.DecompressionBombError, UnidentifiedImageError):
+            preview, changed = _image_preview(image, strip_metadata=strip_metadata)
+        except (ValueError, OSError, EOFError, IndexError, SyntaxError, binascii.Error,
+                Image.DecompressionBombError, UnidentifiedImageError):
             if not image.local_path:
                 raise ValueError(f"图片 {index} 无法安全直传且无本机路径，请重新上传") from None
             notes.append(f"[图片 {index} 未直传，尚未查看；请按需处理本机文件：{image.local_path}]")

@@ -53,7 +53,7 @@ def contains_credentials(text: str) -> bool:
 
 def message_error(text: str, *, attachments: bool) -> str:
     if attachments:
-        return "自研引擎尚未接入图片、视频或作品引用，请移除这些附件或切回 Claude SDK。"
+        return "自研引擎尚未接入视频或作品引用，请移除这些附件或切回 Claude SDK。"
     if len(text) > MAX_TEXT:
         return "这段文字过长，请分段发送。"
     if contains_credentials(text):
@@ -61,8 +61,12 @@ def message_error(text: str, *, attachments: bool) -> str:
     return ""
 
 
-async def prepare_attachments(key: str, files, audios=()) -> free_attachments.Attachments:
-    attachments = await free_attachments.prepare(files, audios)
+def supports_images(route) -> bool:
+    return bool(route and route.vision)
+
+
+async def prepare_attachments(key: str, files, audios=(), images=()) -> free_attachments.Attachments:
+    attachments = await free_attachments.prepare(files, audios, images)
     if attachments.deferred and not free_tools.attachment_read_allowed(key):
         raise ProviderError("此会话禁止分段读取附件；请改发较小的纯文本文件。")
     return attachments
@@ -174,8 +178,15 @@ class Step:
         return complete
 
 
+def _text_context_size(messages) -> int:
+    # 图片已经单独限制张数、像素和编码体积；不能把 Base64 当作模型正文计费。
+    text = [dict(message, content=[part for part in message["content"] if part.get("type") != "image_url"])
+            if isinstance(message.get("content"), list) else message for message in messages]
+    return len(json.dumps(text, ensure_ascii=False))
+
+
 async def _step(client, route, messages, definitions, max_tokens, usage, step):
-    if len(json.dumps(messages, ensure_ascii=False)) > _MAX_CONTEXT_CHARS:
+    if _text_context_size(messages) > _MAX_CONTEXT_CHARS:
         raise ProviderError("本轮任务上下文已满，暂停执行；请检查已有结果后分段继续。")
     async for event in free_provider.events(client, route, messages, definitions, max_tokens):
         if data := event.get("usage"):
@@ -272,6 +283,10 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
             cwd = None
             text += "\n\n" + attachments.context
         messages = await _messages(session_key, turn_id, text, cwd)
+        if attachments and attachments.images:
+            if not supports_images(route):
+                raise ProviderError("当前自研模型未验证图片能力，图片未发送。")
+            messages[-1]["content"] = [{"type": "text", "text": text}, *attachments.image_blocks()]
         tools = free_tools.Tools(session_key, cwd, attachments)
         async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10), follow_redirects=False,
                                      trust_env=False) as client:
