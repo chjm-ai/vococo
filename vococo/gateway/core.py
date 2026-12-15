@@ -329,7 +329,7 @@ async def _converse(
     from ..tools import danger  # 懒加载,避免 config↔tools 循环
     from . import agy_trial, codex_native
 
-    from ..core import free_engine, tasks as bg_tasks, worktree  # 懒加载
+    from ..core import free_attachments, free_engine, tasks as bg_tasks, worktree  # 懒加载
     from ..memory import chats
 
     task_id = bg_tasks.task_id_from_session_key(session_key)
@@ -367,7 +367,11 @@ async def _converse(
         stored_user = "[含疑似凭据的消息未发送]"
     free_refusal = ""
     free_inputs = None
+    free_file_replay = None
     if free_path:
+        free_model = model or session_store.get_chosen_model(session_key) or config.MODEL
+        if files or audios or images or videos:
+            free_file_replay = "{}"  # 即使附件保存失败，也不能把「上次」静默改成更早一批。
         if not manual_web or source_access or store_user is not None or compact or task or restart_retry_of is not None:
             free_refusal = "自研引擎仅支持普通网页会话手动发送。"
         elif not free_engine.accepts_session(session_key):
@@ -376,13 +380,19 @@ async def _converse(
             free_refusal = free_engine.message_error(user_text, attachments=bool(videos))
             vision = False
             if not free_refusal and (images or files):
-                route = free_engine.model_credentials(model or session_store.get_chosen_model(session_key) or config.MODEL)
+                route = free_engine.model_credentials(free_model)
                 vision = free_engine.supports_images(route)
                 if images and not vision:
                     free_refusal = "当前自研模型未验证图片能力，图片未发送。"
-            if not free_refusal and (files or audios or images):
+            if not free_refusal:
                 try:
-                    free_inputs = await free_engine.prepare_attachments(session_key, files, audios, images, allow_pdf=vision)
+                    if files or audios or images:
+                        free_inputs = await free_engine.prepare_attachments(session_key, files, audios, images, allow_pdf=vision)
+                        if files and not (audios or images):
+                            segment = session_store.engine_context(session_key).get("segment")
+                            free_file_replay = free_attachments.recall_stamp(files, segment, free_model) or "{}"
+                    else:
+                        free_inputs = await free_engine.recall_attachments(session_key, free_model, user_text)
                 except free_engine.ProviderError as exc:
                     free_refusal = str(exc)
         if free_engine.contains_credentials(stored_user):
@@ -395,10 +405,10 @@ async def _converse(
         return None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=replay_excluded, retry_model=retry_model,
-                                       restart_retry_of=restart_retry_of)
+                                       restart_retry_of=restart_retry_of, free_file_replay=free_file_replay)
     if not turn_id:
         return None
-    if free_inputs:
+    if free_inputs and (files or audios or images):
         try:
             if audios or images:
                 session_store.save_turn_media(turn_id, files, audios, images)
@@ -463,8 +473,7 @@ async def _converse(
                 shared.reply = AgentReply(text=free_refusal, tool_calls=[], cost_usd=None, is_error=True)
             else:
                 async with aclosing(free_engine.stream_turn(
-                    session_key, turn_id, model or shared.chosen_model or config.MODEL, user_text, cwd=cwd,
-                    attachments=free_inputs,
+                    session_key, turn_id, free_model, user_text, cwd=cwd, attachments=free_inputs,
                 )) as events:
                     async for ev in events:
                         await shared.observe(ev)

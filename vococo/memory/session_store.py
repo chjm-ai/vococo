@@ -779,7 +779,7 @@ _RESTART_RETRIED = 2
 
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
                replay_excluded: bool = False, retry_model: str | None = None,
-               restart_retry_of: int | None = None) -> int:
+               restart_retry_of: int | None = None, free_file_replay: str | None = None) -> int:
     """入库并返回轮次 ID；重发原轮已失效时返回 0，不创建新轮。"""
     c = _conn()
     with c:
@@ -791,9 +791,10 @@ def start_turn(session_key: str, user_text: str, *, source_access: dict | None =
                 return 0
         cur = c.execute(
             "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
-            "replay_excluded,retry_model,restart_recovery) VALUES (?,?,?,'',?,1,?,?,?)",
+            "replay_excluded,retry_model,restart_recovery,free_file_replay) VALUES (?,?,?,'',?,1,?,?,?,?)",
             (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
-             int(replay_excluded), retry_model, _RESTART_RETRIED if restart_retry_of is not None else 0),
+             int(replay_excluded), retry_model, _RESTART_RETRIED if restart_retry_of is not None else 0,
+             free_file_replay),
         )
     return cur.lastrowid  # type: ignore[return-value]
 
@@ -1483,6 +1484,18 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
         if user.strip():
             result.append((user[:300], assistant[:600]))
     return result
+
+
+def latest_attachment_turn(session_key: str, *, floor: int) -> tuple | None:
+    """只选最近一批附件；调用方不得因该批不兼容而回退到更旧的原件。"""
+    c = _conn()
+    return c.execute(
+        "SELECT id,user_text,files,free_file_replay, "
+        "(failed=0 AND assistant_text!='' AND replay_excluded=1 AND COALESCE(source_access,'{}')='{}') "
+        "FROM turns WHERE session_key=? AND id>? AND in_progress=0 AND (free_file_replay IS NOT NULL OR "
+        + " OR ".join(f"COALESCE({column},'[]') NOT IN ('','[]')" for column in ("files", "images", "audios", "videos"))
+        + ") ORDER BY id DESC LIMIT 1", (session_key, max(_watermark(c, session_key), floor)),
+    ).fetchone()
 
 
 def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,

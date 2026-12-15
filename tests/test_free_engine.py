@@ -19,7 +19,7 @@ from vococo.core.agent import AgentReply, AudioAttachment, Done, FileAttachment,
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
-from vococo.memory import chats, session_store
+from vococo.memory import agents, chats, session_store
 
 MODEL = "deepseek-flash"
 TOKEN = "isolated-engine-web"
@@ -178,8 +178,11 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
 
 
 @pytest.mark.anyio
-async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monkeypatch):
+@pytest.mark.parametrize("draft", [False, True])
+async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monkeypatch, draft):
     key, adapter, runner, app = rig
+    if draft:
+        key = config.new_session_key()
     original = b"section\n" * 4000 + b"tail-marker"
     requests = []
 
@@ -204,8 +207,13 @@ async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monk
         uploaded = await client.post("/upload_file", data=form)
         assert uploaded.status == 200, await uploaded.text()
         body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对尾段"}
+        if draft:
+            assert not session_store.session_binding(key)
+            body["agent_id"] = "general"
         response = await client.post("/send", json={**body, "audios": [{"id": "unavailable"}]})
         assert response.status == 400 and "附件上传已失效" in (await response.json())["error"]
+        if draft:
+            assert not session_store.session_binding(key)
         response = await client.post("/send", json={**body, "client_request_id": "large-text", "persist_queue": True,
                                                    "files": [{"id": (await uploaded.json())["id"]}]})
         assert response.status == 200, await response.text()
@@ -214,6 +222,80 @@ async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monk
     assert len(requests) == 2
     assert [p.read_bytes() for p in config.FILES_DIR.glob("*.txt")] == [original]
     assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+async def test_explicit_same_engine_followup_uses_only_verified_originals(rig, monkeypatch):
+    key, adapter, runner, app = rig
+    original = b"fixture,quantity\nblue-sample,42\n"
+    adapter._pending_files["notes"] = (original, "notes.csv", "text/csv", 0.0)
+    requests = []
+
+    def provider(req):
+        requests.append(json.loads(req.content))
+        return httpx.Response(200, content=sse(event({"content": "仅附件可见的结果"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment}
+        for text, extra in (
+            ("规则：只统计蓝色样品", {"files": [{"id": "notes"}]}),
+            ("请按之前的规则输出一个 CSV", {}),
+            ("合成追问\n沿用本会话刚才的一个合成文件，重新计算。", {}),
+        ):
+            response = await client.post("/send", json={**body, **extra, "text": text})
+            assert response.status == 200, await response.text()
+            await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+        assert "blue-sample,42" not in str(requests[1])
+        follow = requests[2]["messages"][-1]["content"]
+        assert "blue-sample,42" in follow and "只统计蓝色样品" in follow
+        assert {item["function"]["name"] for item in requests[2]["tools"]} == {"get_current_time"}
+        assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["请按之前的规则输出一个 CSV"]
+        assert [path.read_bytes() for path in config.FILES_DIR.glob("*.csv")] == [original]
+        assert await free_engine.recall_attachments(key, MODEL, "请用上一批附件重新计算。") is not None
+        assert await free_engine.recall_attachments(key, MODEL, "请用上轮 CSV 重算。") is not None
+        for statement in ("沿用上次附件。不要读取。", "~~~md\n沿用上次附件。\n~~~", "    沿用上次附件。"):
+            assert await free_engine.recall_attachments(key, MODEL, statement) is None
+        for wrong_reference in ("请用上轮 TSV 重算。", "沿用本会话刚才的三个合成文件。"):
+            with pytest.raises(free_engine.ProviderError, match="重新上传"):
+                await free_engine.recall_attachments(key, MODEL, wrong_reference)
+        change = await switch(client, key, "sdk", segment)
+        assert change.status == 200
+        segment = (await change.json())["engine_segment"]
+        change = await switch(client, key, "free", segment)
+        assert change.status == 200
+        with pytest.raises(free_engine.ProviderError, match="重新上传"):
+            await free_engine.recall_attachments(key, MODEL, "沿用刚才的附件。")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("blocked", ["changed", "permission", "model", "other_session", "newer_batch", "failed_save"])
+async def test_history_attachment_recall_fails_closed(rig, monkeypatch, blocked):
+    key, _, _, _ = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+    segment = session_store.engine_context(key)["segment"]
+    item = FileAttachment(b"blue-sample,42\n", "text/csv", "notes.csv")
+    turn = session_store.start_turn(key, "统计蓝色样品", replay_excluded=True,
+                                    free_file_replay=free_attachments.recall_stamp([item], segment, MODEL))
+    session_store.save_turn_files(turn, [item])
+    session_store.finish_turn(turn, "已计算", session_key=key)
+    if blocked == "changed":
+        Path(item.local_path).write_bytes(b"changed content\n")
+    elif blocked == "permission":
+        monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda _: False)
+    elif blocked == "other_session":
+        key = chats.create("general")["key"]
+        session_store.set_chat_engine(key, "free", MODEL)
+    elif blocked == "newer_batch":
+        newer = session_store.start_turn(key, "后发文件", replay_excluded=True)
+        session_store.save_turn_files(newer, [item])
+        session_store.finish_turn(newer, "已计算", session_key=key)
+    elif blocked == "failed_save":
+        newer = session_store.start_turn(key, "后发文件", replay_excluded=True, free_file_replay="{}")
+        session_store.finish_turn(newer, "附件原件保存失败", session_key=key)
+    with pytest.raises(free_engine.ProviderError, match="重新上传"):
+        await free_engine.recall_attachments(key, "other" if blocked == "model" else MODEL, "根据上一轮附件核对。")
 
 
 @pytest.mark.anyio
@@ -236,13 +318,30 @@ async def test_file_batch_count_limit_is_shared_at_send_and_keeps_uploads(rig, e
 async def test_large_attachment_is_rejected_before_acceptance_when_read_is_disabled(rig, monkeypatch):
     key, adapter, _, app = rig
     adapter._pending_files["long-doc"] = (b"normal text\n" * 3000, "large.txt", "text/plain", 0.0)
-    monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda _: False)
+    monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda *_, **__: False)
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
         segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
         response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
                                                    "text": "读文件", "files": [{"id": "long-doc"}]})
         assert response.status == 400 and "禁止分段读取" in (await response.json())["error"]
     assert "long-doc" in adapter._pending_files
+
+
+@pytest.mark.anyio
+async def test_new_draft_uses_verified_agent_read_policy_without_binding(rig):
+    _, adapter, _, app = rig
+    key = config.new_session_key()
+    owner = agents.create("附件权限样本")
+    agents.update(owner["id"], disallowed_tools=["Read"])
+    adapter._pending_files["large"] = (b"synthetic text\n" * 3000, "large.txt", "text/plain", 0.0)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "读附件",
+                "files": [{"id": "large"}], "persist_queue": True, "client_request_id": "blocked-file",
+                "agent_id": owner["id"], "project_hash": owner["project_hash"]}
+        rejected = await client.post("/send", json=body)
+        assert rejected.status == 400 and "禁止分段读取" in (await rejected.json())["error"]
+    assert not session_store.session_binding(key) and "large" in adapter._pending_files
 
 
 def test_attachment_page_does_not_split_utf8_or_allow_other_attachment_numbers():

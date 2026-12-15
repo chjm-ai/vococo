@@ -66,11 +66,66 @@ def supports_images(route) -> bool:
 
 
 async def prepare_attachments(key: str, files, audios=(), images=(), *, allow_pdf=False,
-                              preflight=False) -> free_attachments.Attachments:
+                              preflight=False, draft_owner=None) -> free_attachments.Attachments:
     attachments = await free_attachments.prepare(files, audios, images, allow_pdf=allow_pdf, preflight=preflight)
-    if attachments.deferred and not free_tools.attachment_read_allowed(key):
+    if attachments.deferred and not free_tools.attachment_read_allowed(key, draft_owner=draft_owner if preflight else None):
         raise ProviderError("此会话禁止分段读取附件；请改发较小的纯文本文件。")
     return attachments
+
+
+_ATTACHMENT_REFERENCE = re.compile(
+    r"^ {0,3}(?:请[ \t]*)?(?:沿用|基于|根据|使用|用|按|复用|(?:继续|重新)?读取)[ \t]*"
+    r"(?:本(?:会话|对话)(?:里|中|的)?)?[ \t]*(?:我[ \t]*)?"
+    r"(?:上[一个]?(?:轮|次|条|批)|刚才|之前|前面)[ \t]*(?:(?:上传|发送|发过|发)的?)?[ \t]*的?[ \t]*"
+    r"(?:[那这]?(?P<count>[一二两三四五六七八]|[0-9]{1,2})[个份张项][ \t]*)?(?:原始|合成|文本)?[ \t]*"
+    r"(?P<kind>附件|文件|表格|CSV|TSV)(?![ \t]*(?:附件|文件)?(?:的)?(?:名|列表|清单|之一|中的))", re.M | re.I,
+)
+_RECALL_FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.M)
+_RECALL_KINDS = {"csv": {"csv"}, "tsv": {"tsv"}, "表格": {"csv", "tsv"}}
+_RECALL_DENIED = re.compile(r"(?:别|不要|不得|禁止|无需|不用|不需要)\s*(?:读取|复用|引用|沿用|使用|发送|上传)")
+
+
+def _recall_source(key: str):
+    context = session_store.engine_context(key)
+    segment = context.get("segment")
+    if not segment or session_store.get_chat_engine(key) != FREE:
+        return None, None
+    floor = max(context.get("floor", 0), context.get("cutoff", 0))
+    return segment, session_store.latest_attachment_turn(key, floor=floor)
+
+
+async def recall_attachments(key: str, model: str, text: str) -> free_attachments.Attachments | None:
+    # 不识别代码块或引用里的示例，不在普通后续消息中自动带入旧文件。
+    instruction = _RECALL_FENCE.split(text[:480], maxsplit=1)[0]
+    reference = _ATTACHMENT_REFERENCE.search(instruction)
+    if not reference or _RECALL_DENIED.search(text):
+        return None
+    segment, row = _recall_source(key)
+    if not row or not row[-1] or not row[3] or not free_tools.attachment_read_allowed(key):
+        raise ProviderError(free_attachments.RECALL_UNAVAILABLE)
+    source, prior_text, raw_files, stamp, _ = row
+    try:
+        provenance = json.loads(stamp)
+        if provenance["segment"] != segment or provenance["model"] != model or contains_credentials(prior_text):
+            raise ValueError("附件来源已变化")
+        entries, digests = json.loads(raw_files), provenance["files"]
+        count = reference["count"]
+        if count:
+            expected = int(count) if count.isascii() else " 一二三四五六七八".index(count.replace("两", "二"))
+            if not isinstance(entries, list) or len(entries) != expected:
+                raise ValueError("附件数量不匹配")
+    except (KeyError, TypeError, ValueError):
+        raise ProviderError(free_attachments.RECALL_UNAVAILABLE) from None
+    return await free_attachments.recall(source, segment, prior_text[:1500], entries, digests,
+                                         allowed_types=_RECALL_KINDS.get(reference["kind"].lower()))
+
+
+def _check_recalled(key: str, attachments):
+    if attachments and attachments.recalled:
+        segment, source = _recall_source(key)
+        if (not source or not source[-1] or (segment, source[0]) != attachments.recalled
+                or not free_tools.attachment_read_allowed(key)):
+            raise ProviderError(free_attachments.RECALL_UNAVAILABLE)
 
 
 def _memory(key: str) -> str:
@@ -243,6 +298,7 @@ async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn):
     limit, tool_limit, output_limit = (_MAX_TASK_STEPS, _MAX_TOOLS, 4096) if expanded else (2, 1, 2048)
     names = {item["function"]["name"] for item in definitions}
     for i in range(limit):
+        _check_recalled(tools.key, tools.attachments)
         remaining = tool_limit - len(turn.calls)
         offered = definitions if remaining and i < limit - 1 else []
         step = Step()

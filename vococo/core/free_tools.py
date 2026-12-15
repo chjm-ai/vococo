@@ -55,9 +55,13 @@ def effect_args(name: str, args: dict) -> dict:
     return free_workbench.effect_args(name, args)
 
 
-def attachment_read_allowed(key: str) -> bool:
-    denied = agents.runtime_for_session(key).get("disallowed_tools") or ()
-    return not codex_tools._matches_denied(("Read", "read_file", "read_attachment"), denied)
+def attachment_read_allowed(key: str, *, draft_owner: dict | None = None) -> bool:
+    if draft_owner is not None and not session_store.session_binding(key):
+        # 首条消息先校验上传，再绑定会话；这里只接受网页已核实的 Agent。
+        denied = draft_owner.get("disallowed_tools") if draft_owner["id"] != agents.GENERAL_ID else None
+    else:
+        denied = agents.runtime_for_session(key).get("disallowed_tools")
+    return not codex_tools._matches_denied(("Read", "read_file", "read_attachment"), denied or ())
 
 
 class Tools:
