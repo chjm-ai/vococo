@@ -164,6 +164,7 @@ async def test_outbox_workspace_failure_keeps_attachment_for_explicit_retry(isol
         item, = adapter._outbox.items(key)
         assert (item["status"], item["retryable"]) == ("failed", 1)
         assert not any('"type": "user"' in data for _, data in adapter._buffer)
+        await send(client, "later")
         await adapter._pump_outbox()
         assert adapter._inbox.empty()
         response = await client.post("/outbox/action", json={"id": "pending", "action": "retry"})
@@ -192,18 +193,42 @@ async def test_outbox_plain_answer_unblocks_only_an_open_text_question(isolated,
         assert prompt.response is None and await ids(client) == ["followup"]
 
 
-def test_outbox_recovery_never_reexecutes_an_uncertain_claim(isolated):
-    adapter = WebAdapter()
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["claimed", "running", "legacy"])
+async def test_outbox_restart_keeps_uncertain_message_without_blocking_new_send(isolated, monkeypatch, state):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
     key = config.resolve_session_key("web", "main")
-    queue = adapter._outbox
-    for text in ("claimed", "waiting"):
-        queue.add(key, text, text, Incoming("web", "main", text), {})
-    assert queue.claim(queue.head(key)["id"])
-    new_queue = WebAdapter()._outbox
-    new_queue.recover()
-    first, second = new_queue.items(key)
-    assert (first["status"], first["retryable"], second["status"]) == ("failed", 0, "waiting")
-    assert new_queue.head(key) is None
-    assert not new_queue.action(key, "claimed", "retry")
-    assert new_queue.action(key, "claimed", "cancel")
-    assert new_queue.head(key)["request_id"] == "waiting"
+    queue = WebAdapter()._outbox
+    queue.add(key, "interrupted", "interrupted", Incoming("web", "main", "上轮已提交收费任务"), {})
+    item_id = queue.head(key)["id"]
+    assert queue.claim(item_id)
+    if state == "running":
+        queue.mark_started(item_id)
+    elif state == "legacy":
+        queue.fail(item_id, "重启前的发送结果未确认，请核对聊天记录后再决定是否重新发送。")
+
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    started = asyncio.Queue()
+
+    async def handle(_adapter, incoming):
+        adapter.start_outbox(incoming, 1)
+        started.put_nowait(incoming.text)
+
+    monkeypatch.setattr(runner, "_handle", handle)
+    gateway = await start_gateway(adapter, runner, monkeypatch)
+    try:
+        async with TestClient(TestServer(app_for(adapter))) as client:
+            response = await client.post("/outbox/action", json={"id": "interrupted", "action": "retry"})
+            assert response.status == 409
+            await send(client, "检查已有任务，不要重复提交")
+            assert await asyncio.wait_for(started.get(), 2) == "检查已有任务，不要重复提交"
+            item, = adapter._outbox.items(key)
+            assert (item["id"], item["status"], item["retryable"]) == ("interrupted", "failed", 0)
+            response = await client.post("/outbox/action", json={"id": "interrupted", "action": "cancel"})
+            assert response.status == 200
+            assert await ids(client) == []
+    finally:
+        gateway.cancel()
+        with suppress(asyncio.CancelledError):
+            await gateway

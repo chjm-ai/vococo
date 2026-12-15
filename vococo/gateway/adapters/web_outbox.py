@@ -16,6 +16,7 @@ _MAX_BYTES = 1024 ** 3
 _MAX_PER_SESSION = 3
 _MAX_ITEMS = 128
 _RECEIPT_TTL = 86400
+_RESTART_UNCERTAIN = "重启前的发送结果未确认，请核对聊天记录后再决定是否重新发送。"
 
 
 class QueueFull(ValueError):
@@ -109,9 +110,12 @@ class WebOutbox:
                               (key,)).fetchone() is not None
 
     def head(self, key: str) -> sqlite3.Row | None:
+        # 仅跳过重启结果不明的旧消息；仍按失败项保留，便于核对且兼容回滚。
         with self._db() as db:
             row = db.execute("""SELECT id, request_id, conv, text, route, status FROM outbox
-                WHERE session_key=? AND status!='closed' ORDER BY priority DESC, id LIMIT 1""", (key,)).fetchone()
+                WHERE session_key=? AND status!='closed'
+                    AND NOT (status='failed' AND retryable=0 AND error=?)
+                ORDER BY priority DESC, id LIMIT 1""", (key, _RESTART_UNCERTAIN)).fetchone()
         return row if row and row["status"] == "waiting" else None
 
     def attachments(self, item_id: int) -> dict:
@@ -145,8 +149,8 @@ class WebOutbox:
         # 崩溃时无法判定已领取的消息是否进了模型，宁可提示核对，也不自动重复执行。
         with self._db() as db:
             self._prune(db)
-            db.execute("UPDATE outbox SET status='failed', error=? WHERE status IN ('claimed','running')",
-                       ("重启前的发送结果未确认，请核对聊天记录后再决定是否重新发送。",))
+            db.execute("UPDATE outbox SET status='failed', error=?, retryable=0 WHERE status IN ('claimed','running')",
+                       (_RESTART_UNCERTAIN,))
 
     def _close(self, db: sqlite3.Connection, item_id: int) -> None:
         db.execute("DELETE FROM outbox_attachments WHERE message_id=?", (item_id,))
