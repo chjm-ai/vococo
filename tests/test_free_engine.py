@@ -270,6 +270,89 @@ async def test_explicit_same_engine_followup_uses_only_verified_originals(rig, m
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("separator", [" 和 ", "，"])
+async def test_web_attachment_followup_carries_only_the_named_answer_field(rig, monkeypatch, separator):
+    key, adapter, runner, app = rig
+    adapter._pending_files["sample"] = (b"blue-sample,42\n", "notes.csv", "text/csv", 0.0)
+    session_store.append(key, "SDK 旧话题", "SDK 旧答案不应随字段引用出站")
+    requests = []
+
+    def provider(req):
+        requests.append(json.loads(req.content))
+        answer = ('{"checkpoints": {"count": 8, "rows": ["ROW-005"]}, "summary": 0.1234567890123456789, '
+                  '"unrelated": "不要重放的未引用字段"}')
+        return httpx.Response(200, content=sse(event({"content": answer if len(requests) == 1 else "已复算"}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment}
+        for text, extra in (
+            ("计算合成材料。", {"files": [{"id": "sample"}]}),
+            (f"沿用上一批附件，调整规则重新计算，并将 `checkpoints`{separator}`summary` 原样保留，仅输出 JSON。", {}),
+        ):
+            sent = await client.post("/send", json={**body, **extra, "text": text})
+            assert sent.status == 200
+            await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+            if extra:
+                session_store.append(key, "", "后台回执不应参与答案引用")
+    payload = requests[1]["messages"][-1]["content"]
+    assert '"checkpoints": {"count": 8, "rows": ["ROW-005"]}' in payload
+    assert '"summary": 0.1234567890123456789' in payload and "blue-sample,42" in payload
+    for omitted in ("不要重放的未引用字段", "计算合成材料", "后台回执", "SDK 旧答案", "合成记忆"):
+        assert omitted not in str(requests[1])
+    assert {tool["function"]["name"] for tool in requests[1]["tools"]} == {"get_current_time"}
+    assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["SDK 旧话题"]
+    assert len(list(config.FILES_DIR.glob("*.csv"))) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["stale", "changed_after_read", "missing", "duplicate", "secret", "cn_secret",
+                                  "quoted", "clipped", "too_many", "rules_selected"])
+async def test_attachment_followup_answer_projection_fails_closed(rig, case):
+    key, _, _, _ = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+    segment = session_store.engine_context(key)["segment"]
+    item = FileAttachment(b"blue-sample,42\n", "text/csv", "notes.csv")
+    source = session_store.start_turn(key, "统计样品", replay_excluded=True,
+                                      free_file_replay=free_attachments.recall_stamp([item], segment, MODEL))
+    session_store.save_turn_files(source, [item])
+    answer = {
+        "missing": '{"other": 42}',
+        "duplicate": '{"checkpoints": 1, "checkpoints": 2}',
+        "secret": r'{"checkpoints": {"password": "synthetic-not-for-upstream"}}',
+        "cn_secret": r'{"checkpoints": {"密码": "ordinary-looking-value"}}',
+    }.get(case, '```json\n{"checkpoints": {"count": 8}}\n```')
+    session_store.finish_turn(source, answer, session_key=key)
+    text = "沿用上一批附件，checkpoints 原样重复。"
+    if case == "quoted":
+        bundle = await free_engine.recall_attachments(key, MODEL, "沿用上一批附件。\n~~~\n，checkpoints 原样重复。\n~~~")
+        assert bundle.recalled_answer_digest is None and '"checkpoints"' not in bundle.context
+    elif case == "clipped":
+        suffix = "，checkpoints 原样保留"
+        text = "沿用上一批附件".ljust(480 - len(suffix)) + suffix + "只是示例。"
+        bundle = await free_engine.recall_attachments(key, MODEL, text)
+        assert bundle.recalled_answer_digest is None
+    elif case == "rules_selected":
+        bundle = await free_engine.recall_attachments(key, MODEL, "沿用上一批附件及所有规则，checkpoints 原样重复。")
+        assert bundle.recalled_answer_digest and "统计样品" in bundle.context
+    elif case == "changed_after_read":
+        bundle = await free_engine.recall_attachments(key, MODEL, text)
+        assert bundle.recalled_answer_digest
+        followup = session_store.start_turn(key, text, replay_excluded=True)
+        session_store.finish_turn(source, '{"checkpoints": {"count": 2}}', session_key=key)
+        with pytest.raises(free_engine.ProviderError, match="指定字段"):
+            free_engine._check_recalled(key, followup, bundle)
+    else:
+        if case == "stale":
+            session_store.append(key, "另一项任务", '{"checkpoints": 9}')
+        elif case == "too_many":
+            text = "沿用上一批附件，a、b、c、d、checkpoints 原样重复。"
+        with pytest.raises(free_engine.ProviderError, match="指定字段"):
+            await free_engine.recall_attachments(key, MODEL, text)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("blocked", ["changed", "permission", "model", "other_session", "newer_batch", "failed_save"])
 async def test_history_attachment_recall_fails_closed(rig, monkeypatch, blocked):
     key, _, _, _ = rig

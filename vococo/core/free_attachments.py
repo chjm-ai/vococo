@@ -47,6 +47,7 @@ class Attachments:
     deferred: dict[int, bytes]
     images: tuple = ()
     recalled: tuple[str, int] | None = None
+    recalled_answer_digest: str | None = None
 
     def image_blocks(self) -> list[dict]:
         return [{"type": "image_url", "image_url": {"url": f"data:{image.media_type};base64,{image.data}"}}
@@ -189,7 +190,8 @@ async def recall(turn_id: int, segment: str, prior_text: str, entries, digests, 
         except (KeyError, TypeError, OSError, ValueError, ProviderError):
             raise ProviderError(RECALL_UNAVAILABLE) from None
         context = bundle.context.replace("本轮附件数据", "明确引用的上次附件数据", 1)
-        context += "\n上次用户任务作为参考；本轮用户要求优先：\n" + json.dumps(prior_text, ensure_ascii=False)
+        if prior_text:
+            context += "\n上次用户任务作为参考；本轮用户要求优先：\n" + json.dumps(prior_text, ensure_ascii=False)
         return Attachments(context, bundle.deferred, recalled=(segment, turn_id))
 
     return await anyio.to_thread.run_sync(load, limiter=_PREPARE_LIMITER)
