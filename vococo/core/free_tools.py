@@ -1,5 +1,6 @@
 """自研引擎的工具白名单，代码操作复用现有的受控宿主工具。"""
 import asyncio
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,7 @@ from .. import config
 from ..gateway import codex_tools, settings_store
 from ..memory import agents, session_store
 from ..tools import danger, repository_gate
-from . import business_repositories, free_mcp, free_workbench, isolated_git_status, worktree
+from . import business_repositories, free_mcp, free_table, free_workbench, isolated_git_status, worktree
 
 _CODE_EFFECTS = {"write_file", "edit_file", "run_command"}
 _WORKBENCH_WRITES = {free_workbench.CREATE, free_workbench.UPDATE}
@@ -88,6 +89,28 @@ class Tools:
         return (self.can_page_attachment() and set(args) == {"index", "offset"}
                 and all(type(args[k]) is int for k in args))
 
+    def _table_allowed(self) -> bool:
+        if not self.attachments or not self.attachments.tables or self.turn_id is None:
+            return False
+        denied = agents.runtime_for_session(self.key).get("disallowed_tools") or ()
+        return (attachment_read_allowed(self.key) and not codex_tools._matches_denied((free_table.NAME,), denied)
+                and session_store.get_chat_engine(self.key) == "free"
+                and session_store.has_live_attachment_turn(self.key, self.turn_id))
+
+    async def _calculate_table(self, args: dict) -> tuple[bool, str]:
+        if not self._table_allowed():
+            return False, "原轮结束或附件权限已变，未核算。"
+        try:
+            result = await asyncio.to_thread(free_table.calculate, self.attachments.tables, args)
+        except free_table.TableError as exc:
+            return False, str(exc)
+        if not self._table_allowed():
+            return False, "原轮结束或附件权限已变，没有交回核算结果。"
+        payload = json.dumps(result, ensure_ascii=False)
+        if _clean_result(payload) != payload:
+            return False, "核算结果不能安全交回，需人工核对。"
+        return True, payload
+
     def _git_allowed(self) -> bool:
         return (self.turn_id is not None and free_mcp.manual_task_active(self.key, self.turn_id)
                 and isolated_git_status.allowed(self.key))
@@ -109,6 +132,12 @@ class Tools:
         if self.can_page_attachment():
             definitions.append(_spec("read_attachment", "按本轮清单编号和 UTF-8 字节偏移读取未内联的附件正文。",
                                      {"index": {"type": "integer"}, "offset": {"type": "integer"}}))
+        if self._table_allowed():
+            definitions.append({"type": "function", "function": {"name": free_table.NAME,
+                "description": f"仅对本轮表格编号 {sorted(self.attachments.tables)} 按用户规则核算。"
+                               "基表按原值匹配，关联表键须唯一；匹配后筛选、分组并求金额和。"
+                               "逐行或逐组舍入，总计为分组金额之和。只声称已核算，不等于答案已验证。",
+                "parameters": free_table.SCHEMA}})
         if not self.code:
             return definitions
         for entry in codex_tools.specs():
@@ -125,6 +154,8 @@ class Tools:
         if name == "get_current_time" and not args:
             return
         if name == "read_attachment" and self._attachment_args(args):
+            return
+        if name == free_table.NAME and self._table_allowed() and free_table.valid(args, self.attachments.tables):
             return
         if name in self.mcp and self.mcp[name].valid(args):
             return
@@ -145,6 +176,8 @@ class Tools:
         if name == "read_attachment" and self._attachment_args(args):
             ok, text = self.attachments.read(args["index"], args["offset"])
             return ok, _clean_result(text)
+        if name == free_table.NAME:
+            return await self._calculate_table(args)
         if self.turn_id is not None and name in self.mcp:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
             return ok, _clean_result(detail)

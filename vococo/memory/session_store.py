@@ -13,11 +13,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from . import _db
 from .audio import (  # noqa: F401 (re-export)
@@ -736,6 +737,15 @@ def has_live_manual_turn(session_key: str, turn_id: int) -> bool:
     ).fetchone() is not None
 
 
+def has_live_attachment_turn(session_key: str, turn_id: int) -> bool:
+    c = _conn()
+    return c.execute(
+        "SELECT 1 FROM turns WHERE session_key=? AND id=? AND id>? AND in_progress=1 AND replay_excluded=1 "
+        "AND COALESCE(source_access,'{}')='{}' AND id=(SELECT MAX(id) FROM turns WHERE session_key=? AND user_text!='')",
+        (session_key, turn_id, _watermark(c, session_key), session_key),
+    ).fetchone() is not None
+
+
 def active_repository_turn(session_key: str) -> tuple[tuple[int, float], list] | None:
     """只接受本机续接轮；仓库批准与可被转发的来源快照分开存。"""
     row = _conn().execute(
@@ -827,6 +837,7 @@ def finish_turn(
     session_key: str | None = None,
     failed: bool = False,
     agy_usage: dict[str, str | int] | None = None,
+    free_attachment_result: dict | None = None,
 ) -> bool:
     """用 AI 回复填完 start_turn 占的坑;events=该轮过程时间线(可选)。
 
@@ -844,8 +855,16 @@ def finish_turn(
             ev_json = json.dumps(events, ensure_ascii=False)
         except (TypeError, ValueError):
             ev_json = None  # 时间线序列化失败不影响正文落库
-    sql = "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=?, ts=?, in_progress=0 WHERE id=?"
-    params: tuple = (assistant_text, ev_json, int(failed), time.time(), turn_id)
+    sql = "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=?, ts=?, in_progress=0"
+    params: tuple = (assistant_text, ev_json, int(failed), time.time())
+    if free_attachment_result is not None and not failed and assistant_text.strip() and session_key:
+        provenance = dict(free_attachment_result, version=1, session=session_key, result_turn=turn_id,
+                          result_sha256=hashlib.sha256(assistant_text.encode("utf-8")).hexdigest())
+        sql += ", free_attachment_result=? WHERE id=? AND in_progress=1 AND replay_excluded=1"
+        params += (json.dumps(provenance), turn_id)
+    else:
+        sql += " WHERE id=?"
+        params += (turn_id,)
     if session_key is not None:
         sql += " AND session_key=?"
         params += (session_key,)
@@ -1487,32 +1506,41 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
 
 
 def latest_attachment_turn(session_key: str, *, floor: int) -> tuple | None:
-    """只选最近一批附件；调用方不得因该批不兼容而回退到更旧的原件。"""
+    """最近一批即使正在处理或失败也占位，不能回退到更早的原件。"""
     c = _conn()
     return c.execute(
         "SELECT id,user_text,files,free_file_replay, "
-        "(failed=0 AND assistant_text!='' AND replay_excluded=1 AND COALESCE(source_access,'{}')='{}') "
-        "FROM turns WHERE session_key=? AND id>? AND in_progress=0 AND (free_file_replay IS NOT NULL OR "
+        "(in_progress=0 AND failed=0 AND assistant_text!='' AND replay_excluded=1 "
+        "AND COALESCE(source_access,'{}')='{}') "
+        "FROM turns WHERE session_key=? AND id>? AND (free_file_replay IS NOT NULL OR "
         + " OR ".join(f"COALESCE({column},'[]') NOT IN ('','[]')" for column in ("files", "images", "audios", "videos"))
         + ") ORDER BY id DESC LIMIT 1", (session_key, max(_watermark(c, session_key), floor)),
     ).fetchone()
 
 
-def attachment_answer_at_head(session_key: str, source_id: int, *, before_id: int | None = None) -> str | None:
-    """只读恰为当前上一轮的附件答案，不把更早的答案冒充上一轮。"""
+class AttachmentAnswer(NamedTuple):
+    turn_id: int
+    user_text: str
+    answer: str
+    provenance: str | None
+    success: bool
+
+
+def attachment_answer_at_head(session_key: str, *, floor: int, before_id: int | None = None) -> AttachmentAnswer | None:
+    """先找实际上一轮，再由调用方判断可否引用；不跳过失败、受限或进行中轮。"""
     c = _conn()
-    head = "SELECT MAX(id) FROM turns WHERE session_key=? AND id>? AND user_text!=''"
-    args = (session_key, _watermark(c, session_key))
+    args = (session_key, max(_watermark(c, session_key), floor))
+    bounds = ""
     if before_id is not None:
-        head += " AND id<?"
+        bounds = " AND id<?"
         args += (before_id,)
     row = c.execute(
-        "SELECT assistant_text FROM turns WHERE id=? AND session_key=? AND id=(" + head + ") "
-        "AND in_progress=0 AND failed=0 AND replay_excluded=1 AND free_file_replay IS NOT NULL "
-        "AND COALESCE(source_access,'{}')='{}' AND length(assistant_text) BETWEEN 1 AND 16000",
-        (source_id, session_key, *args),
+        "SELECT id,user_text,assistant_text,free_attachment_result, "
+        "(in_progress=0 AND failed=0 AND assistant_text!='' AND COALESCE(source_access,'{}')='{}') "
+        "FROM turns WHERE session_key=? AND id>? AND user_text!=''" + bounds
+        + " ORDER BY id DESC LIMIT 1", args,
     ).fetchone()
-    return row[0] if row else None
+    return AttachmentAnswer(*row) if row else None
 
 
 def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,

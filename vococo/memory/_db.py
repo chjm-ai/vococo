@@ -191,6 +191,8 @@ def conn() -> sqlite3.Connection:
             _DB.execute("ALTER TABLE turns ADD COLUMN replay_excluded INTEGER NOT NULL DEFAULT 0")
         if "free_file_replay" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_file_replay TEXT")
+        if "free_attachment_result" not in turn_cols:
+            _DB.execute("ALTER TABLE turns ADD COLUMN free_attachment_result TEXT")
         if "conversation_mode" not in {r[1] for r in _DB.execute("PRAGMA table_info(session_meta)")}:
             _DB.execute("ALTER TABLE session_meta ADD COLUMN conversation_mode TEXT DEFAULT 'task'")
             _DB.execute("UPDATE session_meta SET conversation_mode='chat' WHERE session_key IN ('main','web:main','voice-chat:main')")

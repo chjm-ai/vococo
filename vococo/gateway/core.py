@@ -329,7 +329,7 @@ async def _converse(
     from ..tools import danger  # 懒加载,避免 config↔tools 循环
     from . import agy_trial, codex_native
 
-    from ..core import free_attachments, free_engine, tasks as bg_tasks, worktree  # 懒加载
+    from ..core import free_attachments, free_engine, free_tools, tasks as bg_tasks, worktree  # 懒加载
     from ..memory import chats
 
     task_id = bg_tasks.task_id_from_session_key(session_key)
@@ -388,7 +388,7 @@ async def _converse(
                 try:
                     if files or audios or images:
                         free_inputs = await free_engine.prepare_attachments(session_key, files, audios, images, allow_pdf=vision)
-                        if files and not (audios or images):
+                        if files and not (audios or images) and free_tools.attachment_read_allowed(session_key):
                             segment = session_store.engine_context(session_key).get("segment")
                             free_file_replay = free_attachments.recall_stamp(files, segment, free_model) or "{}"
                     else:
@@ -616,10 +616,23 @@ async def _converse(
         # 用的都是这之后的 reply.text,保证「最终定格」的版本(历史记录 + TG 编辑
         # 后的最终消息)是干净的,即便直播过程中曾有一瞬间的原始分片。
         reply.text = danger.redact_secrets(reply.text)
+        free_result = None
+        if free_path and free_inputs and not reply.is_error:
+            try:
+                free_result = free_engine.attachment_result(
+                    session_key, turn_id, free_model, stored_user, free_inputs, free_file_replay,
+                    table_rules=reply.free_table_rules,
+                )
+            except free_engine.ProviderError as exc:
+                reply.is_error = True
+                reply.error = str(exc)
+                note = f"\n\n{reply.error}"
+                reply.text += note
+                timeline.text(note)
         shared.flush_draft()
         persisted = session_store.finish_turn(
             turn_id, reply.text, events=timeline.blocks, session_key=session_key, failed=reply.is_error,
-            agy_usage=reply.agy_usage,
+            agy_usage=reply.agy_usage, free_attachment_result=free_result,
         )
         # 删除会话会删掉这轮的行;后续旧流即使拿着被 SQLite 复用的 id 也必须止步，
         # 不得借 set_last_error / usage / sink.done 把已删除会话重新建回来。
