@@ -314,9 +314,13 @@ async def worktree_dirty_summary(session_key: str) -> dict | None:
     归档/删除前调用:有未提交改动(含未跟踪)或分支有独立提交时,删 worktree 会
     丢这些内容,必须先告知用户。返回 {"uncommitted": n, "untracked": n, "commits": n}。
     """
+    from . import repository_cleanup
+
     path = session_store.get_worktree(session_key)
-    if not path or not os.path.isdir(path):
+    if not path or not os.path.isdir(path) or session_store.get_chat_engine(session_key) == "free":
         return None
+    if Path(path) in await asyncio.to_thread(repository_cleanup.retained_copy_paths, isolated_only=True):
+        return None  # 保留不是「干净」，归档预览另列为未检查。
     root = config.execution_project_root_for(session_key)
     if not (root and os.path.isdir(root)):
         return None
@@ -340,6 +344,8 @@ async def preview_session_cleanup(session_key: str, *, locked_owner: str | None 
     """收尾只预览，删除聊天不代表授权删除代码和本地配置。"""
     from . import repository_cleanup
 
+    if session_store.get_chat_engine(session_key) == "free":
+        return repository_cleanup.isolated_inventory(session_key)
     policy = f"归档满五天回收可重建副本；{ARCHIVE_EXPIRY_NOTICE}"
     results = await repository_cleanup.collect_session(session_key, preview=True, locked_owner=locked_owner)
     if archived:
@@ -351,8 +357,13 @@ async def preview_session_cleanup(session_key: str, *, locked_owner: str | None 
             row["reason"] = policy if row["reason"] == repository_cleanup.PREVIEW_REASON else f"{row['reason']}；{policy}"
     path = session_store.get_worktree(session_key)
     if path:
-        reason = policy if archived else "开发工作树保留，未删除代码"
-        results.append({"path": path, "removed": False, "reason": reason})
+        held = Path(path) in await asyncio.to_thread(repository_cleanup.retained_copy_paths, isolated_only=True)
+        if held:
+            results.append({"path": path, "removed": False, "inventory_only": True,
+                            "isolated_hold": True, "reason": repository_cleanup.ISOLATED_HOLD})
+        else:
+            reason = policy if archived else "开发工作树保留，未删除代码"
+            results.append({"path": path, "removed": False, "reason": reason})
     return results
 
 

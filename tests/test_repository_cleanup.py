@@ -105,6 +105,98 @@ async def test_business_archive_warns_before_starting_cleanup_timer(isolated, mo
 
 
 @pytest.mark.anyio
+async def test_free_archive_preserves_copies_across_engine_switch_and_skips_git(isolated, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from vococo.gateway.adapters.web import WebAdapter
+
+    _, key, binding = await setup(isolated)
+    session_store.set_chat_engine(key, "free", "deepseek-flash")
+    local = binding.checkout / ".env.local"
+    local.write_text("FIXTURE=local\n")
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    monkeypatch.setattr(agents, "agent_for_session", lambda *_: pytest.fail("不得推断原仓归属"))
+    monkeypatch.setattr(cleanup, "_binding", lambda *_: pytest.fail("不得调用旧 Git 副本探查"))
+    monkeypatch.setattr(worktree, "worktree_dirty_summary", lambda *_: pytest.fail("不得调用旧 Git 状态"))
+    app = web.Application()
+    adapter = WebAdapter()
+    app.router.add_post("/conv/archive", adapter._handle_conv_archive)
+    app.router.add_post("/conv/git/branch", adapter._handle_conv_git_branch)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post("/conv/git/branch", json={"conv": key, "name": "fixture"})
+        assert response.status == 409 and "未运行 Git" in (await response.json())["error"]
+        response = await client.post("/conv/archive", json={"conv": key})
+        assert response.status == 200
+        data = await response.json()
+        assert data["ok"] and data["warning"] and "不参与自动回收" in data["msg"]
+        assert data["cleanup"][0]["isolated_hold"]
+
+    assert binding.checkout in cleanup.retained_copy_paths(isolated_only=True)
+    assert binding.checkout not in cleanup.retained_copy_paths()
+    session_store.set_chat_engine(key, "sdk", "deepseek-flash")
+    with session_store._conn() as conn:
+        conn.execute("UPDATE session_archive_times SET archived_at=? WHERE session_key=?", (time.time() - 11 * 86400, key))
+    row, = await cleanup.sweep()
+    assert not row["removed"] and row["reason"] == cleanup.ISOLATED_HOLD
+    assert local.read_text() == "FIXTURE=local\n"
+
+    from vococo.cron import scheduler
+
+    monkeypatch.setattr(scheduler, "load_jobs", lambda: [])
+    session_store.set_chat_engine(key, "free", "deepseek-flash")
+    response = await adapter._delete_session({"conv": key})
+    assert response.status == 200 and session_store.is_deleted_web_session(key)
+    assert binding.checkout in cleanup.retained_copy_paths()
+    assert local.read_text() == "FIXTURE=local\n"
+
+
+@pytest.mark.anyio
+async def test_legacy_session_lifecycle_lock_blocks_archive_branch_and_engine_switch(isolated, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from vococo.gateway import settings_store
+    from vococo.gateway.adapters.web import WebAdapter
+
+    conv = "legacy-lifecycle"
+    key = config.resolve_session_key("web", conv)
+    assert not session_store.session_binding(key)
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    monkeypatch.setattr(settings_store, "get_web_default_model", lambda: "deepseek-flash")
+    adapter = WebAdapter()
+    app = web.Application()
+    app.add_routes([web.post("/conv/archive", adapter._handle_conv_archive),
+                    web.post("/conv/git/branch", adapter._handle_conv_git_branch),
+                    web.post("/chat-engine", adapter._handle_engine_switch)])
+    async with TestClient(TestServer(app)) as client:
+        with locks.lifecycle_lease(locks.session_digest(key)):
+            for endpoint, payload in (
+                ("/conv/archive", {}), ("/conv/git/branch", {"name": "sample"}),
+                ("/chat-engine", {"engine": "free", "previous_model": "deepseek-flash"}),
+            ):
+                response = await client.post(endpoint, json={"conv": conv, **payload})
+                assert response.status == 409, await response.text()
+    assert session_store.get_chat_engine(key) == "sdk"
+    assert session_store._conn().execute("SELECT archived_at FROM session_archive_times WHERE session_key=?", (key,)).fetchone() is None
+
+
+@pytest.mark.anyio
+async def test_free_archive_fails_closed_when_hold_cannot_be_recorded(isolated, monkeypatch):
+    from vococo.gateway.adapters.web import WebAdapter
+
+    _, key, binding = await setup(isolated)
+    session_store.set_chat_engine(key, "free", "deepseek-flash")
+
+    def no_record(*_, **__):
+        raise OSError("fixture write failure")
+
+    monkeypatch.setattr(cleanup, "record_retained_session", no_record)
+    response = await WebAdapter()._set_isolated_archive(key, True)
+    assert response.status == 503
+    assert session_store._conn().execute("SELECT archived_at FROM session_archive_times WHERE session_key=?", (key,)).fetchone() is None
+    assert binding.checkout.is_dir()
+
+
+@pytest.mark.anyio
 async def test_uninitialized_copy_is_inventory_only_in_archive_preview(isolated):
     _, key, binding = await setup(isolated)
     pending = binding.checkout.parent / ".initializing-unfinished"

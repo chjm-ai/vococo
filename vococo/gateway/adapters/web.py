@@ -1900,11 +1900,17 @@ class WebAdapter:
         if (body.get("previous_model") != model or
                 body.get("engine_segment") != session_store.engine_context(key).get("segment")):
             return web.json_response({"error": "模型或引擎已变化，请刷新后重试。"}, status=409)
-        if engine == free_engine.FREE and (not free_engine.accepts_session(key) or not free_engine.model_credentials(model)):
-            return web.json_response({"error": "自研引擎需使用已接入的模型，暂支持普通网页聊天和任务。"}, status=400)
         if engine == free_engine.SDK and session_store.get_chat_engine(key) != free_engine.FREE:
             return web.json_response({"ok": True, **session_store.session_summary(key)})
-        session_store.set_chat_engine(key, engine, model)
+        from ...core.repository_locks import bound_session_lease
+
+        try:
+            with bound_session_lease(key):
+                if engine == free_engine.FREE and (not free_engine.accepts_session(key) or not free_engine.model_credentials(model)):
+                    return web.json_response({"error": "自研引擎需使用已接入的模型，暂支持普通网页聊天和任务。"}, status=400)
+                session_store.set_chat_engine(key, engine, model)
+        except BlockingIOError:
+            return web.json_response({"error": "仓库正在执行或检查，请稍后再切换引擎。"}, status=409)
         self.chat_route_changed(conv)
         return web.json_response({"ok": True, **session_store.session_summary(key)})
 
@@ -3498,17 +3504,22 @@ class WebAdapter:
                 if current and current["status"] not in bg_tasks.TERMINAL_STATUSES:
                     return web.json_response({"ok": False, "error": "任务仍在停止，请稍后再试"}, status=409)
             from ...core import repository_cleanup, worktree
-            from ...core.repository_locks import lease, session_digest
+            from ...core.repository_locks import lease, lifecycle_lease, session_digest
             from ...memory import agents
 
+            if session_store.get_chat_engine(key) == free_engine.FREE:
+                owner_id = session_store.session_binding(key).get("agent_id")
+                owner_id = owner_id if agents.valid_id(owner_id) else None
+            else:
+                try:
+                    owner = agents.agent_for_session(key)
+                except ValueError:
+                    owner = None
+                owner_id = owner["id"] if owner else None
+            digest = session_digest(key)
+            lock = lease(owner_id, digest, exclusive=True) if owner_id else nullcontext()
             try:
-                owner = agents.agent_for_session(key)
-            except ValueError:
-                owner = None
-            owner_id = owner["id"] if owner else None
-            lock = lease(owner_id, session_digest(key), exclusive=True) if owner_id else nullcontext()
-            try:
-                with lock:
+                with lifecycle_lease(digest), lock:
                     # 收尾期间禁止新执行或新建副本；回执写入失败时不删除会话绑定。
                     cleanup = await worktree.remove_worktree(key, locked_owner=owner_id) or []
                     await asyncio.to_thread(repository_cleanup.record_retained_session, key, cleanup)
@@ -3551,16 +3562,24 @@ class WebAdapter:
         # 先确保该会话有独立 worktree,再在它自己的目录里建分支 —— 只影响本会话,不动别人。
         # Git 项目建 worktree 失败时拒绝操作，禁止 checkout 到主检出目录。
         key = config.resolve_session_key("web", str(body.get("conv") or ""))
-        from ...core.repository_locks import session_lease
+        from ...core.repository_locks import lifecycle_lease, session_digest, session_lease
 
-        async with session_lease(key):
-            if self.session_closing(key):
-                return web.json_response({"error": "会话已删除或正在删除"}, status=409)
-            return await self._create_session_branch(key, name)
+        try:
+            with lifecycle_lease(session_digest(key)):
+                if session_store.get_chat_engine(key) == free_engine.FREE:
+                    return await self._create_session_branch(key, name)
+                async with session_lease(key):
+                    if self.session_closing(key):
+                        return web.json_response({"error": "会话已删除或正在删除"}, status=409)
+                    return await self._create_session_branch(key, name)
+        except BlockingIOError:
+            return web.json_response({"error": "仓库正在执行或检查，请稍后再建分支。"}, status=409)
 
     async def _create_session_branch(self, key: str, name: str) -> web.Response:
         from ...core import tasks, worktree
 
+        if session_store.get_chat_engine(key) == free_engine.FREE:
+            return web.json_response({"error": "自研引擎尚未接入隔离建分支，未运行 Git。"}, status=409)
         if not name or name.startswith("-") or " " in name:
             return web.json_response({"error": "分支名非法"}, status=400)
         task = tasks.task_for_session(key)
@@ -3633,19 +3652,45 @@ class WebAdapter:
         archived = bool(body.get("archived", True))
         force = bool(body.get("force", False))
         session_key = config.resolve_session_key("web", conv)
-        if not archived:
-            from ...core.repository_locks import session_lease
+        from ...core.repository_locks import bound_session_lease
 
-            async with session_lease(session_key):
+        try:
+            with bound_session_lease(session_key) as owner_id:
                 if self.session_closing(session_key):
                     return web.json_response({"ok": False, "error": "会话已删除或正在删除"}, status=409)
+                if session_store.get_chat_engine(session_key) == free_engine.FREE:
+                    return await self._set_isolated_archive(session_key, archived)
+                if archived:
+                    return await self._archive_sdk_session(session_key, force, owner_id)
                 session_store.set_conv_archived(session_key, False)
-            return web.json_response({"ok": True})
+                return web.json_response({"ok": True})
+        except BlockingIOError:
+            return web.json_response({"ok": False, "error": "仓库正在执行或检查，请稍后再操作。"}, status=409)
+
+    async def _set_isolated_archive(self, session_key: str, archived: bool) -> web.Response:
+        from ...core import repository_cleanup
+
+        cleanup = repository_cleanup.isolated_inventory(session_key) if archived else []
+        if cleanup:
+            try:
+                await asyncio.to_thread(repository_cleanup.record_retained_session, session_key, cleanup,
+                                        archive_only=True)
+            except (OSError, ValueError):
+                return web.json_response({"ok": False, "error": "无法记录保留的仓库副本，未归档。"}, status=503)
+        if self.session_closing(session_key):
+            return web.json_response({"ok": False, "error": "会话已删除或正在删除"}, status=409)
+        session_store.set_conv_archived(session_key, archived)
+        if cleanup:
+            return web.json_response({"ok": True, "warning": True, "cleanup": cleanup,
+                                      "msg": repository_cleanup.ISOLATED_HOLD})
+        return web.json_response({"ok": True, "cleanup": []})
+
+    async def _archive_sdk_session(self, session_key: str, force: bool, owner_id: str | None) -> web.Response:
         # 归档只收起会话，开发副本统一交每日安全巡检，不绕过观察期和租约。
-        from ...core import worktree  # 懒加载
+        from ...core import worktree
 
         dirty = await worktree.worktree_dirty_summary(session_key)
-        cleanup = await worktree.preview_session_cleanup(session_key)
+        cleanup = await worktree.preview_session_cleanup(session_key, locked_owner=owner_id)
         if self.session_closing(session_key):
             return web.json_response({"ok": False, "error": "会话已删除或正在删除"}, status=409)
         warning = bool(dirty) or any(row.get("need_confirm") for row in cleanup)
