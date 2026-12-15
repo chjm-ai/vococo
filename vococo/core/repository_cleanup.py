@@ -17,12 +17,13 @@ from pathlib import Path
 from .. import config
 from ..memory import session_store
 from . import business_repositories as repositories, development_cleanup, storage_maintenance
-from .repository_locks import lease, session_digest
+from .repository_locks import lease, lifecycle_lease, session_digest
 
 logger = logging.getLogger(__name__)
 _DAY = 86400
 _ORPHAN_REVIEW_GRACE = 7 * _DAY
 PREVIEW_REASON = "初步检查通过，仍需复核进程和文件，暂不回收"
+ISOLATED_HOLD = "自研会话仓库副本保留，未读取 Git 状态，不参与自动回收。"
 
 
 def _sessions() -> dict:
@@ -153,11 +154,17 @@ def _collect_path(path: Path, *, closing: bool = False, preview: bool = False,
     if (closing or preview) and path.name.startswith(".initializing-"):
         return dict(result, inventory_only=True, reason="初始化残留，仅列清单")
     try:
-        owner = path.parent.parent.name
-        lock = nullcontext() if owner == locked_owner else lease(owner, path.parent.name, exclusive=True)
-        with lock:
+        owner, digest = path.parent.parent.name, path.parent.name
+        lock = nullcontext() if owner == locked_owner else lease(owner, digest, exclusive=True)
+        lifecycle = nullcontext() if closing or preview else lifecycle_lease(digest)
+        with lifecycle, lock:
             with session_store._db.read_connection():
                 states = _sessions()
+                state = states.get(path.parent.name)
+                if state and session_store.get_chat_engine(state[0]) == "free":
+                    return dict(result, inventory_only=True, reason=ISOLATED_HOLD)
+            if path in retained_copy_paths(isolated_only=True):
+                return dict(result, inventory_only=True, reason=ISOLATED_HOLD)
             if not closing and not _eligible(path, states):
                 result["reason"] = "会话已恢复活跃"
                 return result
@@ -239,8 +246,20 @@ def _candidates(states: dict, only: str | None = None):
             yield path
 
 
+def isolated_inventory(session_key: str) -> list[dict]:
+    # 只列出会话绑定和专用目录，不解析工作树、不访问原仓、不推断 Agent 模式。
+    paths = {str(path) for path in _candidates({}, session_digest(session_key))}
+    primary = session_store.get_worktree(session_key)
+    if primary and Path(primary).is_absolute():
+        paths.add(primary)
+    return [{"path": path, "removed": False, "inventory_only": True,
+             "isolated_hold": True, "reason": ISOLATED_HOLD} for path in sorted(paths)]
+
+
 async def collect_session(session_key: str, *, preview: bool = False,
                           locked_owner: str | None = None) -> list[dict]:
+    if session_store.get_chat_engine(session_key) == "free":
+        return isolated_inventory(session_key)
     states = _sessions()
     digest = session_digest(session_key)
     # 归档/删除调用属于明确收尾，但不能回收仍在运行或排队的任务。
@@ -259,23 +278,25 @@ async def collect_session(session_key: str, *, preview: bool = False,
     return results
 
 
-def record_retained_session(session_key: str, results: list[dict]) -> None:
-    """删除会话前落盘保留位置，写入失败则调用方不得删除绑定。"""
+def record_retained_session(session_key: str, results: list[dict], *, archive_only: bool = False) -> None:
+    """归档或删除前落盘保留位置，归档保留记录不改变原会话文件访问。"""
     if not results:
         return
     path = config.DATA_DIR / "retained-session-copies.jsonl"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("无法写入保留副本记录。")
         fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.write(json.dumps({"at": time.time(), "session": session_key, "results": results},
-                                ensure_ascii=False) + "\n")
+        handle.write(json.dumps({"at": time.time(), "session": session_key, "results": results,
+                                 "archive_only": archive_only}, ensure_ascii=False) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
 
 
-def retained_copy_paths() -> set[Path]:
-    """删除会话后绑定不再可查，保留副本仍不能成为其他会话的附件来源。"""
+def retained_copy_paths(*, isolated_only: bool = False) -> set[Path]:
+    """保留副本不能成为其他会话的附件来源；带隔离标记的副本也不得自动回收。"""
     try:
         fd = os.open(config.DATA_DIR / "retained-session-copies.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -286,8 +307,11 @@ def retained_copy_paths() -> set[Path]:
             raise ValueError("无法核对保留副本记录。")
         fcntl.flock(handle, fcntl.LOCK_SH)
         for line in handle:
-            for result in json.loads(line)["results"]:
-                if not result.get("removed"):
+            record = json.loads(line)
+            if not isolated_only and record.get("archive_only"):
+                continue
+            for result in record["results"]:
+                if not result.get("removed") and (not isolated_only or result.get("isolated_hold") is True):
                     path = Path(result["path"])
                     if path.is_absolute():
                         paths.add(path)

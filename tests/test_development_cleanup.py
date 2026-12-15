@@ -77,6 +77,33 @@ async def observe_new(root):
 
 
 @pytest.mark.anyio
+async def test_free_development_copy_never_enters_legacy_retirement(repository, monkeypatch):
+    from vococo.core import repository_cleanup
+
+    root, clock = repository
+    key, path = add_worktree(root)
+    session_store.set_chat_engine(key, "free", "deepseek-flash")
+    draft = path / "draft.txt"
+    draft.write_text("保留这份未跟踪的成果")
+    session_store.set_conv_archived(key, True)
+    clock[0] += 11 * 86400
+    monkeypatch.setattr(cleanup, "_validate", lambda *_: pytest.fail("保留副本不能进入旧 Git 检查"))
+    row, = await cleanup.sweep()
+    assert row["reason"] == repository_cleanup.ISOLATED_HOLD and not row["removed"]
+    inventory = repository_cleanup.isolated_inventory(key)
+    repository_cleanup.record_retained_session(key, inventory)
+    session_store.set_chat_engine(key, "sdk", "deepseek-flash")
+    with session_store._conn() as conn:
+        conn.execute("UPDATE session_meta SET agent_id=NULL, bound_at=NULL WHERE session_key=?", (key,))
+    row, = await cleanup.sweep()
+    assert row["reason"] == repository_cleanup.ISOLATED_HOLD and not row["removed"]
+    session_store.delete_session(key)
+    row, = await cleanup.sweep()
+    assert row["reason"] == repository_cleanup.ISOLATED_HOLD and not row["removed"]
+    assert draft.read_text() == "保留这份未跟踪的成果"
+
+
+@pytest.mark.anyio
 async def test_new_worktree_requires_full_observed_idle_period(repository):
     root, clock = repository
     key, path = await observe_new(root)
@@ -653,7 +680,7 @@ async def test_missing_execution_lease_owner_never_allows_automatic_removal(repo
     connection = session_store._conn()
     connection.execute("UPDATE session_meta SET agent_id=NULL WHERE session_key=?", (key,))
     connection.commit()
-    monkeypatch.setattr(cleanup, "_legacy_owner", lambda _: None)
+    monkeypatch.setattr(cleanup, "_validate", lambda *_: pytest.fail("归属缺失时不得探查该副本"))
     clock[0] += 30 * 86400
     assert "租约归属缺失" in (await cleanup.sweep())[0]["reason"]
     assert path.exists()

@@ -19,7 +19,7 @@ import time
 
 from .. import config
 from ..memory import session_store
-from .repository_locks import checkout_retirement_lease, lease, session_digest
+from .repository_locks import checkout_retirement_lease, lease, lifecycle_lease, session_digest
 
 ARCHIVE_GRACE = 5 * 86400
 _ARCHIVE_EXPIRY = 10 * 86400
@@ -54,9 +54,13 @@ def _roots() -> list[Path]:
 
 
 def _sessions(path: Path | None = None):
+    from .repository_cleanup import retained_copy_paths
+
+    holds = retained_copy_paths(isolated_only=True)
     path_filter = "AND m.worktree_path=? " if path is not None else ""
     rows = session_store._conn().execute(
-        "SELECT m.session_key, m.worktree_path, m.agent_id, a.archived_at, "
+        "SELECT m.session_key, m.worktree_path, CASE WHEN m.bound_at IS NOT NULL THEN m.agent_id END, "
+        "a.archived_at, m.chat_engine, "
         "MAX(COALESCE(m.bound_at,0), COALESCE(MAX(t.ts),0)) AS activity "
         "FROM session_meta m LEFT JOIN turns t ON t.session_key=m.session_key "
         "LEFT JOIN session_archive_times a ON a.session_key=m.session_key AND m.archived=1 "
@@ -64,22 +68,14 @@ def _sessions(path: Path | None = None):
         + path_filter + "GROUP BY m.session_key", (str(path),) if path is not None else (),
     )
     result: dict[str, list[dict]] = {}
-    for key, bound_path, owner, archived_at, activity in rows:
-        result.setdefault(str(Path(bound_path).expanduser().absolute()), []).append(
-            {"key": key, "owner": owner or _legacy_owner(key), "activity": float(activity),
-             "archived_at": archived_at}
+    for key, bound_path, owner, archived_at, engine, activity in rows:
+        checkout = Path(bound_path).expanduser().absolute()
+        held = engine == "free" or checkout in holds
+        result.setdefault(str(checkout), []).append(
+            {"key": key, "owner": owner, "activity": float(activity),
+             "archived_at": archived_at, "isolated_hold": held}
         )
     return result if path is None else result.get(str(path), [])
-
-
-def _legacy_owner(key: str) -> str | None:
-    from ..memory import agents
-
-    try:
-        owner = agents.agent_for_session(key)
-    except ValueError:
-        return None
-    return owner["id"] if owner else None
 
 
 def _task_state(sessions: list[dict], path: Path) -> tuple[str, float]:
@@ -142,7 +138,7 @@ def _expired_bound_paths(sessions: dict):
     # 项目从列表移除后，只补查仍有唯一到期绑定的目录，不扩大到同仓库的其它工作树。
     now = time.time()
     for value, rows in sessions.items():
-        if len(rows) != 1 or not rows[0]["owner"] or not archive_expired(rows[0]["archived_at"], now):
+        if len(rows) != 1 or not archive_expired(rows[0]["archived_at"], now):
             continue
         path = Path(value)
         if not path.is_absolute() or len(path.parents) < 4:
@@ -405,16 +401,25 @@ def _inspect(root: Path, path: Path, sessions: list[dict], state: dict, now: flo
 
 
 def _collect(root: Path, path: Path, sessions: list[dict], state: dict, now: float) -> dict:
+    from .repository_cleanup import ISOLATED_HOLD, retained_copy_paths
+
     result = {"path": str(path), "removed": False, "reason": ""}
     try:
         with ExitStack() as stack:
-            for row in sorted(sessions, key=lambda item: item["key"]):
-                if row["owner"]:
-                    stack.enter_context(lease(row["owner"], session_digest(row["key"]), exclusive=True))
+            keys = sorted(row["key"] for row in sessions)
+            for key in keys:
+                stack.enter_context(lifecycle_lease(session_digest(key)))
             if sessions != _current_sessions(path):
                 result["reason"] = "会话绑定或状态已变化，稍后复查"
                 return result
-            if len(sessions) == 1 and sessions[0]["owner"] and archive_expired(sessions[0]["archived_at"], now):
+            held = any(row.get("isolated_hold") for row in sessions) if sessions else path in retained_copy_paths(isolated_only=True)
+            if held:
+                return dict(result, inventory_only=True, reason=ISOLATED_HOLD)
+            if any(not row["owner"] for row in sessions):
+                return dict(result, inventory_only=True, reason="租约归属缺失，仅列清单")
+            for row in sessions:
+                stack.enter_context(lease(row["owner"], session_digest(row["key"]), exclusive=True))
+            if len(sessions) == 1 and archive_expired(sessions[0]["archived_at"], now):
                 _finish_expired_collection(root, path, sessions, result)
                 return result
             result.update(_inspect(root, path, sessions, state, now))

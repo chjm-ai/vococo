@@ -32,6 +32,26 @@ def lease(agent_id: str, digest: str, *, exclusive: bool = False):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def lifecycle_lease(digest: str):
+    """兼容尚无持久 Agent 归属的历史会话，串行化引擎切换与仓库收尾。"""
+    return lease("session-lifecycle", digest, exclusive=True)
+
+
+@contextmanager
+def bound_session_lease(session_key: str):
+    """先锁收尾，再按持久归属锁执行，不通过 Agent 策略判断去探查 Git。"""
+    from ..memory import agents, session_store
+
+    digest = session_digest(session_key)
+    with lifecycle_lease(digest):
+        owner = session_store.session_binding(session_key).get("agent_id")
+        if agents.valid_id(owner):
+            with lease(owner, digest, exclusive=True):
+                yield owner
+        else:
+            yield None
+
+
 @asynccontextmanager
 async def _wait_lease(key):
     lock = None
