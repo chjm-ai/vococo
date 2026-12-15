@@ -1498,6 +1498,23 @@ def latest_attachment_turn(session_key: str, *, floor: int) -> tuple | None:
     ).fetchone()
 
 
+def attachment_answer_at_head(session_key: str, source_id: int, *, before_id: int | None = None) -> str | None:
+    """只读恰为当前上一轮的附件答案，不把更早的答案冒充上一轮。"""
+    c = _conn()
+    head = "SELECT MAX(id) FROM turns WHERE session_key=? AND id>? AND user_text!=''"
+    args = (session_key, _watermark(c, session_key))
+    if before_id is not None:
+        head += " AND id<?"
+        args += (before_id,)
+    row = c.execute(
+        "SELECT assistant_text FROM turns WHERE id=? AND session_key=? AND id=(" + head + ") "
+        "AND in_progress=0 AND failed=0 AND replay_excluded=1 AND free_file_replay IS NOT NULL "
+        "AND COALESCE(source_access,'{}')='{}' AND length(assistant_text) BETWEEN 1 AND 16000",
+        (source_id, session_key, *args),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,
                       limit: int | None = None, text_only: bool = False) -> list[tuple]:
     """只读当前会话的已保存聊天；旧工具流程和受限来源不跨引擎交接。"""
