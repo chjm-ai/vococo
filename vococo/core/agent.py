@@ -425,6 +425,7 @@ class AgentReply:
     stream_tokens: int = 0
     budget_exceeded: bool = False  # 本轮是否因超出 token_budget 被提前停止
     agy_usage: dict[str, str | int] | None = None  # 原生网页轮次，独立于 SDK 用量
+    free_table_rules: str | None = None  # 自研核算工具实际执行的唯一规则，不代表回复已验证
 
 
 # 「静默看门狗」收尾说明的开头。describe_llm_error 按它认这句话,不再套「出了点问题」的泛化前缀

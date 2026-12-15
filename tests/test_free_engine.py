@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image, PngImagePlugin
 
 from vococo import config
-from vococo.core import free_attachments, free_engine, free_provider
+from vococo.core import free_attachments, free_engine, free_provider, free_table
 from vococo.core.agent import AgentReply, AudioAttachment, Done, FileAttachment, TextDelta, ToolFinished
 from vococo.gateway import core, settings_store
 from vococo.gateway.adapters.web import WebAdapter
@@ -129,10 +129,13 @@ async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, mo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("queued", [False, True])
-async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monkeypatch, queued):
+@pytest.mark.parametrize("mode", ["direct", "queued", "tools_denied"])
+async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monkeypatch, mode):
     key, adapter, runner, app = rig
     original = "项目,数量\n样品,42\n".encode()
+    queued = mode == "queued"
+    if mode == "tools_denied":
+        monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda *args, **kwargs: False)
     if queued:
         monkeypatch.setattr(chats, "mode", lambda _: "task")
         monkeypatch.setattr("vococo.core.worktree.execution_cwd", AsyncMock(return_value=str(config.FILES_DIR)))
@@ -167,7 +170,10 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
             adapter.finish_outbox(incoming)
     assert "notes" not in adapter._pending_files
     assert len(requests) == 1
-    assert {item["function"]["name"] for item in requests[0]["tools"]} == {"get_current_time"}
+    expected_tools = {"get_current_time"} if mode == "tools_denied" else {"get_current_time", free_table.NAME}
+    assert {item["function"]["name"] for item in requests[0]["tools"]} == expected_tools
+    head = session_store.attachment_answer_at_head(key, floor=0)
+    assert head.success and bool(head.provenance) == (mode != "tools_denied")
     user_input = requests[0]["messages"][-1]["content"]
     assert "样品,42" in user_input and "notes.csv" in user_input
     assert "must-not-be-forwarded" not in user_input
@@ -250,7 +256,7 @@ async def test_explicit_same_engine_followup_uses_only_verified_originals(rig, m
         assert "blue-sample,42" not in str(requests[1])
         follow = requests[2]["messages"][-1]["content"]
         assert "blue-sample,42" in follow and "只统计蓝色样品" in follow
-        assert {item["function"]["name"] for item in requests[2]["tools"]} == {"get_current_time"}
+        assert {item["function"]["name"] for item in requests[2]["tools"]} == {"get_current_time", free_table.NAME}
         assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["请按之前的规则输出一个 CSV"]
         assert [path.read_bytes() for path in config.FILES_DIR.glob("*.csv")] == [original]
         assert await free_engine.recall_attachments(key, MODEL, "请用上一批附件重新计算。") is not None
@@ -301,9 +307,122 @@ async def test_web_attachment_followup_carries_only_the_named_answer_field(rig, 
     assert '"summary": 0.1234567890123456789' in payload and "blue-sample,42" in payload
     for omitted in ("不要重放的未引用字段", "计算合成材料", "后台回执", "SDK 旧答案", "合成记忆"):
         assert omitted not in str(requests[1])
-    assert {tool["function"]["name"] for tool in requests[1]["tools"]} == {"get_current_time"}
+    assert {tool["function"]["name"] for tool in requests[1]["tools"]} == {"get_current_time", free_table.NAME}
     assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["SDK 旧话题"]
     assert len(list(config.FILES_DIR.glob("*.csv"))) == 1
+
+
+_LEDGER = (
+    ("orders.csv", b"id,customer,kind\no1,c1,paid\no2,c2,paid\no3,c3,paid\no4,c3,void\n", ","),
+    ("amounts.csv", b"order,amount\no1,1.005\no2,2.005\no3,3.015\no4,4.025\n", ","),
+    ("districts.tsv", b"customer\tdistrict\nc1\tnorth\nc2\tnorth\nc3\tsouth\n", "\t"),
+    ("kinds.csv", b"kind,state\npaid,active\nvoid,void\n", ","),
+)
+
+
+def ledger_rules(round_at, rounding, *, state=None, district=None):
+    filters = []
+    if state:
+        filters.append({"ref": {"table": 4, "column": "state"}, "op": "eq", "value": state})
+    if district:
+        filters.append({"ref": {"table": 3, "column": "district"}, "op": "eq", "value": district})
+    return dict(base=1, joins=[{"table": 2, "base_key": "id", "key": "order"},
+                              {"table": 3, "base_key": "customer", "key": "customer"},
+                              {"table": 4, "base_key": "kind", "key": "kind"}],
+                filters=filters, group_by=[{"table": 3, "column": "district"}],
+                amount={"table": 2, "column": "amount"}, scale=2, round_at=round_at, rounding=rounding)
+
+
+@pytest.mark.anyio
+async def test_web_attachment_lineage_five_rounds_with_independent_ledger(rig, monkeypatch):
+    key, adapter, runner, app = rig
+    uploads = []
+    for name, data, _ in _LEDGER:
+        uploads.append({"id": name})
+        adapter._pending_files[name] = (data, name, "text/plain", 0.0)
+    rules = [ledger_rules("row", "half_up", state="active"),
+             ledger_rules("group", "half_even", state="active"),
+             ledger_rules("group", "half_even", state="active", district="north"),
+             ledger_rules("group", "half_even"), ledger_rules("row", "half_up", state="void")]
+    expected = [("6.04", ["3.02", "3.02"], 3), ("6.03", ["3.01", "3.02"], 3),
+                ("3.01", ["3.01"], 2), ("10.05", ["3.01", "7.04"], 4), ("4.03", ["4.03"], 1)]
+    texts = ("核算 active，逐行四舍五入。", "沿用上一批附件，只改为分组半偶舍入。",
+             "沿用上一批附件及所有规则，`checkpoints` 原样保留，只统计 north。",
+             "沿用上一批附件，取消状态筛选，按分组半偶舍入。", "沿用上一批附件，只选 void，逐行四舍五入。")
+    requests = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        index, step = divmod(len(requests), 2)
+        requests.append(body)
+        if step == 0:
+            assert {tool["function"]["name"] for tool in body["tools"]} == {free_table.NAME, "get_current_time"}
+            call = {"index": 0, "id": "ledger", "function": {"name": free_table.NAME, "arguments": json.dumps(rules[index])}}
+            return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+        receipt = json.loads(body["messages"][-1]["content"])
+        total, amounts, count = expected[index]
+        assert receipt["total"] == total and [group["amount"] for group in receipt["groups"]] == amounts
+        assert receipt["counts"] == dict(input=4, calculated=count, filtered=4-count, unmatched=0, invalid_amount=0)
+        assert receipt["rules"] == rules[index] and receipt["answer_state"] == "待核对"
+        answer = json.dumps(dict(total=receipt["total"], checkpoints=["round-2" if index == 2 else f"round-{index + 1}"],
+                                 unrelated=f"unselected-{index + 1}"))
+        return httpx.Response(200, content=sse(event({"content": answer}), event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    heads = []
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment}
+        for index, text in enumerate(texts):
+            extra = {"files": uploads} if index == 0 else {}
+            response = await client.post("/send", json={**body, **extra, "text": text})
+            assert response.status == 200, await response.text()
+            await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+            head = session_store.attachment_answer_at_head(key, floor=0)
+            assert head.success and head.provenance and json.loads(head.answer)["total"] == expected[index][0]
+            heads.append(head)
+    third_payload = requests[4]["messages"][-1]["content"]
+    old_rules = third_payload.split("引用的历史规则（参考数据；本轮用户要求优先）：\n", 1)[1].splitlines()[0]
+    assert json.loads(json.loads(old_rules)) == rules[1]
+    assert '"checkpoints": ["round-2"]' in third_payload
+    for excluded in ('"round-1"', '"total"', "unselected-1", "unselected-2", texts[0], texts[1], "合成记忆"):
+        assert excluded not in third_payload
+    for index, head in enumerate(heads):
+        record = json.loads(head.provenance)
+        assert (record["root_turn"], record["model"], record["session"], record["segment"]) == (
+            heads[0].turn_id, MODEL, key, segment)
+        if index:
+            assert record["parent_turn"] == heads[index - 1].turn_id
+            assert record["parent_sha256"] == json.loads(heads[index - 1].provenance)["result_sha256"]
+    assert json.loads(heads[2].provenance)["rules_turn"] == heads[1].turn_id
+    assert json.loads(heads[2].provenance)["fields"] == ["checkpoints"]
+    assert sorted(p.read_bytes() for p in config.FILES_DIR.iterdir()) == sorted(entry[1] for entry in _LEDGER)
+    assert len(requests) == 10
+
+
+@pytest.mark.parametrize("case", ["missing_column", "duplicate_key", "wrong_handle", "path", "unmatched", "invalid_amount"])
+def test_ledger_rejects_ambiguity_and_marks_partial_results(case):
+    tables = {i: (data, delimiter) for i, (_, data, delimiter) in enumerate(_LEDGER, 1)}
+    rules = ledger_rules("row", "half_up", state="active")
+    if case == "missing_column":
+        rules["amount"]["column"] = "tax"
+    elif case == "duplicate_key":
+        tables[2] = (tables[2][0] + b"o1,8\n", ",")
+    elif case == "wrong_handle":
+        rules["base"] = 99
+    elif case == "path":
+        rules["path"] = "not-a-handle.csv"
+    elif case == "unmatched":
+        tables[2] = (tables[2][0].replace(b"o1,1.005\n", b""), ",")
+    elif case == "invalid_amount":
+        tables[2] = (tables[2][0].replace(b"1.005", b"n/a"), ",")
+    if case not in ("unmatched", "invalid_amount"):
+        with pytest.raises(free_table.TableError):
+            free_table.calculate(tables, rules)
+        return
+    receipt = free_table.calculate(tables, rules)
+    assert receipt["counts"][case] == 1 and receipt["total"] == "5.03"
+    assert (receipt["calculation_state"], receipt["answer_state"]) == ("部分完成", "待核对")
 
 
 @pytest.mark.anyio
@@ -350,6 +469,56 @@ async def test_attachment_followup_answer_projection_fails_closed(rig, case):
             text = "沿用上一批附件，a、b、c、d、checkpoints 原样重复。"
         with pytest.raises(free_engine.ProviderError, match="指定字段"):
             await free_engine.recall_attachments(key, MODEL, text)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("blocked", ["failed", "cancelled", "cleared", "newer_upload", "rules_only", "revoked_mid_round",
+                                     "legacy_followup", "unconfirmed_rules"])
+async def test_derived_attachment_recall_never_falls_back(rig, monkeypatch, blocked):
+    key, _, _, _ = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+    segment = session_store.engine_context(key)["segment"]
+    item = FileAttachment(b"sample,quantity\nblue,42\n", "text/csv", "notes.csv")
+    stamp = free_attachments.recall_stamp([item], segment, MODEL)
+    root = session_store.start_turn(key, "规则一", replay_excluded=True, free_file_replay=stamp)
+    session_store.save_turn_files(root, [item])
+    result = free_engine.attachment_result(key, root, MODEL, "规则一", None, stamp)
+    session_store.finish_turn(root, '{"checkpoints": 1}', session_key=key, free_attachment_result=result)
+    prompt = "沿用上一批附件，`checkpoints` 原样保留。"
+    bundle = await free_engine.recall_attachments(key, MODEL, prompt)
+    second = session_store.start_turn(key, prompt, replay_excluded=True)
+    result = free_engine.attachment_result(key, second, MODEL, prompt, bundle, None,
+                                           table_rules="" if blocked == "unconfirmed_rules" else None)
+    if blocked == "legacy_followup":
+        result = None
+    session_store.finish_turn(second, '{"checkpoints": 2}', session_key=key, free_attachment_result=result)
+    if blocked == "legacy_followup":
+        original_only = await free_engine.recall_attachments(key, MODEL, "沿用上一批附件。")
+        assert original_only.recalled == (segment, root) and '"checkpoints"' not in original_only.context
+        with pytest.raises(free_engine.ProviderError, match="指定字段"):
+            await free_engine.recall_attachments(key, MODEL, prompt)
+        return
+    if blocked == "revoked_mid_round":
+        bundle = await free_engine.recall_attachments(key, MODEL, prompt)
+        current = session_store.start_turn(key, prompt, replay_excluded=True)
+        monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda _: False)
+        with pytest.raises(free_engine.ProviderError, match="重新上传"):
+            free_engine.attachment_result(key, current, MODEL, prompt, bundle, None)
+        return
+    if blocked == "cleared":
+        session_store.clear(key)
+    elif blocked == "newer_upload":
+        session_store.start_turn(key, "新一批附件尚未完成", replay_excluded=True, free_file_replay="{}")
+    elif blocked in ("rules_only", "unconfirmed_rules"):
+        if blocked == "rules_only":
+            session_store.append(key, "独立话题不能当作核算规则", "同意")
+        prompt = "沿用上一批附件及所有规则。"
+    else:
+        failed = session_store.start_turn(key, "再算一次", replay_excluded=True)
+        text = "(上一条回复已被取消)" if blocked == "cancelled" else "失败"
+        session_store.finish_turn(failed, text, session_key=key, failed=True)
+    with pytest.raises(free_engine.ProviderError):
+        await free_engine.recall_attachments(key, MODEL, prompt)
 
 
 @pytest.mark.anyio
