@@ -968,14 +968,55 @@ async def test_only_matching_live_approval_escapes_the_gateway(rig):
 
 
 @pytest.mark.anyio
-async def test_repeated_side_effect_reuses_result_and_does_not_execute_twice():
-    run = AsyncMock(return_value=(True, "已执行"))
+async def test_side_effect_without_host_execution_is_not_sent():
+    run = AsyncMock()
     tools = type("Tools", (), {"run": run})()
     turn = free_engine.Turn(MODEL)
-    assert await turn.invoke(tools, "run_command", {"cwd": "a", "command": "test"}) == (True, "已执行")
-    ok, result = await turn.invoke(tools, "run_command", {"command": "test", "cwd": "a"})
-    assert ok and "未重复执行" in result
-    assert run.await_count == 1
+    ok, result = await turn.invoke(tools, "run_command", {"cwd": "a", "command": "test"})
+    assert not ok and "没有活跃的宿主执行" in result
+    run.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("budget", ["tokens", "wall", "exact_stop"])
+async def test_free_task_budget_stops_before_next_tool_and_preserves_checkpoint(rig, monkeypatch, budget):
+    from vococo.core import dispatch
+
+    key, adapter, runner, app = rig
+    monkeypatch.setenv("VOCOCO_TASK_DISPATCH_V2", "1")
+    monkeypatch.setenv("VOCOCO_TASK_CHAIN_TOKEN_BUDGET", "9")
+    monkeypatch.setattr(chats, "mode", lambda _: "task")
+    if budget == "wall":
+        monkeypatch.setattr(free_engine, "_MAX_EXECUTION_SECONDS", 0)
+    requests = []
+
+    def provider(req):
+        requests.append(req)
+        usage = {"usage": {"prompt_tokens": 7, "completion_tokens": 2}}
+        if budget == "exact_stop":
+            return httpx.Response(200, content=sse(event({"content": "合成回复完成"}), event(finish="stop"), usage))
+        call = {"index": 0, "id": "clock", "function": {"name": "get_current_time", "arguments": "{}"}}
+        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls"), usage))
+
+    tool = AsyncMock(side_effect=AssertionError("预算用尽后不得运行工具"))
+    monkeypatch.setattr(free_engine.free_tools.Tools, "run", tool)
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对合成结果"}
+        response = await client.post("/send", json=body)
+        assert response.status == 200, await response.text()
+        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+    tool.assert_not_awaited()
+    assert len(requests) == (0 if budget == "wall" else 1)
+    completed = budget == "exact_stop"
+    assert ("合成回复完成" if completed else "预算") in session_store.load_recent(key)[-1].assistant
+    execution = dispatch.current(key)
+    checkpoint = session_store._conn().execute("SELECT free_execution_id,free_checkpoint FROM turns WHERE id=?",
+                                               (execution["turn_id"],)).fetchone()
+    assert checkpoint[0] == execution["id"] and execution["state"] == ("completed" if completed else "failed")
+    assert json.loads(checkpoint[1])["status"] == ("model_stopped" if completed else "budget")
+    assert dispatch.usage_tokens(execution["root_id"]) == (0 if budget == "wall" else 9)
 
 
 def test_isolated_model_switch_does_not_leak_old_history(rig):

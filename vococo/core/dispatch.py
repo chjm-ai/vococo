@@ -376,10 +376,10 @@ def tree(session: str) -> dict:
             "usage_tokens": usage_tokens(own["root_id"]) if own else 0, "children": children(session, set())}
 
 
-def finish(session: str, status: str) -> bool:
+def finish(session: str, status: str, *, turn_id: int | None = None) -> bool:
     """模型一轮结束不等于主任务结束；返回是否仍需等待后代。"""
     row = current(session)
-    if not row or row["state"] not in {"active", "claimed"}:
+    if not row or row["state"] not in {"active", "claimed"} or (turn_id is not None and row["turn_id"] != turn_id):
         return False
     c = connection()
     if status == "done":

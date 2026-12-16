@@ -8,13 +8,13 @@ from pathlib import Path
 
 from .. import config
 from ..gateway import codex_tools, settings_store
-from ..memory import agents, session_store
+from ..memory import agents, free_operations, session_store
 from ..tools import danger, repository_gate
 from . import business_repositories, free_mcp, free_table, free_workbench, isolated_git_status, worktree
 
-_CODE_EFFECTS = {"write_file", "edit_file", "run_command"}
-_WORKBENCH_WRITES = {free_workbench.CREATE, free_workbench.UPDATE}
-EFFECTS = _CODE_EFFECTS | _WORKBENCH_WRITES
+# Git 状态和表格核算是受控复核；任意命令即使叫「测试」也按副作用处理。
+_CODE_EFFECTS = {"write_file": "file", "edit_file": "file", "run_command": "command"}
+EFFECTS = {**_CODE_EFFECTS, free_workbench.CREATE: "create", free_workbench.UPDATE: "record_update"}
 _CODE_NAMES = {"list_files", "read_file", *_CODE_EFFECTS}
 _GIT_MODES = ("status", "staged_stat", "unstaged_stat")
 _MAX_RESULT = 12_000
@@ -48,12 +48,6 @@ class _SessionCodeTools(codex_tools.CodeTools):
             if repository_gate.is_prepared_write(self.key, str(candidate), str(self.cwd)):
                 roots.add(candidate.resolve())
         return roots
-
-
-def effect_args(name: str, args: dict) -> dict:
-    if name not in _WORKBENCH_WRITES:
-        return args
-    return free_workbench.effect_args(name, args)
 
 
 def attachment_read_allowed(key: str, *, draft_owner: dict | None = None) -> bool:
@@ -170,7 +164,9 @@ class Tools:
             return
         raise codex_tools.ToolDenied("工具未开放或参数无效。")
 
-    async def run(self, name: str, args: dict) -> tuple[bool, str]:
+    async def run(self, name: str, args: dict, *, operation=None) -> tuple[bool, str]:
+        if name in EFFECTS and operation is None:
+            return False, "未登记宿主操作，未执行。"
         if name == "get_current_time" and args == {}:
             return True, datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
         if name == "read_attachment" and self._attachment_args(args):
@@ -188,14 +184,14 @@ class Tools:
                     return False, "原轮结束或工具权限已变，没有交回 Git 结果。"
                 return True, _clean_result(result)
             if self.turn_id is not None and name in self.workbench:
-                ok, detail = await free_workbench.invoke(self.key, self.turn_id, name, args)
+                ok, detail = await free_workbench.invoke(self.key, self.turn_id, name, args, operation=operation)
                 return ok, _clean_result(detail)
             if name == "load_skill" and self._skill_allowed():
                 return True, _clean_result(await asyncio.to_thread(self._skill, args))
             if self.code and name in _CODE_NAMES:
-                ok, detail = await self.code.run(name, args)
+                ok, detail = await self.code.run(name, args, operation=operation)
                 return ok, _clean_result(detail)
-        except (codex_tools.ToolDenied, isolated_git_status.StatusError) as exc:
+        except (codex_tools.ToolDenied, isolated_git_status.StatusError, free_operations.OperationStopped) as exc:
             return False, _clean_result(str(exc))
         except (OSError, ValueError, TimeoutError):
             return False, "工具未成功完成；如涉及写入，先检查文件现状再决定是否重试。"

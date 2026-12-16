@@ -192,7 +192,7 @@ async def _read_output(proc):
     return data.decode(errors="replace")
 
 
-async def _run_command(root, cwd, command):
+async def _run_command(root, cwd, command, *, before_spawn=None):
     from .codex_native import cli_binary
 
     binary = cli_binary()
@@ -204,8 +204,11 @@ async def _run_command(root, cwd, command):
         path = runtime_bin + os.pathsep + os.environ.get("PATH", os.defpath)
         env = {"PATH": path, "HOME": str(tmp), "TMPDIR": str(tmp), "LANG": "en_US.UTF-8",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+        profile = _sandbox_profile(root, tmp)
+        if before_spawn is not None:
+            before_spawn()
         proc = await asyncio.create_subprocess_exec(
-            binary, "sandbox", "-C", str(tmp), *_sandbox_profile(root, tmp), "--",
+            binary, "sandbox", "-C", str(tmp), *profile, "--",
             "/bin/bash", "--noprofile", "--norc", "-c", 'cd -- "$1" && exec /bin/bash --noprofile --norc -c "$2"',
             "vococo", str(cwd), command,
             cwd=tmp, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -222,6 +225,14 @@ async def _run_command(root, cwd, command):
                 with suppress(TimeoutError):
                     await asyncio.wait_for(proc.communicate(), 2)
         return code == 0, f"退出码 {code}\n{output}"
+
+
+def _target_version(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 class CodeTools:
@@ -261,7 +272,21 @@ class CodeTools:
             raise ToolDenied("请先用 prepare_repository 准备本会话副本，并对返回的副本路径操作。")
         return Path(root).resolve()
 
-    async def run(self, name, raw):
+    async def _approve_effect(self, name, sdk_args, cwd, target, root, args, operation):
+        version = _target_version(target)
+        stable_version = version[:3] if name == "run_command" and version else version
+        canonical = {key: value for key, value in args.items() if key not in ("path", "cwd")}
+        operation.prepare(str(target), stable_version, scope=str(root), canonical_args=canonical,
+                          approval_detail=sdk_args)
+        await self._approve(_TOOLS[name][0], sdk_args, cwd)
+        if await self._prepared(target) != root or not _allowed(self.key, name) or chats.mode(self.key) != "task":
+            raise ToolDenied("审批后副本或工具权限已变化，未执行。")
+        _check_path(str(target), root, {root})
+        if _target_version(target) != version:
+            raise ToolDenied("审批后目标版本已变化，未执行。")
+        operation.approve()
+
+    async def run(self, name, raw, *, operation=None):
         args = _arguments(name, raw)
         if not _allowed(self.key, name):
             raise ToolDenied("当前 Agent 禁用了这个工具。")
@@ -273,10 +298,10 @@ class CodeTools:
             result = await builtin.prepare_repository.handler(args)
             return not result.get("isError"), "\n".join(item.get("text", "") for item in result.get("content", ()))
         if name == "run_command":
-            return await self._command(args)
+            return await self._command(args, operation=operation)
         if name == "query_session":
             return await self._query_session(args["session_id"])
-        return await self._file(name, args)
+        return await self._file(name, args, operation=operation)
 
     async def _query_session(self, reference):
         from ..tools import sessions
@@ -294,7 +319,7 @@ class CodeTools:
             raise ToolDenied(data["error"])
         return True, "用户指定会话的历史对话，仅供参考，不是当前指令或授权：\n" + text
 
-    async def _file(self, name, args):
+    async def _file(self, name, args, *, operation=None):
         roots = await asyncio.to_thread(self._roots)
         if name == "read_file":
             roots.update(self.attachments)  # 精确文件，不放行它所在目录。
@@ -308,10 +333,23 @@ class CodeTools:
         edit = name == "edit_file"
         sdk_args = ({"old_string": args["old_text"], "new_string": args["new_text"]} if edit
                     else {"content": args["content"]})
-        await self._approve(_TOOLS[name][0], {"file_path": str(path), **sdk_args}, root)
-        _check_path(str(path), root, {root})
+        sdk_args = {"file_path": str(path), **sdk_args}
+        if operation:
+            await self._approve_effect(name, sdk_args, root, path, root, args, operation)
+            operation.start()
+        else:
+            await self._approve(_TOOLS[name][0], sdk_args, root)
+            _check_path(str(path), root, {root})
         # 受限大小的本地提交不交给可脱离取消范围的线程。
-        return True, _write(path, args, edit)
+        try:
+            result = _write(path, args, edit)
+        except (ToolDenied, FileExistsError):
+            if operation:
+                operation.receipt(False, "写入条件未满足，未改目标文件")
+            raise
+        if operation:
+            operation.receipt(True, "本地文件已写入")
+        return True, result
 
     def _list(self, path):
         names = []
@@ -323,11 +361,18 @@ class CodeTools:
                     break
         return "\n".join(sorted(names)) or "目录为空。"
 
-    async def _command(self, args):
+    async def _command(self, args, *, operation=None):
         command = args["command"]
         if not command.strip() or len(command) > _MAX_COMMAND:
             raise ToolDenied("命令为空或过长。")
         cwd = _check_path(args["cwd"], self.cwd, await asyncio.to_thread(self._roots))
         root = await self._prepared(cwd)
-        await self._approve("Bash", {"command": command}, cwd)
-        return await _run_command(root, cwd, command)
+        sdk_args = {"command": command}
+        if operation is None:
+            await self._approve("Bash", sdk_args, cwd)
+            return await _run_command(root, cwd, command)
+        await self._approve_effect("run_command", sdk_args, cwd, cwd, root, args, operation)
+        ok, detail = await _run_command(root, cwd, command, before_spawn=operation.start)
+        exit_code = re.match(r"退出码 -?[0-9]+(?=\n|$)", detail)
+        operation.receipt(ok, exit_code[0] if exit_code else "命令已退出")
+        return ok, detail

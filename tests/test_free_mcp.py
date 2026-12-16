@@ -10,7 +10,7 @@ from aiohttp.test_utils import TestServer
 from vococo.core import free_mcp, free_tools, free_workbench
 from vococo.core.free_engine import Turn
 from vococo.gateway import clarify, settings_store
-from vococo.memory import chats, session_store, workbench
+from vococo.memory import chats, free_operations, session_store, workbench
 from vococo.tools import danger
 
 
@@ -88,7 +88,7 @@ async def test_create_human_task_requires_approval_and_deduplicates_same_effect(
         assert not workbench.list_tasks(roll_overdue=False)
         tools = free_tools.Tools(key, None)
         await tools.enable_mcp(turn_id)
-        turn = Turn("deepseek-flash")
+        turn = Turn("deepseek-flash", execution=free_operations.Execution.begin(key, turn_id))
         first = await turn.invoke(tools, create, args)
         duplicate = await turn.invoke(tools, create, {**args, "title": " 人工待办 ", "detail": ""})
         assert first[0] and duplicate[0] and "未重复执行" in duplicate[1]
@@ -136,7 +136,7 @@ async def test_ungrouped_updates_are_version_scoped_and_clear_derived_schedule(i
     with _turn(monkeypatch) as (key, turn_id):
         tools = free_tools.Tools(key, None)
         await tools.enable_mcp(turn_id)
-        turn = Turn("deepseek-flash")
+        turn = Turn("deepseek-flash", execution=free_operations.Execution.begin(key, turn_id))
         common = {"task": task["id"], "reason": "按用户确认调整"}
         update = free_workbench.UPDATE
         for status in ("done", "todo", "done"):
