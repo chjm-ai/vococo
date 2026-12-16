@@ -53,7 +53,7 @@ def _audit_entries(rules, server) -> tuple[dict, str | None]:
             or row.get("url") != server.spec.get("url") or not isinstance(row.get("tools"), dict)):
         return {}, None
     profile = row.get("transport", free_mcp_http.STATELESS)
-    if profile not in (free_mcp_http.STATELESS, free_mcp_http.SESSION):
+    if profile not in free_mcp_http.PROFILES:
         return {}, None
     return ({name: value for name, value in row["tools"].items()
              if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)}, profile)

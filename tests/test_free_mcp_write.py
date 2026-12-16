@@ -29,6 +29,26 @@ def _definition(name, *, readonly):
     }, "annotations": {"readOnlyHint": readonly, "destructiveHint": False}}
 
 
+def _sse_reply(envelope, headers, mode):
+    if mode == "sse_wrong_id":
+        envelope = {**envelope, "id": envelope["id"] + 1}
+    if mode == "sse_server_request":
+        envelope = {**envelope, "method": "ping"}
+    lines = json.dumps(envelope, indent=2, ensure_ascii=False).split("\n")
+    wire = ": heartbeat\r\nevent: message\r\n" + "".join(f"data: {line}\r\n" for line in lines) + "\r\n"
+    if mode == "sse_truncated":
+        wire = wire[:-2]
+    elif mode == "sse_second":
+        wire += wire
+    elif mode == "sse_cursor":
+        wire = "id: synthetic-cursor\r\n" + wire
+    elif mode == "sse_endpoint":
+        wire = "event: endpoint\r\ndata: /unexpected\r\n\r\n" + wire
+    elif mode == "sse_huge":
+        wire = ":" + "x" * 140_000 + "\r\n" + wire
+    return web.Response(text=wire, content_type="text/event-stream", headers=headers)
+
+
 @asynccontextmanager
 async def _server(isolated, monkeypatch, *, stateful=False):
     data = SimpleNamespace(write=_definition("record_note", readonly=False), read=_definition("lookup", readonly=True),
@@ -42,7 +62,7 @@ async def _server(isolated, monkeypatch, *, stateful=False):
 
     async def upstream(request):
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        assert "Cookie" not in request.headers
+        assert "Cookie" not in request.headers and "Last-Event-ID" not in request.headers
         payload = await request.json()
         method = payload["method"]
         data.calls.append(method)
@@ -117,13 +137,33 @@ async def _server(isolated, monkeypatch, *, stateful=False):
                     result["structuredContent"]["receipt_id"] = SECRET
                 if data.mode == "embedded_old_session":
                     result["structuredContent"]["receipt_id"] = f"receipt-{next(iter(data.sessions))}-suffix"
+                if data.mode == "sse_secret":
+                    result["structuredContent"]["receipt_id"] = session
                 if data.mode == "duplicate_status":
                     wire = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
                     wire = wire.replace('"status": "committed"', '"status": "pending", "status": "committed"')
                     return web.Response(text=wire, content_type="application/json")
         if data.mode == "session" or (stateful and method == "tools/list" and data.mode == "drift_session"):
             response_headers["Mcp-Session-Id"] = "fixture-unexpected-session"
-        return web.json_response({"jsonrpc": "2.0", "id": payload["id"], "result": result}, headers=response_headers)
+        envelope = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
+        if method == "tools/call" and data.mode in ("sse_chunked", "sse_close_delimited"):
+            body = _sse_reply(envelope, {}, data.mode).body
+            stream = web.StreamResponse(headers={**response_headers, "Content-Type": "text/event-stream"})
+            if data.mode == "sse_chunked":
+                stream.enable_chunked_encoding()
+            else:
+                stream._length_check = False  # 合成场景：只靠连接关闭定界。
+                stream.force_close()
+            await stream.prepare(request)
+            if data.mode == "sse_close_delimited":
+                assert "Content-Length" not in stream.headers and "Transfer-Encoding" not in stream.headers
+            await stream.write(body[:5])
+            await stream.write(body[5:])
+            await stream.write_eof()
+            return stream
+        if data.mode == "sse_all" or (method == "tools/call" and data.mode.startswith("sse_")):
+            return _sse_reply(envelope, response_headers, data.mode)
+        return web.json_response(envelope, headers=response_headers)
 
     app = web.Application()
     app.router.add_post("/mcp", upstream)
@@ -485,3 +525,67 @@ def test_session_quarantine_reclaims_capacity_only_after_window(monkeypatch):
     transport._claim_session(second)
     assert not transport.contains_known_session(first)
     assert transport.contains_known_session("prefix-" + second)
+
+
+def _audit_sse(fake):
+    for lane in fake.rules.values():
+        lane["fixture"]["transport"] = "session_sse"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sse_all", "sse_chunked"])
+async def test_audited_sse_receives_one_final_post_response_per_rpc(isolated, monkeypatch, mode):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        fake.mode = mode
+        _audit_sse(fake)
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            tools, turn = await _runtime(key, turn_id)
+            assert tools.mcp[WRITE].profile == "session_sse"
+            assert (await turn.invoke(tools, READ, ARGS))[0]
+            ok, text = await turn.invoke(tools, WRITE, ARGS)
+            assert ok and "fixture-42" in text
+        assert fake.writes == fake.reads == [ARGS]
+        assert len(fake.sessions) == 3 and fake.read_sessions != fake.write_sessions
+        assert _operations(key)[0][0] == "confirmed" and fake.ask.await_count == 2
+        assert all(session not in text for session in fake.sessions)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["default_json", "session_json", "notification_sse", "cursor_header"])
+async def test_sse_is_not_inferred_and_cannot_resume_or_stream_notifications(isolated, monkeypatch, mode):
+    async with _server(isolated, monkeypatch, stateful=mode != "default_json") as fake:
+        key = _key()
+        fake.mode = "sse_all"
+        if mode in ("notification_sse", "cursor_header"):
+            _audit_sse(fake)
+        if mode == "notification_sse":
+            fake.mode = "notification_sse"
+        if mode == "cursor_header":
+            fake.spec["headers"]["Last-Event-ID"] = "synthetic-cursor"
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            assert not await free_mcp.discover(key, turn_id)
+        assert not fake.writes and "tools/call" not in fake.calls
+        fake.ask.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sse_truncated", "sse_second", "sse_cursor", "sse_endpoint",
+                                 "sse_wrong_id", "sse_huge", "sse_secret", "sse_close_delimited", "sse_server_request"])
+async def test_unsafe_sse_after_write_does_not_confirm_follow_or_replay(isolated, monkeypatch, mode):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        _audit_sse(fake)
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            tools, turn = await _runtime(key, turn_id)
+            fake.mode = mode
+            ok, text = await turn.invoke(tools, WRITE, ARGS)
+            assert not ok and "结果不明" in text
+            assert all(session not in text for session in fake.sessions)
+            assert not (await turn.invoke(tools, WRITE, {"note": "不能重发"}))[0]
+        assert len(fake.sessions) == 2 and fake.writes == [ARGS]
+        assert fake.calls.count("tools/call") == 1 and fake.ask.await_count == 1
+        assert [row[0] for row in _operations(key)] == ["unknown", "not_run"]
