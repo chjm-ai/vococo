@@ -81,7 +81,7 @@ class Tools:
         tool = self.mcp.get(name)
         return bool(tool and tool.mutation)
 
-    def can_reuse_mcp(self, name: str, args: dict) -> bool:
+    def can_show_mcp_observation(self, name: str, args: dict) -> bool:
         tool = self.mcp.get(name)
         return bool(tool and not tool.mutation and self.turn_id is not None
                     and free_mcp.can_use(self.key, self.turn_id, tool) and tool.valid(args))
@@ -203,6 +203,16 @@ class Tools:
             return
         raise codex_tools.ToolDenied("工具未开放或参数无效。")
 
+    async def verify_file(self, args):
+        if not self._verify_args(args):
+            return False, "文件核对未开放或参数无效。", "no_observation"
+        try:
+            return await self.code.verify_file_operation(self.turn_id, args, self._verify_allowed)
+        except codex_tools.ToolDenied as exc:
+            return False, _clean_result(str(exc)), "no_observation"
+        except (OSError, ValueError, TimeoutError):
+            return False, "文件核对未完成。", "no_observation"
+
     async def run(self, name: str, args: dict, *, operation=None) -> tuple[bool, str]:
         if name in EFFECTS and operation is None:
             return False, "未登记宿主操作，未执行。"
@@ -216,9 +226,10 @@ class Tools:
         if self.turn_id is not None and name in self.mcp:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args, operation=operation)
             return ok, _clean_result(detail)
+        if name == "verify_file_operation":
+            ok, detail, _ = await self.verify_file(args)
+            return ok, detail
         try:
-            if name == "verify_file_operation" and self._verify_args(args):
-                return await self.code.verify_file_operation(self.turn_id, args, self._verify_allowed)
             if name == free_repository.NAME:
                 ok, detail = await free_repository.invoke(self.key, self.turn_id, args, user_text=self.user_text,
                                                           operation=operation, tool_allowed=self._prepare_allowed)

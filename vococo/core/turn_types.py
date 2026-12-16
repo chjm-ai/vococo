@@ -1,5 +1,11 @@
 """自研与 SDK 共用的附件、流式事件和回复，不导入任何执行引擎。"""
 from dataclasses import dataclass
+from typing import Literal
+
+
+ToolEvidence = Literal["live_observation", "snapshot", "no_observation",
+                       "verification_match", "verification_mismatch", "verification_missing",
+                       "confirmed_operation", "historical_receipt", "unknown_operation", "unconfirmed_operation"]
 
 
 @dataclass
@@ -86,6 +92,7 @@ class ToolFinished:
     tool_id: str = ""
     detail: str = ""
     parent_id: str | None = None
+    evidence: ToolEvidence | None = None  # 宿主判定；SDK 未提供等价证据时留空。
 
 
 @dataclass

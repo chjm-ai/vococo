@@ -69,7 +69,7 @@ class Timeline:
 
     def tool_finished(
         self, name: str, ok: bool, preview: str, tool_id: str,
-        detail: str, parent_id: str | None,
+        detail: str, parent_id: str | None, evidence: str | None = None,
     ) -> None:
         if parent_id:
             parent = self._by_id.get(parent_id)
@@ -88,3 +88,5 @@ class Timeline:
             )
         if block is not None:
             block.update(ok=ok, preview=preview, detail=detail)
+            if evidence is not None:
+                block["evidence"] = evidence

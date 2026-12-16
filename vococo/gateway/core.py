@@ -124,6 +124,7 @@ class Sink:
         tool_id: str = "",
         detail: str = "",
         parent_id: str | None = None,
+        evidence: str | None = None,
     ) -> None:
         if parent_id:  # 子代理内部工具完成:基类不逐项跟踪,只触发刷新
             await self.render()
@@ -139,12 +140,13 @@ class Sink:
             target = next(
                 (t for t in self.tools if t["name"] == name and not t["done"]), None
             )
+        result = {"done": True, "ok": ok, "preview": preview}
+        if evidence is not None:
+            result["evidence"] = evidence
         if target is not None:
-            target.update(done=True, ok=ok, preview=preview)
+            target.update(result)
         else:
-            self.tools.append(
-                {"name": name, "id": tool_id, "done": True, "ok": ok, "preview": preview}
-            )
+            self.tools.append({"name": name, "id": tool_id, **result})
         await self.render()
 
     async def checklist(self, items: list[dict]) -> None:

@@ -127,6 +127,8 @@ class SharedTurn:
             await self.send("tool_input", event.name, event.tool_id, event.tool_input, event.parent_id)
         else:
             args = (event.name, event.ok, event.preview, event.tool_id, event.detail, event.parent_id)
+            if event.evidence is not None:
+                args += (event.evidence,)
             self.timeline.tool_finished(*args)
             await self.send("tool_finished", *args)
 

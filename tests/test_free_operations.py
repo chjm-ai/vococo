@@ -258,6 +258,7 @@ async def test_unknown_file_can_be_verified_without_changing_history_or_authoriz
 
     monkeypatch.setattr(codex_tools, "_write", lose_receipt)
     assert not (await turn.invoke(tools, tool, args))[0]
+    assert turn.tool_evidence == "unknown_operation"
     identifier = rows(key)[0][0]
     verify = {"path": target.name, "operation_id": identifier}
     monkeypatch.setattr(free_tools.free_mcp, "manual_task_active", lambda *_: True)
@@ -266,16 +267,18 @@ async def test_unknown_file_can_be_verified_without_changing_history_or_authoriz
     session_store.finish_turn(turn.execution.turn_id, "结果不明", session_key=key, failed=True)
     later = _turn(key)
     tools.turn_id = later.execution.turn_id
-    ok, detail = await tools.run("verify_file_operation", verify)
+    ok, detail = await later.invoke(tools, "verify_file_operation", verify)
     assert ok and "不能证明原操作成功" in detail and "预期文本" not in detail
+    assert later.tool_evidence == "verification_match"
     assert rows(key)[0][1] == "unknown"
     assert not (await later.invoke(tools, tool, args))[0]
     assert not (await tools.run("verify_file_operation", {**verify, "path": "another.txt"}))[0]
     target.write_text("之后被修改")
-    assert not (await tools.run("verify_file_operation", verify))[0]
+    assert not (await later.invoke(tools, "verify_file_operation", verify))[0]
+    assert later.tool_evidence == "verification_mismatch"
     target.unlink()
-    ok, detail = await tools.run("verify_file_operation", verify)
-    assert not ok and "目标文件不存在" in detail
+    ok, detail = await later.invoke(tools, "verify_file_operation", verify)
+    assert not ok and "目标文件不存在" in detail and later.tool_evidence == "verification_missing"
     monkeypatch.setattr(codex_tools, "_allowed", lambda *_: False)
     assert not (await tools.run("verify_file_operation", verify))[0]
 
