@@ -1026,6 +1026,17 @@
   .md-table-scroll .md-table-text{min-width:5em}
   .md-table-scroll .md-table-long{min-width:15em}
   .md-table-scroll td:not(.md-table-text){white-space:nowrap}
+  .md-table-scroll td[data-md-color="红"]{color:var(--err-fg)}
+  .md-table-scroll td[data-md-color="绿"]{color:var(--ok-fg)}
+  .md-table-scroll td[data-md-color="黄"]{color:var(--tag-gold)}
+  .md-table-scroll td[data-md-color="蓝"]{color:var(--tag-ink)}
+  .md-table-scroll td[data-md-color="灰"]{color:var(--dim)}
+  @supports (color:color-mix(in srgb, black, white)){
+    .md-table-scroll td[data-md-color="黄"]{color:color-mix(in srgb,var(--tag-gold) 65%,var(--text))}
+    .md-table-scroll td[data-md-color="蓝"]{color:color-mix(in srgb,var(--tag-ink) 80%,var(--text))}
+  }
+  .md-table-scroll td[data-md-color] :is(a,code){color:inherit}
+  .md-table-scroll td[data-md-color] a{text-decoration:underline}
   .bubble a{word-break:break-all}
   .bubble img{max-width:100%;border-radius:var(--r-md)}
   .imgs{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}

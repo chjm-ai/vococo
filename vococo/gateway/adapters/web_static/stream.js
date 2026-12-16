@@ -250,7 +250,7 @@ function buildBubble(who, text, imgs, auds, vids, ts){
   const b=el("div","bubble");
   if(who==="me"){
     if(text) setUserBubbleText(b, text);
-  } else { b.innerHTML = text?mdToHtml(text):""; }
+  } else { b.innerHTML = text?chatMdToHtml(text):""; }
   row.append(b);
   appendImgs(b, imgs);
   appendAuds(b, auds);
@@ -1165,7 +1165,7 @@ function applyStreamEvent(e){
       renderStatus(); break; }
     case "message": { // mid_turn 图片/视频消息(send_image / send_video),本轮回复过程中途出现
       const s=ensureStream();
-      if(e.text){ const d=el("div","seg"); d.innerHTML=mdToHtml(e.text); s.flow.append(d); }
+      if(e.text){ const d=el("div","seg"); d.innerHTML=chatMdToHtml(e.text); s.flow.append(d); }
       appendImgs(s.flow, e.images);
       appendVids(s.flow, e.videos);
       appendHtmlPreviews(s.flow, e.html_previews);
