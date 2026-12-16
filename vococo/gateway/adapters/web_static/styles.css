@@ -49,6 +49,8 @@
     /* 项目标签分类色:互相区分用,不做合并 */
     --tag-sun:#df977b; --tag-copper:#d4a474; --tag-leaf:#87ad80; --tag-ink:#a8b5d4;
     --tag-olive:#a5b87d; --tag-gold:#d4b051;
+    /* 聊天表格专用色，独立于全站的成功和错误状态色。 */
+    --md-table-red:#f08484; --md-table-green:#60d394; --md-table-yellow:#f1c453; --md-table-blue:#87adff;
     /* 遮罩与叠加:半透明黑/白,深浅主题通用 */
     --ov-1:rgba(0,0,0,.12); --ov-2:rgba(0,0,0,.32); --ov-3:rgba(0,0,0,.5); --ov-4:rgba(0,0,0,.88);
     --wh-1:rgba(255,255,255,.14); --wh-2:rgba(255,255,255,.28); --wh-3:rgba(255,255,255,.85);
@@ -142,6 +144,7 @@
       --diff-add:#1a7f37; --diff-del:#cf222e;
       --tag-sun:#c2765a; --tag-copper:#a87d4f; --tag-leaf:#5f8a58; --tag-ink:#6b7ba8;
       --tag-olive:#7d9155; --tag-gold:#a8862c;
+      --md-table-red:#b53d3d; --md-table-green:#1b7545; --md-table-yellow:#875f08; --md-table-blue:#345fb5;
     }
   }
   /* ── 手动固定浅色 ────────────────────────────────────────────────────── */
@@ -167,6 +170,7 @@
     --diff-add:#1a7f37; --diff-del:#cf222e;
     --tag-sun:#c2765a; --tag-copper:#a87d4f; --tag-leaf:#5f8a58; --tag-ink:#6b7ba8;
     --tag-olive:#7d9155; --tag-gold:#a8862c;
+    --md-table-red:#b53d3d; --md-table-green:#1b7545; --md-table-yellow:#875f08; --md-table-blue:#345fb5;
   }
   /* data-theme="dark" 用根默认值即可,无需重复 */
 
@@ -1026,15 +1030,11 @@
   .md-table-scroll .md-table-text{min-width:5em}
   .md-table-scroll .md-table-long{min-width:15em}
   .md-table-scroll td:not(.md-table-text){white-space:nowrap}
-  .md-table-scroll td[data-md-color="红"]{color:var(--err-fg)}
-  .md-table-scroll td[data-md-color="绿"]{color:var(--ok-fg)}
-  .md-table-scroll td[data-md-color="黄"]{color:var(--tag-gold)}
-  .md-table-scroll td[data-md-color="蓝"]{color:var(--tag-ink)}
+  .md-table-scroll td[data-md-color="红"]{color:var(--md-table-red)}
+  .md-table-scroll td[data-md-color="绿"]{color:var(--md-table-green)}
+  .md-table-scroll td[data-md-color="黄"]{color:var(--md-table-yellow)}
+  .md-table-scroll td[data-md-color="蓝"]{color:var(--md-table-blue)}
   .md-table-scroll td[data-md-color="灰"]{color:var(--dim)}
-  @supports (color:color-mix(in srgb, black, white)){
-    .md-table-scroll td[data-md-color="黄"]{color:color-mix(in srgb,var(--tag-gold) 65%,var(--text))}
-    .md-table-scroll td[data-md-color="蓝"]{color:color-mix(in srgb,var(--tag-ink) 80%,var(--text))}
-  }
   .md-table-scroll td[data-md-color] :is(a,code){color:inherit}
   .md-table-scroll td[data-md-color] a{text-decoration:underline}
   .bubble a{word-break:break-all}
