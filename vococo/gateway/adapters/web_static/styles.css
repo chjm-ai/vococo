@@ -1440,6 +1440,19 @@
   .outgoing-status{margin-top:var(--sp-2);display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;color:var(--dim);font-size:var(--fs-sm)}
   .outgoing-status[data-state="failed"],.outgoing-status[data-state="uncertain"]{color:var(--warn)}
   .bubble .outgoing-status .bact{margin:0;padding:var(--sp-1) var(--sp-2)}
+  /* 等待时让气泡轻轻呼吸，状态文字只留给读屏，不占布局。 */
+  .outgoing-status:is([data-state="uploading"],[data-state="sending"],[data-state="accepted"]){
+    position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap
+  }
+  .row.me .bubble:has(>.outgoing-status:is([data-state="uploading"],[data-state="sending"],[data-state="accepted"])){
+    animation:outgoing-breathe calc(var(--t-base)*12) ease-in-out infinite
+  }
+  @keyframes outgoing-breathe{0%,100%{opacity:1}50%{opacity:.8}}
+  @media(prefers-reduced-motion:reduce){
+    .row.me .bubble:has(>.outgoing-status:is([data-state="uploading"],[data-state="sending"],[data-state="accepted"])){
+      animation:none;outline:1px solid var(--accent);outline-offset:2px
+    }
+  }
   #pending .pi .pnow svg{width:calc(var(--sp-5) + var(--sp-3));height:calc(var(--sp-5) + var(--sp-3))}
   #pending .pi .pdel:disabled{opacity:.5;cursor:wait}
   #pending .pi[aria-busy="true"] .ptext{color:var(--accent)}
