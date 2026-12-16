@@ -49,6 +49,7 @@
 |---|---|
 | `--diff-add` / `--diff-del` | 代码差异增/删,沿用 GitHub 标准值 |
 | `--tag-sun` `--tag-copper` `--tag-leaf` `--tag-ink` `--tag-olive` `--tag-gold` | 项目/任务分类标签,互相区分用 |
+| `--md-table-red` / `--md-table-green` / `--md-table-yellow` / `--md-table-blue` | 聊天表格单元格显式标色,不影响全站状态色；灰色沿用 `--dim` |
 
 **遮罩与叠加**(半透明,深浅主题通用):
 
