@@ -266,11 +266,13 @@ class _WebSink(Sink):
         tool_id: str = "",
         detail: str = "",
         parent_id: str | None = None,
+        evidence: str | None = None,
     ) -> None:
         self.a._emit(
             {
                 "conv": self.conv,
                 "type": "tool_end",
+                **({"evidence": evidence} if evidence is not None else {}),
                 "name": name,
                 "tool_id": tool_id,
                 "ok": ok,

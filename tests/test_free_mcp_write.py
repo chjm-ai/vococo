@@ -110,6 +110,8 @@ async def _server(isolated, monkeypatch, *, stateful=False):
                 data.reads.append(payload["params"]["arguments"])
                 data.read_sessions.append(session)
                 text = session if data.mode == "leak_session" else "合成只读结果"
+                if data.mode == "observe_record":
+                    text = data.record
                 if data.mode == "leak_previous_session":
                     text = next(iter(data.sessions))
                 result = {"content": [{"type": "text", "text": text}]}
@@ -118,6 +120,8 @@ async def _server(isolated, monkeypatch, *, stateful=False):
                 data.writes.append(payload["params"]["arguments"])
                 data.write_sessions.append(session)
                 data.arrived.set()
+                if data.mode == "observe_record":
+                    data.record = "after"
                 if data.mode == "expired":
                     return web.Response(status=404)
                 if data.mode == "lost":
@@ -237,6 +241,39 @@ async def test_audited_write_has_one_private_approval_and_one_bound_receipt(isol
         assert [row[0] for row in (invalid, confirmed, duplicate)] == ["not_run", "confirmed", "not_run"]
         assert confirmed[1] and confirmed[2] and confirmed[3] and "fixture-42" in confirmed[4]
         assert ARGS["note"] not in repr(_operations(key))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["write", "external", "denied", "revoked"])
+async def test_new_observation_is_not_a_cached_read(isolated, monkeypatch, change):
+    async with _server(isolated, monkeypatch) as fake:
+        fake.mode, fake.record = "observe_record", "before"
+        key = _key()
+        session_store.set_external_mcp_names(key, {"fixture"})
+        with _turn(key) as turn_id:
+            tools, turn = await _runtime(key, turn_id)
+            ok, first = await turn.invoke(tools, READ, ARGS)
+            assert ok and first.endswith("before") and turn.tool_evidence == "live_observation"
+            if change == "write":
+                assert (await turn.invoke(tools, WRITE, ARGS))[0]
+                assert turn.tool_evidence == "confirmed_operation"
+            elif change == "revoked":
+                session_store.set_external_mcp_names(key, set())
+            else:
+                fake.record = "after"
+                if change == "denied":
+                    fake.ask.return_value = False
+            ok, second = await turn.invoke(tools, READ, ARGS)
+            if change in {"denied", "revoked"}:
+                assert not ok and "before" not in second
+                approvals = fake.ask.await_count
+                assert not (await turn.invoke(tools, READ, ARGS))[0]
+                assert fake.ask.await_count == approvals
+                assert fake.reads == [ARGS]
+            else:
+                assert ok and second.endswith("after") and "before" not in second
+                assert fake.reads == [ARGS, ARGS]
+            assert len(fake.writes) == (change == "write")
 
 
 @pytest.mark.anyio
@@ -365,6 +402,52 @@ async def test_revocation_during_reconnect_is_checked_before_sending_bytes(isola
         assert not ok and not fake.writes
         state, _, started, *_ = _operations(key)[0]
         assert state == "not_run" and started is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("decision", ["approved", "denied", "revoked"])
+async def test_model_loop_does_not_resend_superseded_observation(isolated, monkeypatch, decision):
+    from vococo.core import free_provider
+    from vococo.core.turn_types import Done, ToolFinished
+
+    async with _server(isolated, monkeypatch) as fake:
+        fake.mode, fake.record = "observe_record", "before"
+        key = _key()
+        calls = 0
+
+        async def model_events(client, route, messages, offered, cap):
+            nonlocal calls
+            calls += 1
+            results = [entry["content"] for entry in messages if entry["role"] == "tool"]
+            if calls == 3:
+                assert len(results) == 2 and "before" not in "".join(results)
+                assert results[1].endswith("after") if decision == "approved" else "工具未成功" in results[1]
+                yield {"choices": [{"delta": {"content": "核对结束"}, "finish_reason": "stop"}]}
+                return
+            if calls == 2:
+                assert results[0].endswith("before")
+                fake.record = "after"
+                if decision == "denied":
+                    fake.ask.return_value = False
+                elif decision == "revoked":
+                    session_store.set_external_mcp_names(key, set())
+            request = {"index": 0, "id": f"read-{calls}", "function": {
+                "name": READ, "arguments": json.dumps(ARGS),
+            }}
+            yield {"choices": [{"delta": {"tool_calls": [request]}, "finish_reason": "tool_calls"}]}
+
+        monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
+            model, "synthetic-upstream", free_provider._DEEPSEEK))
+        monkeypatch.setattr(free_engine, "_memory", lambda _: "")
+        monkeypatch.setattr(free_provider, "events", model_events)
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            events = [event async for event in free_engine.stream_turn(key, turn_id, MODEL, "读取并复核合成记录")]
+        assert isinstance(events[-1], Done) and not events[-1].reply.is_error
+        assert [event.evidence for event in events if isinstance(event, ToolFinished)] == [
+            "live_observation", "live_observation" if decision == "approved" else "no_observation",
+        ]
+        assert len(fake.reads) == (2 if decision == "approved" else 1)
 
 
 @pytest.mark.anyio

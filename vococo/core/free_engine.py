@@ -18,7 +18,7 @@ from ..tools import danger
 from . import engine_replay, free_attachments, free_provider, free_table, free_tools, prompt
 from .free_provider import ProviderError
 from .model_context import effective_context_window
-from .turn_types import AgentReply, Done, TextDelta, ToolFinished, ToolStarted
+from .turn_types import AgentReply, Done, TextDelta, ToolEvidence, ToolFinished, ToolStarted
 
 SDK = "sdk"
 FREE = "free"
@@ -447,7 +447,8 @@ class Turn:
     usage: Usage = field(default_factory=Usage)
     calls: list[str] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
-    mcp_queries: dict[str, tuple[bool, str]] = field(default_factory=dict)
+    blocked_queries: set[str] = field(default_factory=set)
+    tool_evidence: ToolEvidence | None = None
     steps: int = 0
     reported_model: str | None = None
     table_rules: str | None = None
@@ -473,21 +474,32 @@ class Turn:
                 raise BudgetStopped("本轮执行预算已用尽；请核对已有回执后继续。")
 
     async def invoke(self, tools, name: str, args: dict) -> tuple[bool, str]:
+        self.tool_evidence = None
         if kind := free_tools.EFFECTS.get(name):
             return await self._invoke_effect(tools, name, args, kind)
-        if not name.startswith("mcp__"):
-            return await tools.run(name, args)
-        if tools.mcp_mutation(name):
-            return await self._invoke_effect(tools, name, args, "mcp_write")
-        signature = free_operations.digest([name, args])
-        if previous := self.mcp_queries.get(signature):
-            if not tools.can_reuse_mcp(name, args):
-                return False, "外部查询权限已变化，不交回旧结果。"
-            return previous[0], f"同轮已有该查询的处理记录，未重新外发。前次结果：{previous[1]}"
-        result = self.mcp_queries[signature] = await tools.run(name, args)
-        return result
+        if name.startswith("mcp__"):
+            if tools.mcp_mutation(name):
+                return await self._invoke_effect(tools, name, args, "mcp_write")
+            signature = free_operations.digest([name, args])
+            if signature in self.blocked_queries:
+                self.tool_evidence = "no_observation"
+                return False, "同轮该查询未取得有效结果；不重新请求审批或外发。"
+            ok, detail = await tools.run(name, args)
+            if not ok:
+                self.blocked_queries.add(signature)
+            self.tool_evidence = "live_observation" if ok else "no_observation"
+            return ok, detail
+        if name == "verify_file_operation":
+            ok, detail, self.tool_evidence = await tools.verify_file(args)
+            return ok, detail
+        ok, detail = await tools.run(name, args)
+        source = {"read_file": "live_observation", "read_attachment": "snapshot"}.get(name)
+        if source:
+            self.tool_evidence = source if ok else "no_observation"
+        return ok, detail
 
     async def _invoke_effect(self, tools, name, args, kind):
+        self.tool_evidence = "unconfirmed_operation"
         if not self.execution:
             return False, "没有活跃的宿主执行，未操作。"
         operation = self.execution.open(name, kind, args)
@@ -496,10 +508,14 @@ class Turn:
         finally:
             operation.settle()
         if operation.state == "unknown":
+            self.tool_evidence = "unknown_operation"
             return False, f"操作 {operation.identifier} 的结果不明，先核对目标，不要重试。"
         if operation.prior_confirmed:
+            self.tool_evidence = "historical_receipt"
             return True, detail
-        if ok and operation.state != "confirmed":
+        if operation.state == "confirmed":
+            self.tool_evidence = "confirmed_operation"
+        elif ok:
             return False, "没有宿主成功回执，不能确认操作结果。"
         return ok, detail
 
@@ -533,9 +549,14 @@ async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn, *,
     names = {item["function"]["name"] for item in definitions}
     expanded = tools.code or tools.mcp or tools.workbench or names.intersection({"read_attachment", free_table.NAME})
     limit, tool_limit, output_limit = (_MAX_TASK_STEPS, _MAX_TOOLS, 4096) if expanded else (2, 1, 2048)
+    observations = {}
     for i in range(limit):
         turn.check_budget()
         _check_recalled(tools.key, turn_id, tools.attachments)
+        for key, (name, args, message) in list(observations.items()):
+            if name.startswith("mcp__") and not tools.can_show_mcp_observation(name, args):
+                message["content"] = "原查询的授权已变化，不再提供该观察结果。"
+                del observations[key]
         remaining = tool_limit - len(turn.calls)
         offered = definitions if remaining and i < limit - 1 else []
         step = Step()
@@ -576,11 +597,18 @@ async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn, *,
             turn.checkpoint("running")
             if name == free_table.NAME and ok:
                 turn.table_rules = json.dumps(args, ensure_ascii=False, sort_keys=True)
-            yield ToolFinished(name, ok, result.split("\n", 1)[0][:250], tool_id)
+            yield ToolFinished(name, ok, result.split("\n", 1)[0][:250], tool_id, evidence=turn.tool_evidence)
             if turn.execution and turn.execution.needs_check:
                 raise ProviderError(result)
-            messages.append({"role": "tool", "tool_call_id": tool_id,
-                             "content": result if ok else f"工具未成功：{result}"})
+            message = {"role": "tool", "tool_call_id": tool_id,
+                       "content": result if ok else f"工具未成功：{result}"}
+            if turn.tool_evidence in {"live_observation", "no_observation"}:
+                key = free_operations.digest([name, args])
+                if prior := observations.pop(key, None):
+                    prior[2]["content"] = "较早的观察已被新查询取代，不可作为当前状态或验证证据。"
+                if turn.tool_evidence == "live_observation":
+                    observations[key] = (name, args, message)
+            messages.append(message)
     raise ProviderError("已达到本轮执行上限，请核对结果后继续。")
 
 
