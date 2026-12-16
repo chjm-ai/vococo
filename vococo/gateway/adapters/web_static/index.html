@@ -1842,10 +1842,10 @@ function buildTurnBlock(t, conv, isLast){
       const flow=renderEventsFlow(t.events, {conv, tid:t.id});
       // 时间线里一个字都没有(如被截断)→ 末尾补一段最终正文兜底
       if(!t.events.some(x=>x.type==="text") && t.assistant){
-        const d=el("div","seg"); d.innerHTML=mdToHtml(t.assistant); flow.append(d);
+        const d=el("div","seg"); d.innerHTML=chatMdToHtml(t.assistant); flow.append(d);
       }
       b.append(flow);
-    }else b.innerHTML=mdToHtml(t.assistant);   // 老数据没存时间线:只有最终正文
+    }else b.innerHTML=chatMdToHtml(t.assistant);   // 老数据没存时间线:只有最终正文
     // AI 主动发的图(send_image)不进 events 时间线,单独存在 t.ai_images——
     // 不贴回来的话,历史/刷新后这张图就只剩折叠指令卡里的文件名文字,看不到图。
     appendImgs(b, t.ai_images);
@@ -2086,7 +2086,7 @@ function renderEventsFlow(events, ctx){
     if(blk.type==="text"){
       flushTools();  // 正文前的指令卡先收组,保持穿插顺序
       if(!blk.text) continue;
-      const d=el("div","seg"); d.innerHTML=mdToHtml(blk.text); flow.append(d); continue;
+      const d=el("div","seg"); d.innerHTML=chatMdToHtml(blk.text); flow.append(d); continue;
     }
     if(blk.type==="compact"){
       flushTools();

@@ -18,12 +18,13 @@ def run_node(script, *args):
     return result.stdout
 
 
-def render(source):
+def render(source, *, chat=True):
     core = (STATIC / "app-core.js").read_text(encoding="utf-8")
     escape = next(line for line in core.splitlines() if line.startswith("const esc ="))
     renderer = (STATIC / "markdown.js").read_text(encoding="utf-8").split("\ninitDocPreview();", 1)[0]
+    render_fn = "chatMdToHtml" if chat else "mdToHtml"
     script = "\n".join(['const location={origin:"https://vococo.example"};', escape, renderer,
-                        'process.stdout.write(mdToHtml(process.argv[1]));'])
+                        f'process.stdout.write({render_fn}(process.argv[1]));'])
     return run_node(script, source)
 
 
@@ -38,6 +39,42 @@ def test_text_columns_keep_width_but_numeric_columns_stay_compact():
     assert '<td></td><td>0</td>' in html
     assert '<td>￥０</td><td>1.2e6</td>' in html
     assert '<td>１２</td><td>¥-2</td>' in html
+
+
+def test_table_cell_colors_preserve_numeric_width_and_inline_formatting():
+    html = render("| 状态 | 涨跌 |\n| --- | --- |\n"
+                  "| [黄] **待确认** | [红] +2.35% |\n| [蓝] 进行中 | [绿]\t`-1.20%` |\n"
+                  "| [灰] 未开始 | 0% |")
+    assert '<th class="md-table-text">状态</th><th>涨跌</th>' in html
+    assert '<td class="md-table-text" data-md-color="黄"><strong>待确认</strong></td>' in html
+    assert '<td class="md-table-text" data-md-color="蓝">进行中</td>' in html
+    assert '<td class="md-table-text" data-md-color="灰">未开始</td>' in html
+    assert '<td data-md-color="红">+2.35%</td>' in html
+    assert '<td data-md-color="绿"><code>-1.20%</code></td>' in html
+    assert '<td>0%</td>' in html
+
+
+def test_table_cell_colors_ignore_non_markers_and_keep_html_escaped():
+    html = render("[红] 正文\n\n| [红] 表头 | 示例 |\n| --- | --- |\n"
+                  "| [紫] 文字 | [红] |\n| [红]无空格 | 正文 [绿] 文字 |\n"
+                  "| `[红] 代码` | [红](https://example.com) |\n"
+                  "| [蓝] <em>仍是文本</em><br>下一行 | 保留 |")
+    assert '<p>[红] 正文</p>' in html
+    assert '>[红] 表头</th>' in html
+    assert '>[紫] 文字</td>' in html and '>[红]</td>' in html
+    assert '>[红]无空格</td>' in html and '>正文 [绿] 文字</td>' in html
+    assert '<code>[红] 代码</code>' in html and '>红</a>' in html
+    assert html.count('data-md-color=') == 1
+    assert 'data-md-color="蓝">&lt;em&gt;仍是文本&lt;/em&gt;<br>下一行</td>' in html
+
+
+def test_table_cell_colors_only_enable_in_chat_including_nested_lists():
+    source = "- 明细\n  | 状态 | 涨跌 |\n  | --- | --- |\n  | [蓝] 进行中 | [红] +2.35% |"
+    chat_html, preview_html = render(source), render(source, chat=False)
+    assert 'data-md-color="蓝">进行中</td>' in chat_html
+    assert '<td data-md-color="红">+2.35%</td>' in chat_html
+    assert '<td class="md-table-text">[红] +2.35%</td>' in preview_html
+    assert 'data-md-color' not in preview_html
 
 
 def test_only_long_multiline_cells_get_extra_width():

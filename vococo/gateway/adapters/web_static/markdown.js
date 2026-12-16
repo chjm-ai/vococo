@@ -132,13 +132,13 @@ function collectListItem(lines, index, marker){
   }
   return {body:body.join("\n"), next:i};
 }
-function renderList(lines, index, codes){
+function renderList(lines, index, codes, tableColors){
   const first=listMarker(lines[index]); let html="", i=index;
   while(i<lines.length){
     const marker=listMarker(lines[i]);
     if(!marker || marker.indent!==first.indent || marker.tag!==first.tag) break;
     const item=collectListItem(lines,i,marker);
-    const content=mdToHtml(item.body,false,codes).replace(/^<p>([\s\S]*?)<\/p>/,"$1");
+    const content=mdToHtml(item.body,false,codes,tableColors).replace(/^<p>([\s\S]*?)<\/p>/,"$1");
     html+="<li>"+content+"</li>"; i=item.next;
     let next=i; while(next<lines.length&&!lines[next].trim()) next++;
     const sibling=listMarker(lines[next]||"");
@@ -147,26 +147,34 @@ function renderList(lines, index, codes){
   const start=first.tag==="ol"&&first.start!==1?' start="'+first.start+'"':"";
   return {html:"<"+first.tag+start+">"+html+"</"+first.tag+">", next:i};
 }
-function renderMdTable(head, rows){
+function parseMdTableCell(text, tableColors){
+  const marker=tableColors && text.match(/^\[([红绿黄蓝灰])\][ \t]+(\S.*)$/);
+  return marker ? {text:marker[2], color:marker[1]} : {text, color:""};
+}
+function renderMdTable(head, rows, tableColors){
+  const cells=rows.map(row=>head.map((_,k)=>parseMdTableCell(row[k]||"",tableColors)));
   const numeric=/^(?:[-–—]|[+−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?%?)$/i;
-  const textColumns=head.map((_,k)=>rows.some(row=>{
-    const text=(row[k]||"").replace(/^(\*\*|\*|`)(.+)\1$/,"$2").trim().normalize("NFKC");
+  const textColumns=head.map((_,k)=>cells.some(row=>{
+    const text=row[k].text.replace(/^(\*\*|\*|`)(.+)\1$/,"$2").trim().normalize("NFKC");
     const value=text.replace(/^([+−-]?)\s*[$¥€£]\s*/,"$1");
     return text!=="" && !numeric.test(value);
   }));
-  const cell=(tag,text,k)=>{
+  const cell=(tag,{text,color},k)=>{
     const html=inlineMd(text,"table");
     // 列表式长内容要有足够的阅读宽度；「是<br>否」之类的短项不用额外撑开。
     const wide=tag==="td" && text.length>=32 && html.includes("<br>");
     const size=wide ? "md-table-text md-table-long" : textColumns[k] ? "md-table-text" : "";
-    return "<"+tag+(size?' class="'+size+'"':"")+">"+html+"</"+tag+">";
+    return "<"+tag+(size?' class="'+size+'"':"")+(color?' data-md-color="'+color+'"':"")+">"+html+"</"+tag+">";
   };
-  const header=head.map((text,k)=>cell("th",text,k)).join("");
-  const body=rows.map(row=>"<tr>"+head.map((_,k)=>cell("td",row[k]||"",k)).join("")+"</tr>").join("");
+  const header=head.map((text,k)=>cell("th",{text},k)).join("");
+  const body=cells.map(row=>"<tr>"+row.map((entry,k)=>cell("td",entry,k)).join("")+"</tr>").join("");
   return '<div class="md-table-scroll" role="region" aria-label="表格" tabindex="0"><table><thead><tr>'+header+
     '</tr></thead><tbody>'+body+'</tbody></table></div>';
 }
-function mdToHtml(src, streaming=false, listCodes=null){
+function chatMdToHtml(src, streaming=false){
+  return mdToHtml(src,streaming,null,true);
+}
+function mdToHtml(src, streaming=false, listCodes=null, tableColors=false){
   src = (src||"").replace(/\r\n/g,"\n");
   const codes=listCodes||[];
   if(!listCodes) src = fencedMarkdown(src,codes,streaming);
@@ -187,12 +195,12 @@ function mdToHtml(src, streaming=false, listCodes=null){
       const cells=r=>r.replace(/^\s*\|/,"").replace(/\|\s*$/,"").split("|").map(c=>c.trim());
       const head=cells(ln); i+=2; const rows=[];
       while(i<L.length && L[i].includes("|") && L[i].trim()){ rows.push(cells(L[i])); i++; }
-      out+=renderMdTable(head,rows); continue;
+      out+=renderMdTable(head,rows,tableColors); continue;
     }
     if(m=ln.match(/^\s*>\s?(.*)$/)){ flush(); const q=[]; while(i<L.length&&(m=L[i].match(/^\s*>\s?(.*)$/))){ q.push(m[1]); i++; } out+="<blockquote>"+q.map(inlineMd).join("<br>")+"</blockquote>"; continue; }
     if(listMarker(ln)){
       flush();
-      const list=renderList(L,i,codes);
+      const list=renderList(L,i,codes,tableColors);
       out+=list.html; i=list.next; continue;
     }
     para.push(ln); i++;
