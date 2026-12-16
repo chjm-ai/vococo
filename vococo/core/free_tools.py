@@ -1,6 +1,7 @@
 """自研引擎的工具白名单，代码操作复用现有的受控宿主工具。"""
 import asyncio
 import json
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -131,10 +132,25 @@ class Tools:
         denied = agents.runtime_for_session(self.key).get("disallowed_tools") or ()
         return self.code is not None and not codex_tools._matches_denied(("Skill", "Read", "load_skill"), denied)
 
+    def _verify_allowed(self) -> bool:
+        return (self.code is not None and self.attachments is None and self.turn_id is not None
+                and free_mcp.manual_task_active(self.key, self.turn_id) and codex_tools._allowed(self.key, "read_file")
+                and not codex_tools._matches_denied(("verify_file_operation",), free_mcp._denied(self.key)))
+
+    def _verify_args(self, args: dict) -> bool:
+        return (set(args) == {"path", "operation_id"} and isinstance(args["path"], str) and 0 < len(args["path"]) <= 2048
+                and isinstance(args["operation_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", args["operation_id"]))
+                and self._verify_allowed())
+
     def specs(self) -> list[dict]:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
         definitions.extend(tool.spec() for tool in self.mcp.values())
         definitions.extend(self.workbench.values())
+        if self._verify_allowed():
+            definitions.append(_spec("verify_file_operation", "只读核对本会话未确认文件操作的实际内容与预期是否一致；"
+                                     "需要宿主操作 ID 和原副本文件路径，不重试或改写旧回执。",
+                                     {"path": {"type": "string", "maxLength": 2048},
+                                      "operation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}))
         if self._prepare_allowed():
             definitions.append(_spec(free_repository.NAME, "准备或复用已明确指定的本地原仓隔离副本；"
                                      "只操作返回的副本。未关联仓库沿用宿主审批；不联网、不修改原仓工作文件。",
@@ -176,6 +192,8 @@ class Tools:
             return
         if name == free_repository.NAME and self._prepare_allowed() and free_repository.valid(args):
             return
+        if name == "verify_file_operation" and self._verify_args(args):
+            return
         if name == "git_status" and self._git_args(args):
             return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
@@ -199,6 +217,8 @@ class Tools:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args, operation=operation)
             return ok, _clean_result(detail)
         try:
+            if name == "verify_file_operation" and self._verify_args(args):
+                return await self.code.verify_file_operation(self.turn_id, args, self._verify_allowed)
             if name == free_repository.NAME:
                 ok, detail = await free_repository.invoke(self.key, self.turn_id, args, user_text=self.user_text,
                                                           operation=operation, tool_allowed=self._prepare_allowed)

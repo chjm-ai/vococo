@@ -975,13 +975,17 @@ def recover_interrupted_turns() -> list[dict]:
         rows = c.execute(
             "SELECT id, session_key, user_text, events FROM turns WHERE in_progress=1"
         ).fetchall()
-        message = "⚠️ 服务重启导致本轮回复中断。"
-        verify = "有已开始但结果不明的工具操作，请先核对，不要直接重试。"
+        def interrupted_text(turn_id, key):
+            message = "⚠️ 服务重启导致本轮回复中断。"
+            if operation_ids := unknown.get((turn_id, key)):
+                ids = "、".join(operation_ids)
+                message += f"有已开始但结果不明的工具操作，请先核对，不要直接重试。操作 ID：{ids}"
+            return message
         c.executemany(
             "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0, "
             "restart_recovery=CASE WHEN restart_recovery=0 AND retry_model IS NOT NULL THEN ? "
             "ELSE restart_recovery END WHERE id=?",
-            [(message + (verify if unknown.get((row[0], row[1])) else ""), _interrupted_events(row[3]),
+            [(interrupted_text(row[0], row[1]), _interrupted_events(row[3]),
               time.time(), _RESTART_PENDING, row[0]) for row in rows],
         )
     return [
