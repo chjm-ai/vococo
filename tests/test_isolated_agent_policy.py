@@ -286,6 +286,23 @@ async def test_usage_callback_failure_stops_turn_and_closes_client(sdk):
     sdk.discard.assert_awaited_once_with(sdk.clients[0])
 
 
+@pytest.mark.anyio
+async def test_restart_review_requires_sdk_result_and_disables_persistence(sdk):
+    from vococo.gateway.restart_review import _deny_tools
+
+    model = "test-model"
+    route = agent.sdk_route_fingerprint(model)
+    sdk.messages = [_event("content_block_delta", index=0, delta={"type": "text_delta", "text": "未完成的半截回答"})]
+    events = await _run(model=model, tool_guard=_deny_tools, expected_route=route,
+                        disallowed_tools=["WebSearch", "WebFetch"])
+    assert isinstance(events[-1], agent.Done) and events[-1].reply.is_error
+    assert "no-session-persistence" in sdk.clients[0].options.extra_args
+    assert sdk.clients[0].options.strict_mcp_config and not sdk.clients[0].options.mcp_servers
+    with pytest.raises(ValueError, match="上游地址已变化"):
+        await _run(model=model, tool_guard=_deny_tools, expected_route="wrong-route")
+    assert len(sdk.clients) == 1
+
+
 @pytest.fixture
 def ordinary(monkeypatch):
     monkeypatch.setattr(agent.agents, "runtime_for_session", lambda key: {

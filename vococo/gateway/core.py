@@ -30,6 +30,7 @@ from ..core.agent import (
     VideoAttachment,
     effective_context_window,
     _window_ratio,
+    sdk_route_fingerprint,
     stream_turn,
 )
 
@@ -278,12 +279,16 @@ async def converse(
     async with session_lease(session_key), checkout_lease(cwd_override):
         if session_store.is_deleted_web_session(session_key):
             return None
+        if restart_retry_of is not None:
+            from . import restart_review
+
+            return await restart_review.converse(session_key, restart_retry_of, user_text, model or "", sink)
         session_store.set_conv_archived(session_key, False)
         async with task_runner.foreground_execution(task_id, interrupt=interrupt):
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
-                codex_session_refs, manual_web, restart_retry_of, before_turn, on_turn_started,
+                codex_session_refs, manual_web, before_turn, on_turn_started,
             )
 
 
@@ -304,7 +309,6 @@ async def _converse(
     allow_agy_trial: bool = False,
     codex_session_refs: frozenset[str] = frozenset(),
     manual_web: bool = False,
-    restart_retry_of: int | None = None,
     before_turn: Callable[[], bool] | None = None,
     on_turn_started: Callable[[int], None] | None = None,
 ) -> AgentReply | None:
@@ -372,7 +376,7 @@ async def _converse(
         free_model = model or session_store.get_chosen_model(session_key) or config.MODEL
         if files or audios or images or videos:
             free_file_replay = "{}"  # 即使附件保存失败，也不能把「上次」静默改成更早一批。
-        if not manual_web or source_access or store_user is not None or compact or task or restart_retry_of is not None:
+        if not manual_web or source_access or store_user is not None or compact or task:
             free_refusal = "自研引擎仅支持普通网页会话手动发送。"
         elif not free_engine.accepts_session(session_key):
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
@@ -398,14 +402,16 @@ async def _converse(
         if free_engine.contains_credentials(stored_user):
             stored_user = "[含疑似凭据的消息未发送]"
     replay_excluded = store_user is not None or compact or bool(free_refusal or free_inputs)
-    # 待发送队列自行恢复，老的轮次自动重试不能再次执行已领取过的消息。
-    retry_model = model if manual_web and not (on_turn_started or free_path or agy_path or codex_path or source_access
-                                               or replay_excluded or images or audios or files or videos) else None
+    restart_model = model if manual_web and not (free_path or agy_path or codex_path or source_access
+                                                 or replay_excluded or images or audios or files or videos) else None
+    # 持久队列只新增只读核对资格，不让已领取的消息进入普通重发路径。
+    retry_model = restart_model if on_turn_started is None else None
     if before_turn is not None and not before_turn():
         return None
+    restart_route = sdk_route_fingerprint(restart_model) if restart_model else None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=replay_excluded, retry_model=retry_model,
-                                       restart_retry_of=restart_retry_of, free_file_replay=free_file_replay)
+                                       restart_route=restart_route, free_file_replay=free_file_replay)
     if not turn_id:
         return None
     free_stamp = session_store.live_turn_stamp(session_key, turn_id) if free_path else None
@@ -525,21 +531,23 @@ async def _converse(
                 async for ev in events:
                     await shared.observe(ev)
         else:
-            if restart_retry_of is not None:
-                execution_options["task_context"] = (
-                    "这是服务重启后自动重发的原消息。上轮可能已执行写入、发布、外发等操作，"
-                    "请先核对已有结果；无法确认某项会产生副作用的操作尚未执行时，不要重复执行，请用户核对。"
-                )
-            elif task and not compact:
+            from . import restart_review
+
+            if task and not compact:
                 from ..core.task_runner import continuation_context
 
                 if original := continuation_context(task, session_key, user_text):
                     execution_options["task_context"] = original
+            receipts: list[dict] = []
+            if restart_route:
+                execution_options["expected_route"] = restart_route
             async for ev in stream_run(
                 shared, user_text, stream_fn=stream_turn, model=model,
                 images=images, files=prompt_files, cwd=cwd,
                 is_explicit_project=is_explicit_project, compact=compact, **execution_options,
             ):
+                if restart_model and isinstance(ev, ToolFinished):
+                    restart_review.record_receipt(session_key, turn_id, receipts, ev)
                 await shared.observe(ev)
         reply = shared.reply
         if automatic and reply and reply.budget_exceeded:

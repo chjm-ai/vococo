@@ -905,6 +905,12 @@ def _scoped_skill_hooks(hooks: dict, skills: set[str]) -> dict:
     return {**hooks, "PreToolUse": matchers}
 
 
+def sdk_route_fingerprint(selection: str, resolved: tuple[str, dict] | None = None) -> str:
+    """只存上游地址和模型的指纹，不持久化 URL 或认证信息。"""
+    model, env = resolved if resolved is not None else providers.resolve(selection, config.MODEL)
+    return hashlib.sha256(json.dumps([selection, model, env.get("ANTHROPIC_BASE_URL", "")]).encode()).hexdigest()
+
+
 @protect_repositories
 async def stream_turn(
     history: list[Turn],
@@ -927,6 +933,7 @@ async def stream_turn(
     require_resume: bool = False,
     replay: engine_replay.Replay | None = None,
     task_context: str = "",
+    expected_route: str | None = None,
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
 
@@ -1035,6 +1042,9 @@ async def stream_turn(
     # 思考深度按模型分别保存。老版本/手改配置可能为该模型留了不支持的档位，
     # 此处宁可不传、交给供应商默认，也不能把未知参数发到第三方端点。
     selection_model = model or config.MODEL
+    if expected_route is not None and sdk_route_fingerprint(selection_model, (resolved_model, provider_env)) != expected_route:
+        raise ValueError("模型供应商或上游地址已变化，未发送原会话资料。")
+    recovery_review = isolated and expected_route is not None
     configured_window = configured_context_window(selection_model, resolved_model)
     turn_window = configured_window or context_window(resolved_model)
     from .model_preferences import for_model
@@ -1250,7 +1260,7 @@ async def stream_turn(
             max_buffer_size=_SDK_MAX_BUFFER_SIZE,
             stderr=_cli_stderr,  # 过滤 Bun 源码刷屏,见 _cli_stderr 顶部注释
             # 保留轮内压缩保护；进程的模型窗口与压缩参数取同一份配置。
-            extra_args={"autocompact": compact_window},
+            extra_args={"autocompact": compact_window, **({"no-session-persistence": None} if recovery_review else {})},
             strict_mcp_config=isolated or scoped_delivery,
             setting_sources=setting_sources,
             **({"tools": ["WebSearch", "WebFetch"]} if isolated else {}),
@@ -1706,9 +1716,9 @@ async def stream_turn(
                         pass
                 raise
 
-            if replay and not (result_seen or budget_hit or idle_killed):
+            if (replay or recovery_review) and not (result_seen or budget_hit or idle_killed):
                 is_error = True
-                err_detail = "GPT 未确认本轮完成，未绑定新的会话续接点。"
+                err_detail = "模型未确认核对完成。" if recovery_review else "GPT 未确认本轮完成，未绑定新的会话续接点。"
 
             # 收工、会话尚未断开 —— 此刻问 SDK 当前窗口的真实占用
             # (等价 CLI /context)。失败(旧 CLI 不支持等)则静默保留兜底值。
