@@ -757,7 +757,13 @@ def active_repository_turn(session_key: str) -> tuple[tuple[int, float], list] |
     access = json.loads(row[2])
     if not (access.get("cross_session_delivery") and access.get("repository_approval")) or access.get("remote_brain"):
         return None
-    return (row[0], row[1]), json.loads(row[4] or "[]")
+    grants = json.loads(row[4] or "[]")
+    if any(len(grant) > 2 for grant in grants):
+        from ..core import permissions
+
+        if not permissions.continuation_auto_allows(session_key):
+            grants = [grant for grant in grants if len(grant) == 2]
+    return (row[0], row[1]), [grant[:2] for grant in grants]
 
 
 def historical_turn_repository_sources(session_key: str, agent_id: str) -> list[str]:
@@ -771,13 +777,15 @@ def historical_turn_repository_sources(session_key: str, agent_id: str) -> list[
     return [row[0] for row in rows]
 
 
-def grant_turn_repository(session_key: str, turn: tuple[int, float], agent_id: str, source: str) -> bool:
+def grant_turn_repository(session_key: str, turn: tuple[int, float], agent_id: str, source: str,
+                          *, requires_dual_full: bool = False) -> bool:
+    grant = [agent_id, source, "dual_full"] if requires_dual_full else [agent_id, source]
     c = _conn()
     result = c.execute(
         "UPDATE turns SET repository_access=json_insert(COALESCE(repository_access,'[]'),'$[#]',json(?)) "
         "WHERE session_key=? AND id=? AND ts=? AND in_progress=1 AND id=("
         "SELECT MAX(id) FROM turns WHERE session_key=? AND user_text!='')",
-        (json.dumps([agent_id, source]), session_key, *turn, session_key),
+        (json.dumps(grant), session_key, *turn, session_key),
     )
     c.commit()
     return result.rowcount == 1

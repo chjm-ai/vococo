@@ -46,14 +46,7 @@ def _session_override(session_key: str, now: float) -> tuple[str, float]:
     return mode, until
 
 
-def state(session_key: str, now: float | None = None) -> dict:
-    """会话当前的权限状态,给前端胶囊和审批闸共用。
-
-    返回 {mode, source, session_mode, until, agent_mode, agent_name, allowed}:
-    mode=最终生效档位;source=session/agent/default/automatic_source。
-    session_mode 和 agent_mode 是配置值，可能受本轮自动来源限制；allowed=False 表示群聊不能开。
-    """
-    now = time.time() if now is None else now
+def _configured_state(session_key: str, now: float) -> dict:
     out = {"mode": STANDARD, "source": "default", "session_mode": "", "until": 0.0,
            "agent_mode": STANDARD, "agent_name": "", "allowed": not _is_group(session_key)}
     if not session_key or not out["allowed"]:
@@ -72,12 +65,48 @@ def state(session_key: str, now: float | None = None) -> dict:
     mode, until = _session_override(session_key, now)
     if mode:
         out.update(mode=mode, source="session", session_mode=mode, until=until)
+    return out
+
+
+def _dual_full_continuation(session_key: str, access: dict, now: float) -> bool:
+    from ..memory import agents, session_store
+
+    source = access.get("session")
+    if (access.get("dual_full") is not True or not access.get("cross_session_delivery")
+            or not access.get("repository_approval") or access.get("remote_brain")
+            or access.get("agy_continuation") or access.get("denied")
+            or not source or source == session_key):
+        return False
+    # 排队之后也要检查撤权或到期；不能借来源当前的另一条自动指令提权。
+    return (_configured_state(source, now)["mode"] == FULL
+            and not session_store.active_source_access(source)
+            and not any(agents.runtime_for_session(key).get("disallowed_tools") for key in (source, session_key)))
+
+
+def state(session_key: str, now: float | None = None) -> dict:
+    """会话当前生效权限；配置档位仍单独返回给前端。"""
     from ..memory import session_store
 
+    now = time.time() if now is None else now
+    out = _configured_state(session_key, now)
+    if not session_key or not out["allowed"]:
+        return out
     access = session_store.active_source_access(session_key)
-    if access and access.get("mode") != FULL:
+    if access and (access.get("cross_session_delivery") or access.get("mode") != FULL):
         out.update(mode=STANDARD, source="automatic_source")
     return out
+
+
+def continuation_auto_allows(session_key: str) -> bool:
+    """仅供审批闸和免批仓库授权复核使用，不放开文件访问、附件等硬边界。"""
+    from ..memory import session_store
+
+    now = time.time()
+    try:
+        return (_configured_state(session_key, now)["mode"] == FULL
+                and _dual_full_continuation(session_key, session_store.active_source_access(session_key), now))
+    except Exception:  # noqa: BLE001 —— 检查失败时只走人工审批。
+        return False
 
 
 def is_full(session_key: str) -> bool:

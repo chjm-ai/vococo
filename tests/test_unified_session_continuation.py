@@ -202,12 +202,14 @@ async def test_scoped_delivery_does_not_inherit_full_access(env, monkeypatch):
     observed = []
 
     async def stream(*args, **kwargs):
-        observed.append((permissions.state(key)["mode"], session_store.active_source_access(key)["capabilities"]))
+        observed.append((permissions.state(key)["mode"], permissions.continuation_auto_allows(key),
+                         session_store.active_source_access(key)["capabilities"]))
         yield Done(AgentReply(text="受限续接完成", tool_calls=[], cost_usd=None, is_error=False))
 
     monkeypatch.setattr(core, "stream_turn", stream)
     await env.runner._dispatch(env.adapter, incoming)
-    assert observed == [("standard", {"skills": ["pdf"], "mcp": ["demo"]})]
+    assert observed == [("standard", True, {"skills": ["pdf"], "mcp": ["demo"]})]
+    assert not permissions.continuation_auto_allows(key)
     assert permissions.state(key)["mode"] == "full"  # 只约束本轮，不修改会话的权限设置。
 
 

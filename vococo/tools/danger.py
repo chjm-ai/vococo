@@ -1733,6 +1733,7 @@ class ApprovalReplay:
 @dataclass
 class ApprovalReceipt:
     replay: ApprovalReplay | None = None
+    decision: str = ""
 
 
 approval_replay: contextvars.ContextVar[ApprovalReplay | None] = contextvars.ContextVar(
@@ -1836,6 +1837,8 @@ async def _approve(
     每个分支的结果都记进审批记录(memory/approvals.py)。
     """
     def done(decision: str, ok: bool) -> bool:
+        if receipt is not None:
+            receipt.decision = decision
         _audit(tool, "escalate", reason, "[仅在本轮查看参数]" if private_detail else detail, decision)
         return ok
 
@@ -1853,23 +1856,28 @@ async def _approve(
         scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
     except Exception:
         return done("remote_check_error", False)
-    if scoped:
-        if private_detail:
-            return done("private_approval_unavailable", False)
-        return await _approve_continuation(reason, detail, tool, operation_key, done)
-    source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
-    if source_decision is not None:
-        return source_decision
+    if scoped and private_detail:
+        return done("private_approval_unavailable", False)
+    if not scoped:
+        source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
+        if source_decision is not None:
+            return source_decision
 
     # 完全访问档(会话或所属 Agent 开了,见 core/permissions.py):免批放行,照样留审批记录。
     # 前台/后台/cron 一视同仁——后台任务半夜卡在「待批」正是这个档位要解决的。
     try:
         from ..core import permissions
 
-        if not force_prompt and permissions.auto_allows(_current_session_key(), _category(reason)):
-            return done("full_access", True)
+        category = _category(reason)
+        if not force_prompt and category not in permissions.KEEP_ASKING:
+            can_auto_allow = permissions.continuation_auto_allows if scoped else permissions.is_full
+            if can_auto_allow(key):
+                return done("full_access", True)
     except Exception as exc:  # noqa: BLE001 —— 判定出错就走正常审批,不放宽
         print(f"[danger] 完全访问判定失败:{exc}", flush=True)
+
+    if scoped:
+        return await _approve_continuation(reason, detail, tool, operation_key, done)
 
     if rule is not None:
         try:
@@ -2090,10 +2098,16 @@ async def _ask_approval(
     rule = _rule_target(tool_name, tool_input, reason, cwd)
     lark_bash = tool_name == "Bash" and _category(reason) == "lark_data"
     command = tool_input.get("command") or ""
+    force_prompt = False
+    if _writes_outside_worktree(tool_name, tool_input, cwd):
+        from ..memory import session_store
+
+        # 双端免批不能把会话副本外的共享主仓写入变成无确认操作。
+        force_prompt = bool(session_store.active_source_access(_current_session_key()).get("cross_session_delivery"))
     # Shell 文本不能锁定变量、文件或运行时身份，铃铛补批不凭 Bash 字符串发许可。
     return await _approve(
         reason, _describe(tool_name, tool_input), restrict_noninteractive,
-        tool=tool_name, rule=rule,
+        tool=tool_name, rule=rule, force_prompt=force_prompt,
         lark_scoped=lark_bash and config.LARK_CLI_AUTO_ALLOW and _lark_business_command(command),
     )
 

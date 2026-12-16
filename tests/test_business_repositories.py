@@ -640,6 +640,7 @@ async def test_continuation_approval_allows_only_this_turn_and_checkout(isolated
     turn = session_store.start_turn(key, "继续开发", source_access=access)
     inherited = tasks.capture_source_access(key)
     assert inherited.get("cross_session_delivery") and "repository_approval" not in inherited
+    assert "dual_full" not in inherited and inherited["mode"] == "standard"
     calls = []
 
     async def approve(reason, detail, **kwargs):
@@ -678,6 +679,59 @@ async def test_continuation_approval_allows_only_this_turn_and_checkout(isolated
     row, = status['repositories']
     assert row['path'] == str(binding.checkout) and row['state'] == 'ready'
     assert not repository_gate.is_prepared_write(key, str(binding.checkout / "app.py"), None)
+
+
+@pytest.mark.anyio
+async def test_continuation_repository_auto_grant_is_revoked_with_source_permission(isolated, monkeypatch):
+    from vococo.core import business_repositories, permissions
+    from vococo.memory import approvals
+    from vococo.tools import builtin, repository_gate, sessions
+
+    owner = agents.create("续接免批")
+    key, origin = agents.main_session_key(owner), "web:origin"
+    source = repository(isolated / "source")
+    monkeypatch.setattr(danger, "_current_session_key", lambda: key)
+    for session in (origin, key):
+        permissions.set_session(session, "full")
+    session_store.start_turn(key, "继续开发", source_access=sessions._send_access(origin, key, (), {}))
+    result = await builtin.prepare_repository.handler({"path": str(source)})
+    assert not result.get("isError"), result
+    assert approvals.list_audit(session_key=key)[0]["decision"] == "full_access"
+    binding = business_repositories.copy_for_source(owner["id"], key, str(source))
+    path = str(binding.checkout / "app.py")
+    assert repository_gate.is_prepared_write(key, path, None)
+    permissions.set_session(origin, "standard")
+    assert not repository_gate.is_prepared_write(key, path, None)
+    assert not session_store.repository_grants(key, owner["id"])
+
+
+@pytest.mark.anyio
+async def test_dual_full_continuation_still_prompts_for_shared_repository_write(isolated, monkeypatch):
+    from vococo.core import permissions
+    from vococo.memory import approvals
+    from vococo.tools import sessions
+
+    primary = repository(isolated / "primary")
+    owner = agents.create("续接主仓保护", str(primary))
+    key, origin = agents.main_session_key(owner), "web:origin"
+    monkeypatch.setattr(danger, "_current_session_key", lambda: key)
+    monkeypatch.setattr(danger, "_inside_scratch_tmp", lambda *_: False)  # 主仓不是临时草稿目录。
+    for session in (origin, key):
+        permissions.set_session(session, "full")
+    session_store.start_turn(key, "继续开发", source_access=sessions._send_access(origin, key, (), {}))
+    assert permissions.continuation_auto_allows(key)
+
+    checkout = isolated / "checkout"
+    git(primary, "worktree", "add", "-b", "test-continuation", str(checkout))
+    token = danger.set_cwd(str(checkout), project_root=str(primary))
+    try:
+        result = await danger.pretool_guard_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": str(primary / "README.md")}}, None, {},
+        )
+        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert approvals.list_audit(session_key=key)[0]["decision"] == "scoped_no_approval"
+    finally:
+        danger.reset_cwd(token)
 
 
 @pytest.mark.anyio
