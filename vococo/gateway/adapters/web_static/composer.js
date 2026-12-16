@@ -40,9 +40,11 @@ function restoreComposerState(conv){
 }
 
 // ── 发送 ────────────────────────────────────────────────────────────────
-function postComposerTurn(payload){
+function postComposerTurn(payload, retryChat=false){
+  const headers={"Content-Type":"application/json"};
+  if(retryChat) headers["X-Vococo-Chat-Retry"]="1";
   return api(payload.persist_queue ? "/outbox/send" : "/send",{
-    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+    method:"POST",headers,body:JSON.stringify(payload)
   });
 }
 function showSidebarSendFeedback(conv, agentId, requestId, text){
@@ -85,20 +87,141 @@ function modelRequestSnapshot(){
   const model=curModel();
   return model ? {expected_model:model, engine_segment:S.models.engine_segment ?? null} : {};
 }
+const localOutgoing=new Map(); // 请求编号 → 尚未与服务端队列或历史对上的发送快照。
+const attachmentKeys=["images","audios","files","libraryRefs"];
+function warnUnconfirmedSend(event){
+  event.preventDefault(); event.returnValue=true;
+}
+function syncOutgoingUnload(){
+  // 未持久化的附件只在当前页，避免用户刷新时无提示地丢掉本地快照。
+  if([...localOutgoing.values()].some(item=>item.state!=="accepted")) window.addEventListener("beforeunload",warnUnconfirmedSend);
+  else window.removeEventListener("beforeunload",warnUnconfirmedSend);
+}
+function outgoingMedia(snapshot){
+  return [...snapshot.images,...snapshot.audios,...snapshot.files];
+}
+function outgoingBusy(conv){
+  return !!(S.stream || S.live[conv] || S.recoveredLive?.has(conv) || S.pending[conv]?.length ||
+    [...localOutgoing.values()].some(item=>item.conv===conv && item.state==="accepted" && !item.remote));
+}
+function outgoingLabel(item){
+  if(item.state==="failed" || item.state==="uncertain") return item.error;
+  return item.state==="uploading" ? "正在准备附件…" : "正在发送…";
+}
+function editOutgoing(item){
+  if(S.conv!==item.conv || item.state!=="failed") return;
+  const ta=$("#ta");
+  // 不吞掉用户在等待期间写好的下一条草稿。
+  ta.value=[item.snapshot.text,ta.value].filter(Boolean).join("\n");
+  for(const key of attachmentKeys) S[key]=[...new Set([...item.snapshot[key],...S[key]])];
+  forgetOutgoing(item); saveComposerState(); renderThumbs(); autoGrow(); ta.focus();
+}
+function outgoingActions(item, box, button){
+  if(item.state!=="failed" && item.state!=="uncertain") return;
+  const retry=()=>send(item.snapshot.text,item.display,{...item.opts,outgoing:item});
+  box.append(button(item.state==="uncertain" ? "核对并重试" : "重试",retry));
+  if(item.state==="failed") box.append(button("编辑",()=>editOutgoing(item)));
+}
+function renderOutgoing(conv=S.conv){
+  if(conv!==S.conv) return;
+  const wrap=$("#wrap");
+  for(const item of localOutgoing.values()){
+    if(item.conv!==conv || item.queued || item.remote) continue;
+    if(item.row?.parentNode!==wrap){
+      const {row,b}=buildOutgoingBubble(item);
+      item.row=row; item.status=el("div","outgoing-status");
+      b.append(item.status); wrap.append(row);
+    }
+    const label=outgoingLabel(item);
+    if(item.status.dataset.label===label && item.status.dataset.state===item.state) continue;
+    item.status.dataset.label=label; item.status.dataset.state=item.state;
+    const note=el("span"); note.setAttribute("role","status"); note.textContent=label;
+    item.status.replaceChildren(note);
+    outgoingActions(item,item.status,(text,click)=>{
+      const btn=el("button","bact"); btn.type="button"; btn.textContent=text; btn.onclick=click;
+      return btn;
+    });
+  }
+  updateEmpty();
+}
+function outgoingBubble({snapshot,display}){
+  const images=snapshot.images.map(x=>x.url).filter(Boolean), audios=snapshot.audios;
+  const videos=snapshot.files.filter(x=>x.kind==="video").map(x=>({...x,media_type:x.mediaType}));
+  const files=snapshot.files.filter(x=>x.kind!=="video").map(x=>x.filename);
+  const refs=snapshot.libraryRefs.map(x=>x.title||x.id);
+  const text=[display??snapshot.text, files.length && "📎 "+files.join("、"),
+    refs.length && "作品引用："+refs.join("、")].filter(Boolean).join("\n\n");
+  return {text:text||(images.length ? "(图片)" : audios.length ? "(语音/音频)" : "(视频)"),images,audios,videos};
+}
+function buildOutgoingBubble(item){
+  const {text,images,audios,videos}=outgoingBubble(item);
+  const bubble=buildBubble("me",text,images,audios,videos);
+  tagConvNode(bubble.row,item.conv);
+  return bubble;
+}
+function drawOutgoing(item){
+  if(item.conv!==S.conv || !localOutgoing.has(item.id)) return;
+  if(item.queued) drawPending(); else renderOutgoing(item.conv);
+}
+function forgetOutgoing(item, keepRow=false){
+  localOutgoing.delete(item.id); clearTimeout(item.timer); syncOutgoingUnload();
+  if(!keepRow) item.row?.remove();
+  if(item.conv===S.conv){ drawPending(); updateEmpty(); }
+}
+function takeOutgoing(event, keepRow){
+  const item=localOutgoing.get(event.client_request_id);
+  if(!item || item.conv!==event.conv) return null;
+  const existing=item.row?.parentNode===$("#wrap") ? item.row : null;
+  item.status?.remove();
+  if(S.pending[event.conv]) S.pending[event.conv]=S.pending[event.conv].filter(entry=>entry.id!==item.id);
+  forgetOutgoing(item,keepRow && !!existing);
+  return keepRow ? existing || buildOutgoingBubble(item).row : null;
+}
+function failOutgoing(item, error, uncertain=false){
+  item.state=uncertain ? "uncertain" : "failed";
+  item.error=error; drawOutgoing(item);
+}
+function startOutgoing(item){
+  item.state=outgoingMedia(item.snapshot).some(x=>x.status==="uploading") ? "uploading" : "sending";
+  localOutgoing.set(item.id,item); syncOutgoingUnload();
+  drawOutgoing(item);
+  if(!item.queued) scrollDown(true);
+}
+async function checkPreviousAttachmentSend(conv, wireConv, previous){
+  S.sending[conv]=true; updateSendBtn();
+  let notice="暂时无法核对上一条发送，附件和草稿已保留。";
+  try{
+    const data=await readOutbox(wireConv,previous.id);
+    if(data.accepted || !outboxAttempt(wireConv)){
+      clearOutboxAttempt(wireConv,previous.id);
+      notice="上一条消息已接收。本次草稿未发出，如要另发请再点发送。";
+    }else if(data.in_flight===false){
+      clearOutboxAttempt(wireConv,previous.id);
+      notice="未找到上一条的入队记录。本次草稿未发出，请确认后再点发送。";
+    }else if(data.in_flight){
+      notice="上一条消息仍在确认，本次草稿未发出。";
+    }
+  }catch(e){ /* 无法确认时不换请求编号重发。 */ }
+  finally{ delete S.sending[conv]; }
+  if(S.conv===conv){ updateSendBtn(); addBubble("ai",notice); refreshPending(wireConv); }
+}
 async function send(text, display, opts){
   opts=opts||{};
+  const retryOutgoing=opts.outgoing;
+  if(retryOutgoing && (retryOutgoing.conv!==S.conv || !localOutgoing.has(retryOutgoing.id) || S.outboxSupported===false)) return;
   closeCmdMenu();
   if(isModelSwitching() || (opts.manualText && agyCopyActive())) return;
   if(S.surface==="call" && !window.callTextCanSend()) return;
   text=(text||"").trim();
-  const choice=S.pendingChoice[S.conv];
-  const barePublish=opts.manualText && text==="发布" && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length;
+  // 重试的是原聊天消息，不是当前弹出的发布或文本审批。
+  const choice=retryOutgoing ? null : S.pendingChoice[S.conv];
+  const barePublish=!retryOutgoing && opts.manualText && text==="发布" && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length;
   const publishReply=barePublish && (choice?.publish_approval ? choiceId(choice) : !S.stream && !choice ? "expired" : "");
   if(choice?.chat_mode && (!choice.options.length || choice.awaitingText)){
-    if(text) await sendChatChoiceText(choice, text);
+    if(text && !retryOutgoing) await sendChatChoiceText(choice, text);
     return;
   }
-  if(!text && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length) return;
+  if(!retryOutgoing && !text && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length) return;
   // 发送目标钉死在发起时的会话/附件快照:下面等上传的 await 期间用户可能已经切走,
   // S.conv/S.images 等全局状态会变成新会话的——不钉死就会把这条消息、气泡、回执错投过去。
   let sendConv=S.conv;
@@ -107,8 +230,10 @@ async function send(text, display, opts){
   const modelRoute=opts.manualText ? modelRequestSnapshot() : {};
   const isCurrent=()=>S.conv===sendConv;
   const ownership=convOwnership(sendConv);
-  const sendImages=S.images.slice(), sendAudios=S.audios.slice(), sendFiles=S.files.slice(), sendLibraryRefs=S.libraryRefs.slice();
-  const wantsQueue=!publishReply && !/^\/[^/\s]*(?:\s|$)/.test(text);
+  const {images:sendImages,audios:sendAudios,files:sendFiles,libraryRefs:sendLibraryRefs}=retryOutgoing?.snapshot || {
+    images:S.images.slice(),audios:S.audios.slice(),files:S.files.slice(),libraryRefs:S.libraryRefs.slice(),
+  };
+  const wantsQueue=!!retryOutgoing || (!publishReply && !/^\/[^/\s]*(?:\s|$)/.test(text));
   // 静态文件先更新、进程尚未重启时，保留旧版空闲发送，不把忙会话误当成可排队。
   if(wantsQueue && S.outboxSupported===false && (S.stream || S.live[sendConv]
       || S.recoveredLive?.has(sendConv) || S.es?.readyState!==1 || outboxAttempt(sendConv))){
@@ -117,20 +242,35 @@ async function send(text, display, opts){
   }
   const durable=wantsQueue && S.outboxSupported!==false;
   if(S.sending[sendConv]) return;
+  const snapshot={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
+  const uploads=outgoingMedia(snapshot);
+  const wireConv=sendConv.replace(/^local-/,"");
+  const previous=durable && outboxAttempt(wireConv);
+  const hasAttachments=!!(uploads.length||sendLibraryRefs.length);
+  const resuming=!retryOutgoing && previous?.text===text && !localOutgoing.has(previous.id);
+  if(resuming && (previous.hasAttachments || hasAttachments)){
+    await checkPreviousAttachmentSend(sendConv,wireConv,previous);
+    return;
+  }
   _chatAnchor=null;
   S.sending[sendConv]=true;
-  const snapshot={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
   S.inflightComposer[sendConv]=snapshot;
-  if(durable){
-    // 服务端确认持久化之前，文字和附件都还留在编辑器里。
-    saveComposerState(sendConv); updateSendBtn();
-  }else{
+  const resumeText=resuming;
+  const checking=resumeText || retryOutgoing?.state==="uncertain";
+  const clientRequestId=retryOutgoing?.id || (resumeText ? previous.id : newClientRequestId());
+  const outgoing=durable && (retryOutgoing || {id:clientRequestId,conv:sendConv,snapshot,display,opts,queued:outgoingBusy(sendConv)});
+  if(!retryOutgoing){
     delete S.composerAttachments[sendConv];
     clearDraft(sendConv);
     clearComposerVisible();
   }
-  // 命令/审批仍走原入口；普通消息的气泡由服务端真正开始发送时渲染。
-  const uploads=[...sendAudios,...sendFiles];
+  if(outgoing){
+    if(retryOutgoing || !outgoing.payload){
+      for(const item of uploads) if(item.status==="error") item.retry?.();
+    }
+    startOutgoing(outgoing); updateSendBtn();
+  }
+  // 命令/审批和旧版服务端仍走原入口。
   const imgs=sendImages.map(x=>x.url);
   const auds=sendAudios.map(x=>({url:x.url, filename:x.filename, text:x.text}));
   // 视频混在 sendFiles 里(见 addVideoFile 的说明):这里拆开——普通附件只在文本里
@@ -151,18 +291,18 @@ async function send(text, display, opts){
       b.append(S.audioLoading);
     }
   }
-  // 音频和通用文件都先上传，拿到临时 id 后再发送，避免服务端静默跳过。
-  let clientRequestId=newClientRequestId();
-  if(uploads.some(item=>!item.id)){
-    const wbtn=$("#sendBtn");
-    if(wbtn) wbtn.disabled=true;
-    try{ await Promise.all(uploads.map(item=>item.done||Promise.resolve())); }
-    finally{
-      if(wbtn){ wbtn.disabled=false; updateSendBtn(); }
-    }
+  // 图片读取和上传都属于这条消息的快照，不让后台操作把附件送到下一条。
+  if(uploads.some(item=>item.status==="uploading")) await Promise.all(uploads.map(item=>item.done));
+  const failedAttachment=uploads.find(item=>item.status==="error");
+  if(outgoing && failedAttachment){
+    delete S.sending[sendConv]; delete S.inflightComposer[sendConv];
+    failOutgoing(outgoing,`附件「${failedAttachment.filename}」准备失败${failedAttachment.error ? "："+failedAttachment.error : ""}`);
+    if(isCurrent()) updateSendBtn();
+    return;
   }
-  // 上传失败的附件还没到服务器，保留「忽略并发送」以免卡住文字消息。
-  if(uploads.some(item=>item.status==="error")){
+  if(outgoing){ outgoing.state="sending"; drawOutgoing(outgoing); }
+  // 旧入口保留「忽略并发送」。
+  if(failedAttachment){
     if(meRow) meRow.remove();
     if(S.audioLoading) S.audioLoading=null;
     const pending=S.inflightComposer[sendConv];
@@ -180,7 +320,10 @@ async function send(text, display, opts){
     const fail=uploads.find(item=>item.status==="error");
     const b=addBubble("ai","⚠️ 附件「"+(fail?.filename||"")+"」上传失败"+(fail?.error?("："+fail.error):"")+"，可移除后重试；或忽略附件直接发送文字。");
     const skip=el("button","bact skip"); skip.textContent="忽略并发送";
-    skip.onclick=()=>{ S.audios=S.audios.filter(item=>item.status!=="error"); S.files=S.files.filter(item=>item.status!=="error"); b.remove(); send(text, display, opts); };
+    skip.onclick=()=>{
+      for(const key of ["images","audios","files"]) S[key]=S[key].filter(item=>item.status!=="error");
+      b.remove(); send(text,display,opts);
+    };
     b.append(skip);
     return;
   }
@@ -191,7 +334,7 @@ async function send(text, display, opts){
     if(auds.some(a=>!a.text)) S.stream.audioPending = true;
     if(meRow) S.stream.userRow=meRow;
   }
-  const payload={
+  const payload=(checking && outgoing?.payload) || {
     conv:sendConv, text, ...ownership, ...modelRoute,
     ...(durable ? {persist_queue:true} : {}),
     ...(publishReply ? {publish_reply:publishReply} : {}),
@@ -209,6 +352,7 @@ async function send(text, display, opts){
   const wasLocal=String(sendConv).startsWith("local-");
   if(wasLocal){
     sendConv=sendConv.replace(/^local-/,""); payload.conv=sendConv;
+    for(const item of localOutgoing.values()) if(item.conv===oldConv) item.conv=sendConv;
     S.inflightComposer[sendConv]=S.inflightComposer[oldConv];
     delete S.inflightComposer[oldConv];
     delete S.sending[oldConv]; S.sending[sendConv]=true;
@@ -236,18 +380,17 @@ async function send(text, display, opts){
       if(typeof retagConvNodes==="function") retagConvNodes(oldConv, sendConv);
     }
   }
-  const previous=durable ? outboxAttempt(sendConv) : null;
-  const retry=previous?.text===text;
-  if(retry) clientRequestId=payload.client_request_id=previous.id;
-  if(durable) outboxAttempt(sendConv,{id:clientRequestId,text});
+  if(outgoing){
+    outgoing.payload=payload;
+    outboxAttempt(sendConv,{id:clientRequestId,text,hasAttachments});
+  }
   S.sendAcks[clientRequestId]=false;
   if(!durable && !choice && !publishReply) showSidebarSendFeedback(sendConv,ownership.agent_id,clientRequestId,text);
   let sendError=null, recovered=false;
   try{
-    recovered=retry && await outboxAccepted(sendConv,clientRequestId);
-    const r=recovered ? null : await postComposerTurn(payload);
-    // 第一次请求可能刚入队；同号重试即使附件快照已不同，也以原回执为准。
-    if(retry && r?.status===409) recovered=await outboxAccepted(sendConv,clientRequestId);
+    recovered=checking && await outboxAccepted(sendConv,clientRequestId);
+    const r=recovered ? null : await postComposerTurn(payload,!!retryOutgoing || resumeText);
+    if(checking && r?.status===409) recovered=await outboxAccepted(sendConv,clientRequestId);
     if(r && !r.ok && !recovered){
       let data={};
       try{ data=await r.json(); }catch(e){}
@@ -260,14 +403,16 @@ async function send(text, display, opts){
     // 网络断开与网关 5xx 都可能发生在服务端已入队之后；4xx 才是明确拒绝，不能误判成功。
     if(!err.httpStatus || err.httpStatus>=500){
       if(await waitForSendAck(clientRequestId) || (durable && await outboxAccepted(sendConv,clientRequestId))) sendError=null;
-      else if(durable) sendError=new Error("无法确认是否已入队，请先核对待发送区和聊天记录再重试。");
+      else if(durable) sendError=new Error("未收到发送回执");
     }
   }
+  // GET 的否定结果可能早于已收到的 SSE，不能把已经确认的消息退回失败。
+  if(outgoing?.state==="accepted") sendError=null;
   if(!sendError){
-    if(durable){
-      if(!recovered || !(sendImages.length || uploads.length || sendLibraryRefs.length)) clearAcceptedComposer(sendConv,snapshot);
-      else if(isCurrent()) addBubble("ai","已确认上一条消息入队；当前附件仍保留在输入框。");
-      outboxAttempt(sendConv,null); refreshPending(sendConv);
+    if(outgoing){
+      clearOutboxAttempt(sendConv,clientRequestId);
+      acceptOutgoing(outgoing);
+      refreshPending(sendConv);
     }
     delete S.sendAcks[clientRequestId];
     const entry=S.convs.find(x=>x.conv===sendConv);
@@ -290,14 +435,19 @@ async function send(text, display, opts){
   delete S.localSent[oldConv]; delete S.localSent[sendConv];
   delete S.sendAcks[clientRequestId];
   if(isCurrent()) updateSendBtn();
-  if(durable){
-    if(sendError.httpStatus && sendError.httpStatus<500 && sendError.code!=="request_conflict") outboxAttempt(sendConv,null);
-    delete S.inflightComposer[oldConv]; delete S.inflightComposer[sendConv];
-    if(sendError.code==="queue_full") refreshPending(sendConv);
-    if(isCurrent()){
-      if(sendError.code==="model_mismatch") loadModels();
-      addBubble("ai","⚠️ "+sendError.message+" 草稿和附件已保留。");
+  if(outgoing){
+    const uncertain=!sendError.httpStatus || sendError.code==="request_conflict";
+    if(!uncertain) clearOutboxAttempt(sendConv,clientRequestId);
+    if(sendError.code==="upload_expired"){
+      for(const item of [...sendAudios,...sendFiles]){
+        if(!item.retry) continue;
+        item.id=null; item.status="error"; item.error="上传已失效";
+      }
     }
+    delete S.inflightComposer[oldConv]; delete S.inflightComposer[sendConv];
+    if(localOutgoing.has(outgoing.id)) failOutgoing(outgoing,sendError.message,uncertain);
+    if(sendError.code==="queue_full" || uncertain) refreshPending(sendConv);
+    if(isCurrent() && sendError.code==="model_mismatch") loadModels();
     return;
   }
   if(meRow) meRow.remove();
@@ -333,18 +483,43 @@ function outboxAttempt(conv, value){
   }catch(e){}
   return null;
 }
-function clearAcceptedComposer(conv, snapshot){
-  const here=conv===S.conv;
-  const current=here ? S : S.composerAttachments[conv]||{};
-  S.composerAttachments[conv]=Object.fromEntries(
-    ["images","audios","files","libraryRefs"].map(key=>[key,(current[key]||[]).filter(item=>!snapshot[key].includes(item))])
-  );
-  const draft=here ? $("#ta").value : readDraft(conv);
-  if(draft.trim()===snapshot.text){
-    clearDraft(conv);
-    if(here){ $("#ta").value=""; autoGrow(); }
+function clearOutboxAttempt(conv,id){
+  if(outboxAttempt(conv)?.id===id) outboxAttempt(conv,null);
+}
+function acceptOutgoing(item){
+  if(!localOutgoing.has(item.id) || item.state==="accepted") return;
+  item.state="accepted"; item.payload=null; syncOutgoingUnload();
+  // 空闲时给实时回显一个短窗口，不把正常发送误画成「待发送」。
+  item.timer=setTimeout(()=>{
+    item.graceEnded=true;
+    if(item.conv===S.conv) refreshPending(item.conv);
+  },1000);
+  drawOutgoing(item);
+}
+function acceptOutgoingReceipt(conv,id){
+  const item=localOutgoing.get(id);
+  if(item?.conv===conv) acceptOutgoing(item);
+  if(id) clearOutboxAttempt(conv,id);
+}
+function reconcileOutgoing(conv,items){
+  const byId=new Map(items.map(item=>[item.id,item]));
+  for(const item of localOutgoing.values()){
+    if(item.conv!==conv) continue;
+    const remote=byId.get(item.id);
+    if(remote){
+      acceptOutgoingReceipt(conv,item.id);
+      if(item.queued || item.graceEnded || remote.status==="failed"){
+        item.remote=true; item.row?.remove(); updateEmpty();
+      }
+    }else if(item.state==="accepted" && item.graceEnded && S.conv===conv && S.histLoading!==conv && !item.checkingHistory){
+      // 漏掉了实时回显（例如断线）：队列已消失，先拉到权威历史再移除占位。
+      item.checkingHistory=true;
+      reloadHistory().then(result=>{
+        item.checkingHistory=false;
+        if(result && localOutgoing.get(item.id)===item) forgetOutgoing(item);
+      });
+    }
   }
-  if(here) restoreComposerAttachments(conv);
 }
 // 静默发命令(如 /model 切换):不渲染用户气泡,回执由服务端 message 事件带回
 async function sendCmd(cmd, conv){
@@ -416,9 +591,10 @@ async function copyAgyCommand(){
 }
 function updateSendBtn(){
   const btn=$("#sendBtn"); if(!btn) return;
-  const copy=agyCopyActive(), waiting=isModelSwitching() || !!S.sending[S.conv];
-  btn.disabled=waiting;
-  btn.textContent=waiting ? "…" : copy ? (S.agyHandoff.workspace ? "复制指令" : "准备中…") : "↑";
+  const copy=agyCopyActive(), switching=isModelSwitching(), sending=!!S.sending[S.conv];
+  const feedback=[...localOutgoing.values()].some(item=>item.conv===S.conv && (item.state==="uploading" || item.state==="sending" || item.state==="accepted"));
+  btn.disabled=switching || sending;
+  btn.textContent=switching || (sending && !feedback) ? "…" : copy ? (S.agyHandoff.workspace ? "复制指令" : "准备中…") : "↑";
   btn.setAttribute("aria-label",copy ? "复制 Antigravity 指令" : "发送");
   btn.title=copy ? "复制后在 Mac mini 的 SSH 终端粘贴运行，命令可能留在终端历史" : "发送";
   btn.classList.toggle("copy-mode",copy);
@@ -496,15 +672,10 @@ async function refreshPending(conv=S.conv){
     const attempt=!S.sending[conv] && outboxAttempt(conv);
     const data=await readOutbox(conv,attempt?.id);
     if(pendingReads.get(conv)!==marker) return;
-    if(attempt && data.accepted && !S.sending[conv] && S.conv===conv && outboxAttempt(conv)?.id===attempt.id){
-      const hasNewAttachments=S.images.length || S.audios.length || S.files.length || S.libraryRefs.length;
-      if(!hasNewAttachments && $("#ta").value.trim()===attempt.text){
-        $("#ta").value=""; clearDraft(conv); autoGrow();
-      }
-      outboxAttempt(conv,null);
-    }
+    if(attempt && data.accepted && localOutgoing.has(attempt.id)) acceptOutgoingReceipt(conv,attempt.id);
     if(data.items.length) S.pending[conv]=data.items;
     else delete S.pending[conv];
+    reconcileOutgoing(conv,data.items);
     if(S.conv===conv) drawPending();
   }catch(e){ /* 保留上次显示，连接恢复后重新读取。 */ }
   finally{ if(pendingReads.get(conv)===marker) pendingReads.delete(conv); }
@@ -514,16 +685,36 @@ function pendingButton(text,label,click){
   btn.title=label; btn.setAttribute("aria-label",label); btn.onclick=click;
   return btn;
 }
+function appendPendingThumb(row,item){
+  const url=item?.snapshot.images[0]?.url;
+  if(!url) return;
+  const thumb=el("img","pending-thumb"); thumb.src=url; thumb.alt="图片附件"; row.append(thumb);
+}
+function drawLocalPending(item){
+  const row=el("div","pi"), text=el("span","ptext");
+  const {text:body}=outgoingBubble(item);
+  appendPendingThumb(row,item);
+  const media=[...item.snapshot.audios,...item.snapshot.files.filter(x=>x.kind==="video")].map(x=>x.filename);
+  text.textContent=text.title=[body,...media].filter(Boolean).join(" · ");
+  const status=el("span","pending-local-status"); status.textContent=status.title=outgoingLabel(item);
+  status.setAttribute("role","status"); row.append(text,status);
+  outgoingActions(item,row,(label,click)=>{
+    const btn=pendingButton(label,label,click); btn.classList.add("pending-text-action"); return btn;
+  });
+  return row;
+}
 function drawPending(){
   const box=$("#pending"); if(!box) return;
   box.innerHTML="";
   const conv=S.conv, busy=pendingActions.has(conv);
   for(const item of S.pending[conv]||[]){
+    const mirror=localOutgoing.get(item.id);
+    if(mirror?.conv===conv && !mirror.remote) continue;
     const row=el("div","pi"), clk=el("span","clock"), text=el("span","ptext");
     clk.textContent=item.error ? "⚠️" : "⏳";
     const label=[item.text,...item.names].filter(Boolean).join(" · ");
     text.textContent=text.title=item.error ? label+" · "+item.error : label;
-    row.append(clk,text);
+    row.append(clk); appendPendingThumb(row,mirror); row.append(text);
     if(item.status==="waiting"){
       const now=pendingButton("","停止当前回复并立即发送",()=>changePending(conv,item.id,"now"));
       now.classList.add("pnow"); now.innerHTML=ic("arrowUpToLine"); row.append(now);
@@ -536,6 +727,9 @@ function drawPending(){
     for(const button of row.querySelectorAll("button")) button.disabled=busy;
     box.append(row);
   }
+  for(const item of localOutgoing.values()){
+    if(item.conv===conv && item.queued && !item.remote) box.append(drawLocalPending(item));
+  }
 }
 async function changePending(conv,id,action){
   if(pendingActions.has(conv)) return;
@@ -544,6 +738,11 @@ async function changePending(conv,id,action){
     const r=await api("/outbox/action",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({conv,id,action})});
     if(!r.ok) throw new Error((await r.json()).error||"操作失败");
+    if(action==="cancel"){
+      if(S.pending[conv]) S.pending[conv]=S.pending[conv].filter(item=>item.id!==id);
+      const mirror=localOutgoing.get(id);
+      if(mirror?.conv===conv) forgetOutgoing(mirror);
+    }
   }catch(e){
     if(S.conv===conv) addBubble("ai","⚠️ "+e.message);
   }finally{
@@ -606,14 +805,22 @@ document.querySelectorAll("#empty .sug[data-s]").forEach(b=>{ b.onclick=()=>send
 const IMG_MAX_EDGE=1568, IMG_KEEP_BYTES=300*1024;
 function addImageFile(f){
   if(!f || !(f.type||"").startsWith("image/")) return;
-  const conv=S.conv;
-  compressImage(f).then(im=>{
-    if(S.conv===conv){ S.images.push(im); saveComposerAttachments(conv); renderThumbs(); }
-    else{
-      const attachments=S.composerAttachments[conv]||(S.composerAttachments[conv]={});
-      (attachments.images||(attachments.images=[])).push(im);
-    }
-  });
+  const item={filename:f.name||"图片",url:URL.createObjectURL(f),status:"uploading"};
+  S.images.push(item); saveComposerAttachments();
+  item.retry=()=>readComposerImage(f,item);
+  item.retry(); renderThumbs();
+}
+function readComposerImage(file,item){
+  item.status="uploading";
+  item.done=compressImage(file).then(image=>{
+    const preview=item.url;
+    Object.assign(item,image,{status:"done"});
+    // 当前气泡可能持有上传前的本地预览，先换 src 再释放对象 URL。
+    for(const node of document.images) if(node.src===preview) node.src=item.url;
+    URL.revokeObjectURL(preview);
+    delete item.retry;
+  }).catch(error=>{ item.status="error"; item.error=error.message||"读取图片失败"; })
+    .finally(renderThumbs);
 }
 async function compressImage(f){
   const raw=await new Promise((res,rej)=>{ const rd=new FileReader(); rd.onload=()=>res(rd.result); rd.onerror=rej; rd.readAsDataURL(f); });
@@ -1008,7 +1215,14 @@ function renderThumbs(){
     remove.onclick=()=>{ S.libraryRefs.splice(idx,1); saveComposerAttachments(); renderThumbs(); };
     chip.append(label,remove); box.append(chip);
   });
-  S.images.forEach((im,idx)=>{ const w=el("div","t"); const g=el("img"); g.src=im.url; const x=el("button","x"); x.textContent="×"; x.onclick=()=>{S.images.splice(idx,1);renderThumbs();}; w.append(g,x); box.append(w); });
+  S.images.forEach((im,idx)=>{
+    const w=el("div","t"), g=el("img"), x=el("button","x");
+    g.src=im.url; g.alt=im.filename||"图片附件";
+    if(im.status==="error") w.title=im.error||"读取图片失败";
+    x.type="button"; x.textContent="×"; x.setAttribute("aria-label","移除图片附件");
+    x.onclick=()=>{ S.images.splice(idx,1); saveComposerAttachments(); renderThumbs(); };
+    w.append(g,x); box.append(w);
+  });
   S.audios.forEach((au,idx)=>{
     const w=el("div","t audiochip "+(au.status||"done"));
     const label=el("span","alabel");
@@ -1016,7 +1230,7 @@ function renderThumbs(){
       : au.status==="error" ? `🎵 ${au.filename} · 上传失败`
       : au.text ? `🎵 ${au.filename}` : `🎵 ${au.filename} · 已上传`;
     if(au.status==="error" && au.error) label.title=au.error;
-    const x=el("button","x"); x.textContent="×";
+    const x=el("button","x"); x.type="button"; x.textContent="×";
     x.onclick=()=>{ S.audios.splice(idx,1); renderThumbs(); };
     w.append(label,x); box.append(w);
   });
@@ -1028,7 +1242,7 @@ function renderThumbs(){
       : file.status==="error" ? `${icon} ${file.filename} · 上传失败`
       : `${icon} ${file.filename}`;
     if(file.status==="error" && file.error) label.title=file.error;
-    const x=el("button","x"); x.textContent="×";
+    const x=el("button","x"); x.type="button"; x.textContent="×";
     x.onclick=()=>{ S.files.splice(idx,1); renderThumbs(); };
     w.append(label,x); box.append(w);
   });
@@ -1074,6 +1288,7 @@ function addAudioFile(f){
   uploadAudio(f, item);
 }
 function uploadAudio(f, item){
+  item.status="uploading"; item.retry=()=>uploadAudio(f,item);
   const clientId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)+Date.now().toString(36);
   item.done = (async()=>{
     try{
@@ -1115,6 +1330,7 @@ function addFile(f){
   uploadFile(f,item);
 }
 function uploadFile(f,item){
+  item.status="uploading"; item.retry=()=>uploadFile(f,item);
   const clientId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)+Date.now().toString(36);
   item.done=(async()=>{
     try{
@@ -1169,6 +1385,7 @@ function addVideoFile(f){
   uploadVideo(f,item);
 }
 function uploadVideo(f,item){
+  item.status="uploading"; item.retry=()=>uploadVideo(f,item);
   const clientId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)+Date.now().toString(36);
   item.done=(async()=>{
     try{

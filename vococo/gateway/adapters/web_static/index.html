@@ -1972,6 +1972,7 @@ function renderTurns(turns, conv, opts={}){
   });
   if(existing.size) changed=true;
   for(const nodes of existing.values()) for(const node of nodes) node.remove();  // 剩下的是不在新列表里的旧轮(如清空会话)
+  renderOutgoing(conv);
   updateEmpty();
   // 只有这次渲染真的产生了 DOM 变化(新轮/删轮/切会话)才强制滚底;静态会话被
   // reviveSSE(切标签页回来/网络恢复/窗口聚焦)重新拉一次历史但内容没变时,不该
@@ -2255,6 +2256,7 @@ async function openConv(conv, silentGroup, inCall=false){
   }else{                                        // 新建会话 / 空会话:不闪骨架,清空后交给 updateEmpty 出欢迎屏
     clearWrap(conv); $("#convLoading").classList.remove("on");
   }
+  if(!cached) renderOutgoing(conv);
   if(S.voiceRec[conv]) renderVoicePending(conv);  // 切回时该会话仍在转写 → 补出占位气泡,不然像是丢了
   if(conv && !isLocal){
     // 拉历史这段网络往返期间,若该会话仍在流式,SSE 事件会先到——handleEvent 里
@@ -2297,6 +2299,7 @@ async function openConv(conv, silentGroup, inCall=false){
     // 被中止的旧请求(切走了):重放/待审批交给新一轮,自己别再动画面
     if(ctl.signal.aborted) return;
     maybeReplayStream(conv);   // 该会话仍在流式 → 用缓冲在历史下方重建流式气泡(切换不中断)
+    if([...localOutgoing.values()].some(item=>item.conv===conv && item.state==="accepted" && item.graceEnded)) refreshPending(conv);
     if(S.conv===conv && S.pendingChoice[conv]) renderChoice(S.pendingChoice[conv]);  // 切回带待审批的会话 → 补出按钮
     flushHistoryRefresh(conv);
     return;
