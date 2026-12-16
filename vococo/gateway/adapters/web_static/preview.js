@@ -603,7 +603,7 @@ function restoreMarkdownTableScroll(state){
 }
 // 流式正文仍沿用原 Markdown 解析，只转移同序号预览节点，避免每帧销毁 iframe。
 function renderPreviewMarkdown(target, source, streaming=false){
-  const holder=document.createElement("div"); holder.innerHTML=mdToHtml(source,streaming);
+  const holder=document.createElement("div"); holder.innerHTML=chatMdToHtml(source,streaming);
   const tableScroll=markdownTableScrollState(target,holder);
   preserveLocalHtmlLinks(target,holder);
   const previous=[...target.querySelectorAll(".chat-preview")].filter(node=>!node.closest("[data-local-html]"));
