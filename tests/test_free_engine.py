@@ -70,6 +70,37 @@ async def switch(client, key, engine, segment):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("job_mode", ["agent", "script"])
+async def test_cron_binding_without_explicit_model_still_cannot_switch_to_free(rig, isolated, monkeypatch, job_mode):
+    key, _, _, app = rig
+    jobs = isolated / "synthetic-cron.json"
+    jobs.write_text(json.dumps([{"id": "fixture", "conv": key, "mode": job_mode}]))
+    monkeypatch.setattr(config, "CRON_JOBS_PATH", jobs)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        assert (await switch(client, key, "free", None)).status == 400
+    assert session_store.get_chat_engine(key) == "sdk"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("manual", "source"), [(False, None), (True, {"mode": "full", "dispatch_resume": "fixture"})])
+async def test_free_turn_refuses_automatic_or_resumed_input_without_model_fallback(rig, monkeypatch, manual, source):
+    key, _, _, _ = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("受限请求不能启动任一模型")
+
+    class QuietSink(core.Sink):
+        async def render(self):
+            pass
+
+    monkeypatch.setattr(free_engine, "stream_turn", forbidden)
+    monkeypatch.setattr(core, "stream_turn", forbidden)
+    reply = await core.converse(key, "合成自动来源", MODEL, QuietSink(), manual_web=manual, source_access=source)
+    assert reply.is_error and "仅支持普通网页会话手动发送" in reply.text
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("queued", [False, True])
 async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, monkeypatch, queued):
     key, adapter, runner, app = rig

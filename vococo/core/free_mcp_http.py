@@ -1,10 +1,13 @@
-"""自研 MCP 的有界 Streamable HTTP JSON 子集；不接受重定向、SSE 或远程会话。"""
+"""自研 MCP 的有界 Streamable HTTP JSON；会话须明确审核且只在单次连接中使用。"""
 from __future__ import annotations
 
 import json
 import logging
+import re
+import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from threading import Lock
 
 import httpcore
 import httpx
@@ -15,6 +18,14 @@ logging.getLogger("httpx").addFilter(agy_tools._UpstreamLogFilter())
 
 _MAX_WIRE = 128 * 1024
 _VERSION = "2025-06-18"
+STATELESS = "stateless_json"
+SESSION = "session_json"
+_SESSION_HEADER = "Mcp-Session-Id"
+_SESSION_PATTERN = re.compile(r"[A-Za-z0-9._~-]{16,128}")
+_SESSION_LIMIT = 8192
+_SESSION_QUARANTINE_SECONDS = 3600
+_SESSION_LOCK = Lock()
+_ASSIGNED_SESSIONS: dict[str, float] = {}
 _BEFORE_SEND = ContextVar("vococo_mcp_before_send", default=None)
 _CONTROL_HEADERS = {"host", "connection", "content-length", "transfer-encoding", "mcp-session-id",
                     "mcp-protocol-version", "proxy-authorization", "proxy-connection", "cookie", "cookie2",
@@ -99,10 +110,55 @@ class _GuardedTransport(httpx.AsyncHTTPTransport):
                                                   retries=0, network_backend=_GuardedBackend(active))
 
 
+def contains_known_session(text: str) -> bool:
+    if not _SESSION_PATTERN.search(text):
+        return False
+    with _SESSION_LOCK:
+        return any(value in text for value in _ASSIGNED_SESSIONS)
+
+
+def _claim_session(value: str):
+    # 本机隔离期须覆盖该服务的全部会话寿命；不挤掉仍可能有效的令牌，不写磁盘。
+    now = time.monotonic()
+    with _SESSION_LOCK:
+        while _ASSIGNED_SESSIONS:
+            oldest = next(iter(_ASSIGNED_SESSIONS))
+            if _ASSIGNED_SESSIONS[oldest] > now:
+                break
+            del _ASSIGNED_SESSIONS[oldest]
+        if value in _ASSIGNED_SESSIONS or len(_ASSIGNED_SESSIONS) >= _SESSION_LIMIT:
+            raise RemoteError("remote MCP session is reused or local session limit reached")
+        _ASSIGNED_SESSIONS[value] = now + _SESSION_QUARANTINE_SECONDS
+
+
 class Client:
-    def __init__(self, http, url, active):
+    def __init__(self, http, url, active, profile):
         self.http, self.url, self.active = http, url, active
+        self.profile = profile
         self.request_id = 0
+        self._session_id = None
+
+    @property
+    def private_values(self) -> tuple[str, ...]:
+        return (self._session_id,) if self._session_id else ()
+
+    def _session_from_response(self, response, initialize):
+        values = response.headers.get_list(_SESSION_HEADER)
+        if self.profile == SESSION and initialize:
+            if len(values) != 1 or not _SESSION_PATTERN.fullmatch(values[0]):
+                raise RemoteError("invalid MCP session header")
+            _claim_session(values[0])  # 响应体之后即使校验失败，也不能让这个 ID 再被使用。
+        if any(name in response.headers for name in ("Set-Cookie", "Set-Cookie2")):
+            raise RemoteError("MCP cookies unsupported")
+        if self.profile == STATELESS:
+            if values:
+                raise RemoteError("stateful MCP not audited")
+            return None
+        if initialize:
+            return values[0]
+        if values and values != [self._session_id]:
+            raise RemoteError("MCP session header changed")
+        return None
 
     async def rpc(self, method: str, params=None, *, notify=False, before_send=None):
         if not self.active() or (before_send is not None and (method != "tools/call" or notify)):
@@ -120,9 +176,12 @@ class Client:
             _BEFORE_SEND.reset(token)
 
     async def _exchange(self, payload, notify):
-        async with self.http.stream("POST", self.url, json=payload) as response:
-            if any(name in response.headers for name in ("Mcp-Session-Id", "Set-Cookie", "Set-Cookie2")):
-                raise RemoteError("stateful MCP unsupported")
+        initialize = payload["method"] == "initialize"
+        if self.profile == SESSION and initialize == bool(self._session_id):
+            raise RemoteError("MCP session not in the expected phase")
+        headers = {_SESSION_HEADER: self._session_id} if self._session_id else None
+        async with self.http.stream("POST", self.url, json=payload, headers=headers) as response:
+            session = self._session_from_response(response, initialize)
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise RemoteError("compressed response unsupported")
@@ -141,11 +200,15 @@ class Client:
         if (not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or type(parsed.get("id")) is not int
                 or parsed["id"] != payload["id"] or "error" in parsed or not isinstance(parsed.get("result"), dict)):
             raise RemoteError("invalid RPC result")
+        if session:
+            self._session_id = session
         return parsed["result"]
 
 
 @asynccontextmanager
-async def connect(server, active):
+async def connect(server, active, *, profile=STATELESS):
+    if profile not in (STATELESS, SESSION):
+        raise RemoteError("unsupported MCP transport profile")
     url = httpx.URL(server.spec["url"])
 
     async def recheck(request):
@@ -157,7 +220,7 @@ async def connect(server, active):
         async with httpx.AsyncClient(headers=_headers(server.spec), event_hooks={"request": [recheck]},
                                      transport=_GuardedTransport(active), trust_env=False, follow_redirects=False,
                                      timeout=httpx.Timeout(10)) as http:
-            client = Client(http, url, active)
+            client = Client(http, url, active, profile)
             result = await client.rpc("initialize", {"protocolVersion": _VERSION, "capabilities": {},
                                                       "clientInfo": {"name": "vococo", "version": "1"}})
             capabilities = result.get("capabilities")
