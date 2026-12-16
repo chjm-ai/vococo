@@ -3602,7 +3602,7 @@ class WebAdapter:
             return web.json_response({"error": "仓库正在执行或检查，请稍后再建分支。"}, status=409)
 
     async def _create_session_branch(self, key: str, name: str) -> web.Response:
-        from ...core import tasks, worktree
+        from ...core import business_repositories, tasks, worktree
 
         if session_store.get_chat_engine(key) == free_engine.FREE:
             return web.json_response({"error": "自研引擎尚未接入隔离建分支，未运行 Git。"}, status=409)
@@ -3612,6 +3612,12 @@ class WebAdapter:
         root = (task or {}).get("cwd") or config.project_root_for(key)
         if not root or (task and task.get("execution_profile") == "review"):
             return web.json_response({"error": "该会话没有可写的项目目录"}, status=400)
+        if not task and not session_store.get_worktree(key):
+            try:
+                if business_repositories.has_session_copy(key, root):
+                    return web.json_response({"error": "已有本会话仓库副本；此按钮不能在该副本切分支，未另建工作树。"}, status=409)
+            except (OSError, ValueError):
+                return web.json_response({"error": "无法确认现有副本，未另建工作树。"}, status=409)
         cwd = (await worktree.ensure_worktree_for_task(root, task["id"]) if task
                else await worktree.ensure_worktree(key))
         if not cwd or Path(cwd).resolve() == Path(root).resolve():

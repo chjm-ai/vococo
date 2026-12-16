@@ -170,7 +170,7 @@ class Operation:
         return _db.conn().execute(
             "SELECT id,state,evidence FROM free_operations WHERE session_key=? AND tool=? AND replay_digest=? AND target_digest=? "
             "AND (state IN ('unknown','executing') OR (execution_id=? AND state IN ('confirmed','failed') "
-            "AND (kind='create' OR target_version=?))) "
+            "AND kind!='repository' AND (kind='create' OR target_version=?))) "
             "ORDER BY (state IN ('unknown','executing')) DESC, rowid DESC LIMIT 1",
             (self.execution.key, self.tool, replay_digest, target, self.execution.identifier, version),
         ).fetchone()

@@ -10,11 +10,12 @@ from .. import config
 from ..gateway import codex_tools, settings_store
 from ..memory import agents, free_operations, session_store
 from ..tools import danger, repository_gate
-from . import business_repositories, free_mcp, free_table, free_workbench, isolated_git_status, worktree
+from . import business_repositories, free_mcp, free_repository, free_table, free_workbench, isolated_git_status, worktree
 
 # Git 状态和表格核算是受控复核；任意命令即使叫「测试」也按副作用处理。
 _CODE_EFFECTS = {"write_file": "file", "edit_file": "file", "run_command": "command"}
-EFFECTS = {**_CODE_EFFECTS, free_workbench.CREATE: "create", free_workbench.UPDATE: "record_update"}
+EFFECTS = {**_CODE_EFFECTS, free_repository.NAME: "repository",
+           free_workbench.CREATE: "create", free_workbench.UPDATE: "record_update"}
 _CODE_NAMES = {"list_files", "read_file", *_CODE_EFFECTS}
 _GIT_MODES = ("status", "staged_stat", "unstaged_stat")
 _MAX_RESULT = 12_000
@@ -60,10 +61,11 @@ def attachment_read_allowed(key: str, *, draft_owner: dict | None = None) -> boo
 
 
 class Tools:
-    def __init__(self, key: str, cwd: str | None, attachments=None):
+    def __init__(self, key: str, cwd: str | None, attachments=None, *, user_text: str = ""):
         self.key = key
         self.code = _SessionCodeTools(key, cwd) if cwd else None
         self.attachments = attachments
+        self.user_text = user_text
         self.mcp: dict[str, free_mcp.ReadTool] = {}
         self.workbench: dict[str, dict] = {}
         self.turn_id: int | None = None
@@ -105,6 +107,10 @@ class Tools:
             return False, "核算结果不能安全交回，需人工核对。"
         return True, payload
 
+    def _prepare_allowed(self) -> bool:
+        return (self.code is not None and self.attachments is None and self.turn_id is not None
+                and free_mcp.manual_task_active(self.key, self.turn_id) and codex_tools._allowed(self.key, free_repository.NAME))
+
     def _git_allowed(self) -> bool:
         return (self.turn_id is not None and free_mcp.manual_task_active(self.key, self.turn_id)
                 and isolated_git_status.allowed(self.key))
@@ -120,6 +126,10 @@ class Tools:
         definitions = [_spec("get_current_time", "只读获取当前北京时间（UTC+8）。", {})]
         definitions.extend(tool.spec() for tool in self.mcp.values())
         definitions.extend(self.workbench.values())
+        if self._prepare_allowed():
+            definitions.append(_spec(free_repository.NAME, "准备或复用已明确指定的本地原仓隔离副本；"
+                                     "只操作返回的副本。未关联仓库沿用宿主审批；不联网、不修改原仓工作文件。",
+                                     {"path": {"type": "string", "maxLength": 2048}}))
         if self._git_allowed():
             definitions.append(_spec("git_status", "隔离查看本会话已登记项目工作树的已追踪状态或 diff 统计；不读原仓配置、不写入。",
                                      {"mode": {"type": "string", "enum": list(_GIT_MODES)}}))
@@ -155,6 +165,8 @@ class Tools:
             return
         if name in self.workbench and free_workbench.valid(name, args):
             return
+        if name == free_repository.NAME and self._prepare_allowed() and free_repository.valid(args):
+            return
         if name == "git_status" and self._git_args(args):
             return
         if name == "load_skill" and self._skill_allowed() and set(args) == {"name"} and isinstance(args["name"], str):
@@ -178,6 +190,10 @@ class Tools:
             ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
             return ok, _clean_result(detail)
         try:
+            if name == free_repository.NAME:
+                ok, detail = await free_repository.invoke(self.key, self.turn_id, args, user_text=self.user_text,
+                                                          operation=operation, tool_allowed=self._prepare_allowed)
+                return ok, _clean_result(detail)
             if name == "git_status" and self._git_args(args):
                 result = await isolated_git_status.inspect(self.key, args["mode"], is_current=self._git_allowed)
                 if not self._git_allowed():

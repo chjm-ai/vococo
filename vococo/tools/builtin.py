@@ -89,8 +89,13 @@ async def prepare_repository(args: dict) -> dict:
     task = tasks.task_for_session(key) if key else None
     root = config.resolve_execution_root(session_key=key, cwd=task.get("cwd") if task else None)
     try:
-        if (key and root and Path(source).is_absolute() and Path(source).resolve() == Path(root).resolve()
-                and worktree.policy_for_session(key) is None):
+        project_checkout = (key and root and Path(source).is_absolute() and Path(source).resolve() == Path(root).resolve()
+                            and worktree.policy_for_session(key) is None)
+        # 有原会话副本就用下方普通授权流程复核；授权遭撤销也不新建第二份。
+        reuse_session_copy = (project_checkout and not task and not session_store.get_worktree(key)
+                              and await asyncio.to_thread(business_repositories.has_session_copy,
+                                                          key, str(Path(root).resolve())))
+        if project_checkout and not reuse_session_copy:
             await asyncio.to_thread(business_repositories.normalize_repositories, [source])
             checkout = await worktree.ensure_worktree_for_task(root, task["id"]) if task else await worktree.ensure_worktree(key)
             if not checkout:
