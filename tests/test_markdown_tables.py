@@ -77,11 +77,20 @@ def test_table_cell_colors_only_enable_in_chat_including_nested_lists():
     assert 'data-md-color' not in preview_html
 
 
-def test_only_long_multiline_cells_get_extra_width():
-    html = render("| 状态 | 说明 |\n| --- | --- |\n"
-                  "| 是<br>否 | 先确定负责人和交付时间<BR/>再记录可接受的替代方案<br />最后检查材料是否齐全 |")
-    assert '<td class="md-table-text">是<br>否</td>' in html
+def test_prose_gets_width_without_widening_stacked_labels_or_links():
+    prose = "投手看完爆款仍然需要自己找人拍摄和剪辑，制作成本高。"
+    multiline = "先确定负责人和交付时间<BR/>再记录可接受的替代方案<br />最后检查材料是否齐全"
+    html = render("| 产品 | 说明 |\n| --- | --- |\n"
+                  f"| **巨量即创 / 巨量创意**<br>**小红书聚光** | {prose} |\n"
+                  f"| [入口](https://example.com/{'a' * 120})<br>说明 | {multiline} |\n"
+                  "| https://example.com/catalog/parts/0123456789 | Check stock levels<br>Confirm lead times<br>Record any changes |\n"
+                  "| TEK-4000-STAINLESS-SERIES-TEMPERATURE-SENSOR | — |")
+    assert '<td class="md-table-text"><strong>巨量即创 / 巨量创意</strong><br><strong>小红书聚光</strong></td>' in html
+    assert f'<td class="md-table-text md-table-long">{prose}</td>' in html
+    assert html.count('<td class="md-table-text"><a href="https://example.com/') == 2
+    assert '<td class="md-table-text">TEK-4000-STAINLESS-SERIES-TEMPERATURE-SENSOR</td>' in html
     assert '<td class="md-table-text md-table-long">先确定负责人和交付时间<br>再记录可接受的替代方案<br>最后检查材料是否齐全</td>' in html
+    assert '<td class="md-table-text md-table-long">Check stock levels<br>Confirm lead times<br>Record any changes</td>' in html
 
 
 def test_breaks_do_not_change_code_links_or_other_raw_html():

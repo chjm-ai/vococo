@@ -1028,7 +1028,7 @@
   .md-table-scroll th,.md-table-scroll td{border:1px solid var(--line);padding:var(--sp-2) var(--sp-3);text-align:left;vertical-align:top}
   .md-table-scroll th{min-width:calc(2em + 2 * var(--sp-3));background:var(--panel2);font-weight:600}
   .md-table-scroll .md-table-text{min-width:5em}
-  .md-table-scroll .md-table-long{min-width:15em}
+  .md-table-scroll .md-table-long{min-width:10em}
   .md-table-scroll td:not(.md-table-text){white-space:nowrap}
   .md-table-scroll td[data-md-color="红"]{color:var(--md-table-red)}
   .md-table-scroll td[data-md-color="绿"]{color:var(--md-table-green)}
