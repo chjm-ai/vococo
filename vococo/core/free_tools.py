@@ -66,7 +66,7 @@ class Tools:
         self.code = _SessionCodeTools(key, cwd) if cwd else None
         self.attachments = attachments
         self.user_text = user_text
-        self.mcp: dict[str, free_mcp.ReadTool] = {}
+        self.mcp: dict[str, free_mcp.McpTool] = {}
         self.workbench: dict[str, dict] = {}
         self.turn_id: int | None = None
 
@@ -75,6 +75,15 @@ class Tools:
             self.mcp = await free_mcp.discover(self.key, turn_id)
             self.workbench = {item["function"]["name"]: item for item in free_workbench.specs(self.key, turn_id)}
             self.turn_id = turn_id
+
+    def mcp_mutation(self, name: str) -> bool:
+        tool = self.mcp.get(name)
+        return bool(tool and tool.mutation)
+
+    def can_reuse_mcp(self, name: str, args: dict) -> bool:
+        tool = self.mcp.get(name)
+        return bool(tool and not tool.mutation and self.turn_id is not None
+                    and free_mcp.can_use(self.key, self.turn_id, tool) and tool.valid(args))
 
     def can_page_attachment(self) -> bool:
         if not self.attachments or not self.attachments.deferred:
@@ -187,7 +196,7 @@ class Tools:
         if name == free_table.NAME:
             return await self._calculate_table(args)
         if self.turn_id is not None and name in self.mcp:
-            ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args)
+            ok, detail = await free_mcp.invoke(self.key, self.turn_id, self.mcp[name], args, operation=operation)
             return ok, _clean_result(detail)
         try:
             if name == free_repository.NAME:

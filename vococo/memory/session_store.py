@@ -1065,6 +1065,11 @@ def get_external_mcp_names(session_key: str) -> set[str]:
     return {name for name in names if isinstance(name, str)}
 
 
+def external_mcp_revision(session_key: str) -> int:
+    row = _conn().execute("SELECT external_mcp_revision FROM session_meta WHERE session_key=?", (session_key,)).fetchone()
+    return row[0] if row else 0
+
+
 def set_auto_external_mcp_names(session_key: str, names: set[str]) -> None:
     """记录自动命中的 MCP，供短时「继续」请求复用，不作为全局开关。"""
     c = _conn()

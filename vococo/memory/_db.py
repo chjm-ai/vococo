@@ -274,6 +274,14 @@ def conn() -> sqlite3.Connection:
         # 外部 MCP 只能按会话临时启用，绝不再改全局设置；自动命中的短时续接状态也存这里。
         if "external_mcp_names" not in cols:
             _DB.execute("ALTER TABLE session_meta ADD COLUMN external_mcp_names TEXT")
+        if "external_mcp_revision" not in cols:
+            _DB.execute("ALTER TABLE session_meta ADD COLUMN external_mcp_revision INTEGER NOT NULL DEFAULT 0")
+        # 即使关闭后立即重新挂载，也不能恢复已失效的在途外部写入批准。
+        _DB.execute("""CREATE TRIGGER IF NOT EXISTS external_mcp_revision_changed
+            AFTER UPDATE OF external_mcp_names ON session_meta
+            WHEN COALESCE(OLD.external_mcp_names, '[]') != COALESCE(NEW.external_mcp_names, '[]')
+            BEGIN UPDATE session_meta SET external_mcp_revision=OLD.external_mcp_revision+1
+                  WHERE session_key=NEW.session_key; END""")
         if "auto_external_mcp_names" not in cols:
             _DB.execute("ALTER TABLE session_meta ADD COLUMN auto_external_mcp_names TEXT")
         if "auto_external_mcp_at" not in cols:
