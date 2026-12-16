@@ -150,6 +150,8 @@ class Operation:
 
     def prepare(self, target, version, *, scope=None, canonical_args=None, approval_detail=None):
         self.execution.require_active()
+        if self.state != "intent":
+            raise OperationStopped("同一宿主操作不能重新绑定目标。")
         target = digest(target)
         self.scope = digest(scope) if scope is not None else target
         revision = self.execution.revisions.get(self.scope, 0)
@@ -168,11 +170,14 @@ class Operation:
 
     def _prior(self, target, version, replay_digest):
         return _db.conn().execute(
-            "SELECT id,state,evidence FROM free_operations WHERE session_key=? AND tool=? AND replay_digest=? AND target_digest=? "
+            "SELECT id,state,evidence FROM free_operations WHERE session_key=? AND target_digest=? "
+            "AND ((tool=? AND replay_digest=?) OR (? AND kind='mcp_write' "
+            "AND (state IN ('unknown','executing') OR replay_digest=?))) "
             "AND (state IN ('unknown','executing') OR (execution_id=? AND state IN ('confirmed','failed') "
-            "AND kind!='repository' AND (kind='create' OR target_version=?))) "
+            "AND kind!='repository' AND (kind IN ('create','mcp_write') OR target_version=?))) "
             "ORDER BY (state IN ('unknown','executing')) DESC, rowid DESC LIMIT 1",
-            (self.execution.key, self.tool, replay_digest, target, self.execution.identifier, version),
+            (self.execution.key, target, self.tool, replay_digest, self.kind == "mcp_write", replay_digest,
+             self.execution.identifier, version),
         ).fetchone()
 
     def approve(self):

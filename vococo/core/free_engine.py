@@ -473,20 +473,24 @@ class Turn:
                 raise BudgetStopped("本轮执行预算已用尽；请核对已有回执后继续。")
 
     async def invoke(self, tools, name: str, args: dict) -> tuple[bool, str]:
-        if name in free_tools.EFFECTS:
-            return await self._invoke_effect(tools, name, args)
+        if kind := free_tools.EFFECTS.get(name):
+            return await self._invoke_effect(tools, name, args, kind)
         if not name.startswith("mcp__"):
             return await tools.run(name, args)
+        if tools.mcp_mutation(name):
+            return await self._invoke_effect(tools, name, args, "mcp_write")
         signature = free_operations.digest([name, args])
         if previous := self.mcp_queries.get(signature):
-            return previous[0], f"同轮已有该查询，未重新外发。前次结果：{previous[1]}"
+            if not tools.can_reuse_mcp(name, args):
+                return False, "外部查询权限已变化，不交回旧结果。"
+            return previous[0], f"同轮已有该查询的处理记录，未重新外发。前次结果：{previous[1]}"
         result = self.mcp_queries[signature] = await tools.run(name, args)
         return result
 
-    async def _invoke_effect(self, tools, name, args):
+    async def _invoke_effect(self, tools, name, args, kind):
         if not self.execution:
             return False, "没有活跃的宿主执行，未操作。"
-        operation = self.execution.open(name, free_tools.EFFECTS[name], args)
+        operation = self.execution.open(name, kind, args)
         try:
             ok, detail = await tools.run(name, args, operation=operation)
         finally:
@@ -605,8 +609,10 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
         if chats.mode(session_key) == "task":
             await tools.enable_mcp(turn_id)
             if tools.mcp:
-                messages[0]["content"] += ("\n已开放的 MCP 工具只用于本轮需要的查询。"
+                messages[0]["content"] += ("\n只在本轮明确授权范围内使用 MCP。"
                                            "外部 MCP 参数会发给相应服务器，不要夹带凭据或无关资料。")
+                if any(tool.mutation for tool in tools.mcp.values()):
+                    messages[0]["content"] += "\n外部写入须经本轮批准；结果不明时先只读核对，不换参数重试。"
             if tools.workbench:
                 messages[0]["content"] += "\n人工待办只按用户要求改；工具未确认成功前不要说已写入。"
             if not attachments:

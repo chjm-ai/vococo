@@ -741,8 +741,8 @@ class WebAdapter:
             return {}, web.json_response({"error": "bad json"}, status=400)
 
     # ── SSE 广播 ─────────────────────────────────────────────────────────
-    def _emit(self, payload: dict) -> None:
-        """给事件编号、进环形缓冲,再塞进所有在线浏览器的 SSE 队列。
+    def _emit(self, payload: dict, *, replay: bool = True) -> None:
+        """给事件编号，发给在线浏览器；仅普通事件进入回放和恢复快照。
 
         编号(id)让前端能去重、让重连时按 Last-Event-ID 补发漏掉的事件——
         这就是 web 版的"中间仓库",丢一帧断一线都能补回来。
@@ -751,8 +751,9 @@ class WebAdapter:
         seq = self._seq
         payload = {**payload, "id": seq}
         data = json.dumps(payload, ensure_ascii=False)
-        self._buffer.append((seq, data))
-        self._track_live(payload, seq)  # 维护「进行中那一轮」快照,供刷新恢复
+        if replay:
+            self._buffer.append((seq, data))
+            self._track_live(payload, seq)  # 维护「进行中那一轮」快照,供刷新恢复
         for q in list(self._clients):
             # 拥塞时先舍弃可选提示，给随后原有的 thinking、text、done 留出位置。
             if payload.get("type") == "reply_finished" and q.maxsize and q.maxsize - q.qsize() < 4:
@@ -1021,19 +1022,19 @@ class WebAdapter:
         conv = str(chat_id)
         n = self._notice_for_choice(choice)
         is_chat = chats.mode(config.resolve_session_key("web", conv)) == "chat"
-        self._emit(
-            {
-                "conv": conv,
-                "type": "choice",
-                "chat_mode": is_chat,
-                "publish_approval": bool(n and n['reason'] == PUBLISH_REASON),
-                "clarify_id": choice.clarify_id,
-                "prompt": choice.prompt,
-                "options": [[cmd, label] for cmd, label in choice.options],
-            }
-        )
+        event = {
+            "conv": conv,
+            "type": "choice",
+            "chat_mode": is_chat,
+            "publish_approval": bool(n and n['reason'] == PUBLISH_REASON),
+            "clarify_id": choice.clarify_id,
+            "prompt": choice.prompt,
+            "options": [[cmd, label] for cmd, label in choice.options],
+        }
         if choice.private:
-            return  # 只在已登录会话内显示，不把待审批的原始数据送到系统推送。
+            self._emit(event, replay=False)
+            return  # 完整审批数据只在当前在线连接显示，不进推送或重连回放。
+        self._emit(event)
         # 场景②「需要审批/确认」:高优先级,SW 前台也会弹,确保不漏。
         # 对应铃铛里有这条通知时:通知上带「允许一次 / 拒绝」按钮(安卓/电脑),点通知本身打开铃铛
         url, extra = None, None
