@@ -40,7 +40,7 @@ def rig(isolated, monkeypatch):
     monkeypatch.setattr(settings_store, "_PATH", isolated / "web_settings.json")
     settings_store.set_web_default_model(MODEL)
     monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
-        model, "https://api.deepseek.com/chat/completions", "fake") if model == MODEL else None)
+        model, "fake", free_provider._DEEPSEEK) if model == MODEL else None)
     monkeypatch.setattr(free_engine, "_memory", lambda _: "合成记忆：选用灰蓝。")
     monkeypatch.setattr(WebAdapter, "_agy_native_available", lambda *_: False)
     key = chats.create("general")["key"]
@@ -52,7 +52,9 @@ def rig(isolated, monkeypatch):
     app.add_routes([web.post("/chat-engine", adapter._handle_engine_switch),
                     web.post("/send", adapter._handle_send), web.post("/abort", adapter._handle_abort),
                     web.post("/upload_file", adapter._handle_upload_file),
-                    web.get("/models", adapter._handle_models)])
+                    web.get("/models", adapter._handle_models),
+                    web.post("/effort", adapter._handle_effort_switch),
+                    web.post("/service-tier", adapter._handle_service_tier_switch)])
     return key, adapter, runner, app
 
 
@@ -669,7 +671,7 @@ async def test_image_input_requires_verified_route_and_only_sends_clean_preview(
         denied = await client.post("/send", json=body)
         assert denied.status == 400 and "未验证图片能力" in (await denied.json())["error"]
         monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
-            model, "https://example.invalid/chat", "fixture", vision=True))
+            model, "fixture", free_provider._DEEPSEEK, vision=True))
         bmp = io.BytesIO()
         Image.new("RGB", (16, 16), "blue").save(bmp, format="BMP")
         for invalid in ({**img, "data": "not-base64"}, {**img, "media_type": "image/jpeg"},
@@ -946,6 +948,99 @@ def test_provider_route_keeps_credentials_bound_to_configured_authority(monkeypa
     ))
     route = free_provider.resolve(selection)
     assert (route.url if route else None) == target
+
+
+@pytest.mark.anyio
+async def test_web_free_effort_is_fixed_and_sdk_preferences_survive_switching(rig, monkeypatch):
+    from vococo import providers
+
+    key, _, _, app = rig
+    monkeypatch.setattr(providers, "available_models", lambda *_: [(MODEL, "合成模型", "test")])
+    monkeypatch.setattr(providers, "supports_priority_tier", lambda _: True)
+    settings_store.set_web_effort("high", model=MODEL)
+    settings_store.set_web_service_tier("priority", model=MODEL)
+    assert MODEL not in session_store.model_preferences(key)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        opened = await switch(client, key, "free", None)
+        assert opened.status == 200
+        segment = (await opened.json())["engine_segment"]
+        models = await (await client.get("/models", params={"conv": key})).json()
+        assert models["effort"] == models["free_engine_effort"] == "off"
+        assert models["efforts"][MODEL]["value"] == "high" and models["efforts"][MODEL]["levels"]
+        assert models["service_tiers"][MODEL]["value"] == "priority"
+        assert models["free_engine_capabilities"]["protocol"] == "chat_completions_sse"
+        assert not models["free_engine_capabilities"]["priority_tier"]
+        before = session_store.model_preferences(key)
+        assert before[MODEL]["effort"] == "high" and before[MODEL]["service_tier"] == "priority"
+        base = {"conv": key, "model": MODEL}
+        effort = await client.post("/effort", json={**base, "effort": "low"})
+        assert effort.status == 409 and (await effort.json())["effort"] == "off"
+        tier = await client.post("/service-tier", json={**base, "tier": "priority"})
+        assert tier.status == 409
+        assert session_store.model_preferences(key) == before and settings_store.get_web_effort(MODEL) == "high"
+        settings_store.set_web_effort("max", model=MODEL)  # 模拟另一会话改变全局初始档
+        assert (await switch(client, key, "sdk", segment)).status == 200
+        models = await (await client.get("/models", params={"conv": key})).json()
+        assert models["effort"] == "high" and models["service_tiers"][MODEL]["value"] == "priority"
+        assert (await client.post("/effort", json={**base, "effort": "low"})).status == 200
+        assert session_store.model_preferences(key)[MODEL]["effort"] == "low"
+
+
+@pytest.mark.anyio
+async def test_free_kimi_effort_rejects_mutation_before_sdk_level_validation(rig, monkeypatch):
+    from vococo import providers
+
+    key, _, _, app = rig
+    model = "kimi-k3.1-pro"
+    session_store.set_chat_engine(key, "free", model)
+    monkeypatch.setattr(free_engine, "model_credentials", lambda name: free_provider.ChatRoute(
+        name, "fixture", free_provider._MOONSHOT) if name == model else None)
+    monkeypatch.setattr(providers, "effort_levels_for_model", lambda *_: ("high", "max"))
+    settings_store.set_web_effort("high", model=model)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        response = await client.post("/effort", json={"conv": key, "model": model, "effort": "off"})
+        assert response.status == 409
+        assert await response.json() == {"error": "自研引擎使用固定思考档位，未修改设置。", "effort": "off", "fixed": True}
+    assert model not in session_store.model_preferences(key) and settings_store.get_web_effort(model) == "high"
+
+
+@pytest.mark.anyio
+async def test_web_does_not_show_missing_free_route_as_thinking_off(rig, monkeypatch):
+    key, _, _, app = rig
+    session_store.set_chat_engine(key, "free", MODEL)
+    monkeypatch.setattr(free_engine, "model_credentials", lambda _: None)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        models = await (await client.get("/models", params={"conv": key})).json()
+    assert models["chat_engine"] == "free" and not models["free_engine_available"]
+    assert models["free_engine_capabilities"] is None and models["effort"] == models["free_engine_effort"] == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reported", [None, MODEL, "deepseek-v4-pro"])
+async def test_model_report_is_evidence_not_a_fallback(rig, monkeypatch, caplog, reported):
+    key, adapter, runner, app = rig
+
+    def provider(req):
+        body = json.loads(req.content)
+        assert body["model"] == MODEL and body["thinking"] == {"type": "disabled"}
+        chunk = event({"content": "合成回复"})
+        if reported is not None:
+            chunk["model"] = reported
+        return httpx.Response(200, content=sse(chunk, event(finish="stop")))
+
+    mock_http(monkeypatch, provider)
+    caplog.set_level("INFO", logger=free_engine.__name__)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "回传合成文本"}
+        assert (await client.post("/send", json=body)).status == 200
+        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+    record = session_store.load_recent(key)[-1].assistant
+    if reported == "deepseek-v4-pro":
+        assert "上游报告的模型" in record and "合成回复" not in record
+    else:
+        assert record == "合成回复"
+    assert f"reported_model={MODEL if reported == MODEL else None} requested_effort=off" in caplog.text
 
 
 @pytest.mark.anyio

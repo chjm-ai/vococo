@@ -15,8 +15,8 @@ import anyio
 from .. import config
 from ..gateway import codex_tools
 from . import attachment_policy, document_text, engine_replay, free_table, pdf_visible
-from .agent import FileAttachment
 from .free_provider import ProviderError
+from .turn_types import FileAttachment
 
 _PAGE_BYTES = 4000
 _PREPARE_LIMITER = anyio.CapacityLimiter(1)

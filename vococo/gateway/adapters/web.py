@@ -2863,6 +2863,11 @@ class WebAdapter:
                 session_store.set_chosen_model(key, norm_id)
                 chosen = norm_id
         efforts, tiers = {}, {}
+        selected = chosen or active_model
+        chat_engine = session_store.get_chat_engine(key) if key else free_engine.SDK
+        free_route = free_engine.model_credentials(selected)
+        free_effort = free_route.effort if free_route else ""
+        # 保留 SDK 偏好快照与切回时使用的选项；当前自研发出的档位单独返回。
         # 隐藏只影响选择器。仍在用的原生模型保留思考档位，不中断已有会话。
         active_native = [(chosen, "", "agy-native")] if chosen in native_models and chosen not in native_choices else []
         for model, _, group in [*choices, *active_native]:
@@ -2888,31 +2893,47 @@ class WebAdapter:
                 # 旧版可能留有此模型不支持的值；不回显为已选，运行时也不会传它。
                 "value": value if value in levels else "",
             }
-        free_route = free_engine.model_credentials(chosen or active_model)
         return _compressed_json(
             {
                 "default": active_model,
                 "chosen_model": chosen,
-                "effort": efforts.get(chosen or active_model, {}).get("value", ""),
+                "effort": free_effort if chat_engine == free_engine.FREE else efforts.get(selected, {}).get("value", ""),
                 "efforts": efforts,
                 "service_tiers": tiers,
                 "agy_handoff": handoff and not agy_trial.is_native_model(chosen),
                 "agy_quota": bool(native_models),
                 "chosen_native_label": (native_models.get(chosen) or {}).get("label", ""),
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
-                "chat_engine": session_store.get_chat_engine(key) if key else free_engine.SDK,
+                "chat_engine": chat_engine,
                 "chat_engine_switchable": bool(key and free_engine.accepts_session(key)),
                 "free_engine_available": bool(free_route),
-                "free_engine_effort": free_route.effort if free_route else "",
+                "free_engine_effort": free_effort,
+                "free_engine_capabilities": free_route.capabilities() if free_route else None,
                 "blocked_commands": blocked_model_commands(chosen or active_model),
                 "choices": [[v, label, group] for v, label, group in choices],
             }
         )
 
+    @staticmethod
+    def _free_effort_refusal(key: str) -> web.Response | None:
+        if not key or session_store.get_chat_engine(key) != free_engine.FREE:
+            return None
+        model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
+        route = free_engine.model_credentials(model)
+        reason = "自研引擎使用固定思考档位" if route else "此模型没有可用的自研路由"
+        return web.json_response({"error": f"{reason}，未修改设置。", "effort": route.effort if route else "",
+                                  "fixed": bool(route)}, status=409)
+
     @_authed
     @_json_body
     async def _handle_effort_switch(self, request: web.Request, body: dict) -> web.Response:
-        """静默切指定模型的思考深度；agent 下一条消息即按该模型的值生效。"""
+        """仅切换 SDK/原生通道的模型思考档位；自研使用路由登记值。"""
+        conv = body.get("conv")
+        if "conv" in body and (not isinstance(conv, str) or not conv.strip()):
+            return web.json_response({"error": "会话标识不能为空"}, status=400)
+        key = config.resolve_session_key("web", conv) if conv else ""
+        if (refusal := self._free_effort_refusal(key)) is not None:
+            return refusal
         effort = (body.get("effort") or "").strip()
         model = (body.get("model") or "").strip()
         if not model:
@@ -2935,15 +2956,13 @@ class WebAdapter:
             if model not in available:
                 return web.json_response({"error": "模型不可用"}, status=400)
             levels = providers.effort_levels_for_model(model)
+        if (refusal := self._free_effort_refusal(key)) is not None:
+            return refusal
         if effort not in levels:
             return web.json_response(
                 {"error": f"{model} 仅支持 {'/'.join(levels)}"}, status=400
             )
-        conv = body.get("conv")
-        if "conv" in body and (not isinstance(conv, str) or not conv.strip()):
-            return web.json_response({"error": "会话标识不能为空"}, status=400)
-        if conv:
-            key = config.resolve_session_key("web", conv)
+        if key:
             model_preferences.for_model(key, model)
             session_store.set_model_preferences(key, model, {"effort": effort})
         # 最近选择仅作为新会话的初始值；已有会话继续读自己的快照。
@@ -2956,16 +2975,18 @@ class WebAdapter:
         model, tier = body.get("model"), body.get("tier")
         if not isinstance(model, str) or not isinstance(tier, str):
             return web.json_response({"error": "模型和优先档必须是字符串"}, status=400)
+        conv = body.get("conv")
+        if "conv" in body and (not isinstance(conv, str) or not conv.strip()):
+            return web.json_response({"error": "会话标识不能为空"}, status=400)
+        key = config.resolve_session_key("web", conv) if conv else ""
+        if key and session_store.get_chat_engine(key) == free_engine.FREE:
+            return web.json_response({"error": "自研引擎没有优先档，未修改设置。"}, status=409)
         available = {item[0] for item in providers.available_models(MODEL_CHOICES)}
         if model not in available or not providers.supports_priority_tier(model):
             return web.json_response({"error": "此模型不支持优先档"}, status=400)
         if tier not in ("", "priority"):
             return web.json_response({"error": "不支持的优先档"}, status=400)
-        conv = body.get("conv")
-        if "conv" in body and (not isinstance(conv, str) or not conv.strip()):
-            return web.json_response({"error": "会话标识不能为空"}, status=400)
-        if conv:
-            key = config.resolve_session_key("web", conv)
+        if key:
             model_preferences.for_model(key, model)
             session_store.set_model_preferences(key, model, {"service_tier": tier})
         else:

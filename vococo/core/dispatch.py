@@ -5,8 +5,6 @@ import json
 import os
 import secrets
 
-from claude_agent_sdk import tool
-
 from .. import config, providers
 from ..memory import agents, session_store
 from ..tools import danger
@@ -313,6 +311,8 @@ async def _untracked_diff(cwd: str) -> str:
 
 
 def build_tools(session: str, denied=(), capabilities: dict | None = None, *, parent_cwd: str | None = None):
+    from claude_agent_sdk import tool
+
     def create(name, relation, description):
         description += " Agent 默认继承当前会话，cwd 只决定目录、不改变身份；只有用户指定或明确需要专门 Agent 时才传 agent（名称或唯一 ID），AI 自选时说明原因。"
         @tool(name, description, {"type": "object", "properties": {

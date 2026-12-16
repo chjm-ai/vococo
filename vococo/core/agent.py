@@ -44,8 +44,10 @@ from ..tools.danger import build_hooks
 from . import attachment_policy, client_pool, engine_replay, reviewer, subagent
 from .repository_locks import protect_repositories
 from .checklist import CHECKLIST_TOOLS, ChecklistTracker, ChecklistUpdated
+from .model_context import configured_context_window, context_window
 from .token_usage import StreamUsage
 from .prompt import CHECKLIST_GUIDANCE, build_system_prompt
+from .turn_types import AgentReply, AudioAttachment, Done, FileAttachment, ImageAttachment, TextDelta, ToolFinished, ToolStarted
 
 
 # vococo 专属 skill 插件(config.PLUGIN_DIR):每轮都挂,不受设置页 skill 白名单影响。
@@ -204,53 +206,6 @@ class Turn:
 
 
 @dataclass
-class ImageAttachment:
-    """一张图片,base64 编码,直接喂给 Claude 的多模态 content block。"""
-
-    data: str  # base64
-    media_type: str  # 如 image/jpeg
-    local_path: str = ""  # 持久化后供模型直接读取的受控本机路径
-    source_index: int = 0  # 部分图片未直传时仍保留用户原始序号
-
-
-@dataclass
-class FileAttachment:
-    """保留原件的通用文件附件。
-
-    Web 端不按扩展名或 MIME 类型拦截上传；小文本限量内联，办公文档、PDF、
-    大文件及未知二进制传 local_path，由本机工具按需读取，不盲传 document block。
-    """
-
-    data: bytes
-    media_type: str
-    filename: str
-    local_path: str = ""  # 落盘后供模型直接读取/处理的受控本机路径
-
-
-@dataclass
-class AudioAttachment:
-    """一段用户上传的音频。
-
-    跟 ImageAttachment 不是一回事:Claude Messages 协议压根没有 audio 这种
-    content block 类型(不管走官方订阅还是 DeepSeek/Kimi,这层协议全体一致,
-    不存在"某些模型支持某些不支持"),没法像图片那样直接塞进多模态请求。
-    这里走的是"转写后当文字喂给模型"这条路——data/media_type/filename 只用于
-    落盘回放,真正喂给 AI"解读"的是上传时已经跑完 ASR 的 transcript。
-
-    local_path 跟图片同理:音频落盘后把本机绝对路径一并告诉模型。转写超长失败、
-    或要拿原始音频再跑别的处理(如 audio-processor 的长音频 ASR)时,模型才有路径
-    可用;否则它只有一个磁盘上并不存在的原始文件名,只能瞎猜文件在哪。
-    """
-
-    data: bytes  # 原始字节(来自 multipart 上传,不是 base64——音频不再二次编码进网络传输)
-    media_type: str  # 如 audio/mpeg
-    filename: str
-    transcript: str  # 上传时已转写好的文字稿
-    local_path: str = ""  # 落盘后供模型直接读取/处理的受控本机路径
-    transcript_path: str = ""  # 完整转写文字稿，长内容按需分段读取
-
-
-@dataclass
 class VideoAttachment:
     """一段用户上传的视频。
 
@@ -267,73 +222,8 @@ class VideoAttachment:
     local_path: str = ""  # 落盘后供模型抽帧/转码的受控本机路径
 
 
-# 各模型上下文窗口(token)。前缀匹配,未知默认 200k。
-# Opus 4.x/Sonnet 5/Sonnet 5.5/Fable 5 官方已标配 1M input;Sonnet 4.6/Haiku 4.5 仍为 200k。
-# kimi-k3(2026-07-16 发布)官方标称 1M context,故一并登记;其余第三方供应商模型走默认 200k。
-# deepseek-flash(V4.1 Flash,2026-09-10 发布)官方标称 1M 上下文标配,最大输出 384K;
-# 旧名 deepseek-v4 全系(V4-Pro/V4-Flash,2026-04-24)同为 1M,故一起登记以免降级。
-# 2026-09-10 实测:deepseek-v4-flash 被官方路由到 deepseek-flash;deepseek-v4-pro
-# 不路由,是真独立的 Pro 档(单价约 4 倍),别把它当 Flash 的别名。旧名
-# deepseek-chat/deepseek-reasoner 虽也路由到 deepseek-flash,但作为已弃用别名不登记,
-# 按 200k 保守兜底。
-# gpt-5.6 三档(Sol/Terra/Luna)官方 API 直连可达 1.05M input / 128k output；但当前
-# Codex 本机模型目录均标 272k，并要求预留 5% 自动压缩空间，实际可用 258,400。
-# GPT-6.2 Astra / Sol 按模型表配置 1M；其他 GPT-6 档位仍按 500k 逐步放量。
-_CONTEXT_WINDOWS: dict[str, int] = {
-    "claude-fable-5-1": 1_000_000,
-    "claude-opus-5-5": 1_000_000,
-    "claude-opus-4-6": 1_000_000,
-    "claude-sonnet-5-5": 1_000_000,
-    "claude-sonnet-5": 1_000_000,
-    "claude-haiku-4-5": 200_000,
-    "deepseek-flash": 1_000_000,
-    "deepseek-v4": 1_000_000,
-    "kimi-k3": 1_000_000,
-    "gpt-6.2-astra": 1_000_000,
-    "gpt-6.2-sol": 1_000_000,
-    "gpt-6": 500_000,
-    "gpt-5.6": 258_400,
-}
-
-
-def context_window(model: str) -> int:
-    m = (model or "").lower()
-    for prefix, win in _CONTEXT_WINDOWS.items():
-        suffix = m[len(prefix):] if m.startswith(prefix) else ""
-        if m == prefix or suffix.startswith(("-", ".")):
-            return win
-    return 200_000
-
-
-def configured_context_window(selection: str | None, resolved: str | None = None) -> int | None:
-    """按选择 ID 查配置，避免同名 Claude 模型跨供应商串用。"""
-    records = settings_store.list_web_extra_models()
-    route_name = None
-    for model_id in (selection, resolved):
-        if not model_id:
-            continue
-        for record in records:
-            value = record.get("context_window")
-            if type(value) is not int or value <= 0:
-                continue
-            record_id, provider = record.get("id", ""), record.get("provider", "")
-            if record_id.startswith("claude-") and provider:
-                if selection != f"{provider}/{record_id}":
-                    continue
-            elif selection and "/" in selection and model_id != selection:
-                continue
-            if record_id != model_id and not (provider and selection == f"{provider}/{record_id}"):
-                continue
-            if provider:
-                if route_name is None:
-                    route_name = providers.model_provider_name(selection or resolved or "").casefold()
-                if not isinstance(provider, str) or provider.casefold() != route_name:
-                    continue
-            return value
-    return None
-
-
 def effective_context_window(selection: str | None, resolved: str | None = None) -> int:
+    # 保留 SDK 入口与现有覆盖关系；自研直接读取无 SDK 的模型窗口模块。
     return configured_context_window(selection, resolved) or context_window(resolved or selection or "")
 
 
@@ -399,33 +289,6 @@ def _main_model(model_usage: dict, resolved_model: str, fallback: str) -> str:
             if kl.startswith(base) or base.startswith(kl):
                 return k
     return max(keys, key=lambda k: _usage_tokens(model_usage[k]))
-
-
-@dataclass
-class AgentReply:
-    text: str
-    tool_calls: list[str]
-    cost_usd: float | None
-    is_error: bool
-    error: str = ""  # 错误详情(如 rate limit / overload),空=无错误
-    api_error_status: int | None = None  # 模型 API 失败请求的 HTTP 状态码,非空=确定是模型层报错
-    context_tokens: int = 0  # 当前上下文占用(input+cache),≈ 塞进窗口的总量
-    turn_tokens: int = 0  # 本轮新增吞吐(input+output),累计即"消耗"
-    context_window: int = 200_000  # 该模型的上下文窗口
-    cli_context_window: int = 0  # CLI 实际采用的窗口，可能比模型窗口小
-    cli_compact_threshold: int = 0  # 0=未知，-1=关闭
-    input_fresh: int = 0  # 本轮非缓存输入
-    cache_read: int = 0  # 本轮缓存命中(便宜的复读)
-    output_tokens: int = 0  # 本轮输出
-    model: str = ""  # 实际使用的模型
-    sdk_session_id: str = ""  # 本轮 SDK 会话 id,存回后下一轮 resume 它(真·多轮历史)
-    num_turns: int = 0  # 本轮消耗的 agentic turns(ResultMessage.num_turns),用于比对 MAX_TURNS
-    # 流式累计的新鲜 token(非缓存输入 + 缓存写入 + 输出,含子代理),token 预算按它算;
-    # 被预算打断时 ResultMessage 可能不带完整 usage,这个数更可靠
-    stream_tokens: int = 0
-    budget_exceeded: bool = False  # 本轮是否因超出 token_budget 被提前停止
-    agy_usage: dict[str, str | int] | None = None  # 原生网页轮次，独立于 SDK 用量
-    free_table_rules: str | None = None  # 自研核算工具实际执行的唯一规则，不代表回复已验证
 
 
 # 「静默看门狗」收尾说明的开头。describe_llm_error 按它认这句话,不再套「出了点问题」的泛化前缀
@@ -573,26 +436,10 @@ async def _load_system_prompt(
 # parent_id:非空表示该事件来自子代理(Task 工具)内部,值为所属 Task 调用的 tool_id。
 # 渲染层据此把子代理的动作嵌进对应 Task 卡片,而不是混进主消息流。
 @dataclass
-class TextDelta:
-    """正文 token 增量。"""
-
-    text: str
-
-
-@dataclass
 class ThinkingDelta:
     """思考 token 增量。"""
 
     text: str
-
-
-@dataclass
-class ToolStarted:
-    """模型开始调用某工具。"""
-
-    name: str
-    tool_id: str = ""
-    parent_id: str | None = None
 
 
 @dataclass
@@ -606,18 +453,6 @@ class ToolInput:
     name: str
     tool_id: str
     tool_input: dict
-    parent_id: str | None = None
-
-
-@dataclass
-class ToolFinished:
-    """工具返回结果。preview 是单行摘要;detail 是截断全文(前端折叠展开用)。"""
-
-    name: str
-    ok: bool
-    preview: str
-    tool_id: str = ""
-    detail: str = ""
     parent_id: str | None = None
 
 
@@ -647,13 +482,6 @@ class UpstreamRetry:
     max_retries: int = 0  # 重试上限,取不到为 0
     delay_ms: int = 0  # 本次退避多久后重试
     reason: str = ""  # 上游给的错误简述,如 server_error
-
-
-@dataclass
-class Done:
-    """本轮结束,带最终回复。"""
-
-    reply: AgentReply
 
 
 @dataclass

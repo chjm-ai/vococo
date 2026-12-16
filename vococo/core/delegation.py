@@ -6,8 +6,6 @@ import fnmatch
 import json
 import secrets
 
-from claude_agent_sdk import tool
-
 from .. import config
 from ..gateway import clarify
 from ..memory import agents, session_store
@@ -210,6 +208,8 @@ def query(session: str, task_id: str) -> dict:
 
 
 def build_tools(session: str, denied: list[str]):
+    from claude_agent_sdk import tool
+
     # 工具闭包只接受目标/任务；来源及权限不在模型可写参数里。
     @tool("list_delegate_agents", "列出可委托的持久 Agent（非同步子代理），名称重名请用 ID。", {})
     async def list_agents(_args):

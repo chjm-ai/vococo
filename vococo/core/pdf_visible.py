@@ -13,8 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 
 from . import attachment_policy
-from .agent import ImageAttachment
 from .free_provider import ProviderError
+from .turn_types import ImageAttachment
 
 _INPUT_LIMIT = 16 * 1024 * 1024
 _PREVIEW_B64_LIMIT = ((attachment_policy.MAX_IMAGE_BYTES + 2) // 3) * 4
