@@ -298,7 +298,9 @@ def test_pending_acceptance_preserves_other_conversation_draft():
     _check_composer_state("background")
 
 
-@pytest.mark.parametrize("scenario", ["accepted", "busy", "upload", "uncertain"])
+@pytest.mark.parametrize("scenario", [
+    "accepted", "busy", "upload", "uncertain", "late_ack", "publish_retry", "resume_attachments", "expired_upload",
+])
 def test_optimistic_send_preserves_new_draft_and_reconciles_by_request_id(scenario):
     _check_composer_state(scenario)
 

@@ -40,9 +40,11 @@ function restoreComposerState(conv){
 }
 
 // ── 发送 ────────────────────────────────────────────────────────────────
-function postComposerTurn(payload){
+function postComposerTurn(payload, retryChat=false){
+  const headers={"Content-Type":"application/json"};
+  if(retryChat) headers["X-Vococo-Chat-Retry"]="1";
   return api(payload.persist_queue ? "/outbox/send" : "/send",{
-    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+    method:"POST",headers,body:JSON.stringify(payload)
   });
 }
 function showSidebarSendFeedback(conv, agentId, requestId, text){
@@ -99,7 +101,8 @@ function outgoingMedia(snapshot){
   return [...snapshot.images,...snapshot.audios,...snapshot.files];
 }
 function outgoingBusy(conv){
-  return !!(S.stream || S.live[conv] || S.recoveredLive?.has(conv) || S.pending[conv]?.length);
+  return !!(S.stream || S.live[conv] || S.recoveredLive?.has(conv) || S.pending[conv]?.length ||
+    [...localOutgoing.values()].some(item=>item.conv===conv && item.state==="accepted" && !item.remote));
 }
 function outgoingLabel(item){
   if(item.state==="failed" || item.state==="uncertain") return item.error;
@@ -184,6 +187,24 @@ function startOutgoing(item){
   drawOutgoing(item);
   if(!item.queued) scrollDown(true);
 }
+async function checkPreviousAttachmentSend(conv, wireConv, previous){
+  S.sending[conv]=true; updateSendBtn();
+  let notice="暂时无法核对上一条发送，附件和草稿已保留。";
+  try{
+    const data=await readOutbox(wireConv,previous.id);
+    if(data.accepted || !outboxAttempt(wireConv)){
+      clearOutboxAttempt(wireConv,previous.id);
+      notice="上一条消息已接收。本次草稿未发出，如要另发请再点发送。";
+    }else if(data.in_flight===false){
+      clearOutboxAttempt(wireConv,previous.id);
+      notice="未找到上一条的入队记录。本次草稿未发出，请确认后再点发送。";
+    }else if(data.in_flight){
+      notice="上一条消息仍在确认，本次草稿未发出。";
+    }
+  }catch(e){ /* 无法确认时不换请求编号重发。 */ }
+  finally{ delete S.sending[conv]; }
+  if(S.conv===conv){ updateSendBtn(); addBubble("ai",notice); refreshPending(wireConv); }
+}
 async function send(text, display, opts){
   opts=opts||{};
   const retryOutgoing=opts.outgoing;
@@ -192,8 +213,9 @@ async function send(text, display, opts){
   if(isModelSwitching() || (opts.manualText && agyCopyActive())) return;
   if(S.surface==="call" && !window.callTextCanSend()) return;
   text=(text||"").trim();
-  const choice=S.pendingChoice[S.conv];
-  const barePublish=opts.manualText && text==="发布" && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length;
+  // 重试的是原聊天消息，不是当前弹出的发布或文本审批。
+  const choice=retryOutgoing ? null : S.pendingChoice[S.conv];
+  const barePublish=!retryOutgoing && opts.manualText && text==="发布" && !S.images.length && !S.audios.length && !S.files.length && !S.libraryRefs.length;
   const publishReply=barePublish && (choice?.publish_approval ? choiceId(choice) : !S.stream && !choice ? "expired" : "");
   if(choice?.chat_mode && (!choice.options.length || choice.awaitingText)){
     if(text && !retryOutgoing) await sendChatChoiceText(choice, text);
@@ -220,14 +242,20 @@ async function send(text, display, opts){
   }
   const durable=wantsQueue && S.outboxSupported!==false;
   if(S.sending[sendConv]) return;
+  const snapshot={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
+  const uploads=outgoingMedia(snapshot);
+  const wireConv=sendConv.replace(/^local-/,"");
+  const previous=durable && outboxAttempt(wireConv);
+  const hasAttachments=!!(uploads.length||sendLibraryRefs.length);
+  const resuming=!retryOutgoing && previous?.text===text && !localOutgoing.has(previous.id);
+  if(resuming && (previous.hasAttachments || hasAttachments)){
+    await checkPreviousAttachmentSend(sendConv,wireConv,previous);
+    return;
+  }
   _chatAnchor=null;
   S.sending[sendConv]=true;
-  const snapshot={text, images:sendImages, audios:sendAudios, files:sendFiles, libraryRefs:sendLibraryRefs};
   S.inflightComposer[sendConv]=snapshot;
-  const uploads=outgoingMedia(snapshot);
-  const previous=durable && outboxAttempt(sendConv.replace(/^local-/,""));
-  const resumeText=!retryOutgoing && previous?.text===text && !previous.hasAttachments &&
-    !uploads.length && !sendLibraryRefs.length && !localOutgoing.has(previous.id);
+  const resumeText=resuming;
   const checking=resumeText || retryOutgoing?.state==="uncertain";
   const clientRequestId=retryOutgoing?.id || (resumeText ? previous.id : newClientRequestId());
   const outgoing=durable && (retryOutgoing || {id:clientRequestId,conv:sendConv,snapshot,display,opts,queued:outgoingBusy(sendConv)});
@@ -354,14 +382,14 @@ async function send(text, display, opts){
   }
   if(outgoing){
     outgoing.payload=payload;
-    outboxAttempt(sendConv,{id:clientRequestId,text,hasAttachments:!!(uploads.length||sendLibraryRefs.length)});
+    outboxAttempt(sendConv,{id:clientRequestId,text,hasAttachments});
   }
   S.sendAcks[clientRequestId]=false;
   if(!durable && !choice && !publishReply) showSidebarSendFeedback(sendConv,ownership.agent_id,clientRequestId,text);
   let sendError=null, recovered=false;
   try{
     recovered=checking && await outboxAccepted(sendConv,clientRequestId);
-    const r=recovered ? null : await postComposerTurn(payload);
+    const r=recovered ? null : await postComposerTurn(payload,!!retryOutgoing || resumeText);
     if(checking && r?.status===409) recovered=await outboxAccepted(sendConv,clientRequestId);
     if(r && !r.ok && !recovered){
       let data={};
@@ -378,6 +406,8 @@ async function send(text, display, opts){
       else if(durable) sendError=new Error("未收到发送回执");
     }
   }
+  // GET 的否定结果可能早于已收到的 SSE，不能把已经确认的消息退回失败。
+  if(outgoing?.state==="accepted") sendError=null;
   if(!sendError){
     if(outgoing){
       clearOutboxAttempt(sendConv,clientRequestId);
@@ -408,6 +438,12 @@ async function send(text, display, opts){
   if(outgoing){
     const uncertain=!sendError.httpStatus || sendError.code==="request_conflict";
     if(!uncertain) clearOutboxAttempt(sendConv,clientRequestId);
+    if(sendError.code==="upload_expired"){
+      for(const item of [...sendAudios,...sendFiles]){
+        if(!item.retry) continue;
+        item.id=null; item.status="error"; item.error="上传已失效";
+      }
+    }
     delete S.inflightComposer[oldConv]; delete S.inflightComposer[sendConv];
     if(localOutgoing.has(outgoing.id)) failOutgoing(outgoing,sendError.message,uncertain);
     if(sendError.code==="queue_full" || uncertain) refreshPending(sendConv);
@@ -636,7 +672,7 @@ async function refreshPending(conv=S.conv){
     const attempt=!S.sending[conv] && outboxAttempt(conv);
     const data=await readOutbox(conv,attempt?.id);
     if(pendingReads.get(conv)!==marker) return;
-    if(attempt && data.accepted) acceptOutgoingReceipt(conv,attempt.id);
+    if(attempt && data.accepted && localOutgoing.has(attempt.id)) acceptOutgoingReceipt(conv,attempt.id);
     if(data.items.length) S.pending[conv]=data.items;
     else delete S.pending[conv];
     reconcileOutgoing(conv,data.items);
