@@ -1,4 +1,4 @@
-"""自研 MCP 的有界 Streamable HTTP JSON；会话须明确审核且只在单次连接中使用。"""
+"""自研 MCP 的有界 Streamable HTTP；会话和 SSE 响应须明确审核。"""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,8 @@ _MAX_WIRE = 128 * 1024
 _VERSION = "2025-06-18"
 STATELESS = "stateless_json"
 SESSION = "session_json"
+SESSION_SSE = "session_sse"
+PROFILES = (STATELESS, SESSION, SESSION_SSE)
 _SESSION_HEADER = "Mcp-Session-Id"
 _SESSION_PATTERN = re.compile(r"[A-Za-z0-9._~-]{16,128}")
 _SESSION_LIMIT = 8192
@@ -29,7 +31,7 @@ _ASSIGNED_SESSIONS: dict[str, float] = {}
 _BEFORE_SEND = ContextVar("vococo_mcp_before_send", default=None)
 _CONTROL_HEADERS = {"host", "connection", "content-length", "transfer-encoding", "mcp-session-id",
                     "mcp-protocol-version", "proxy-authorization", "proxy-connection", "cookie", "cookie2",
-                    "content-encoding", "expect", "te", "trailer", "upgrade"}
+                    "content-encoding", "expect", "te", "trailer", "upgrade", "last-event-id"}
 
 
 class RemoteError(ValueError):
@@ -52,6 +54,81 @@ def _unique_object(pairs):
 
 def _invalid_constant(_):
     raise RemoteError("invalid JSON number")
+
+
+def _single_sse_data(text: str) -> str:
+    """只接收一个完整 message；注释为心跳，不解释指令、游标或远程事件。"""
+    text = text.removeprefix(chr(0xFEFF)).replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if lines.pop() != "":
+        raise RemoteError("unterminated SSE line")
+    data: list[str] = []
+    event_type = False
+    result = None
+    for line in lines:
+        if line.startswith(":"):
+            continue
+        if not line:
+            if data:
+                result = "\n".join(data)
+                data.clear()
+            if result is None and event_type:
+                raise RemoteError("missing SSE message data")
+            event_type = False
+            continue
+        field, separator, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if separator and field == "data" and result is None:
+            data.append(value)
+        elif separator and field == "event" and value == "message" and not event_type and result is None:
+            event_type = True
+        else:
+            raise RemoteError("unsupported SSE field or message type")
+    if data or event_type or result is None:
+        raise RemoteError("incomplete SSE result")
+    return result
+
+
+def _rpc_result(text: str, request_id: int) -> dict:
+    parsed = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    if (not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or type(parsed.get("id")) is not int
+            or parsed["id"] != request_id or "method" in parsed or "error" in parsed
+            or not isinstance(parsed.get("result"), dict)):
+        raise RemoteError("invalid RPC result")
+    return parsed["result"]
+
+
+def _response_mime(response) -> str:
+    types = response.headers.get_list("content-type")
+    if len(types) > 1:
+        raise RemoteError("ambiguous response type")
+    return types[0].partition(";")[0].strip().lower() if types else ""
+
+
+def _sse_length(response) -> int | None:
+    # 裸 TCP EOF 既可能是正常收尾，也可能是送出第一帧后断流，不能凭它确认写入。
+    lengths = response.headers.get_list("content-length")
+    encodings = response.headers.get_list("transfer-encoding")
+    if not lengths and [item.lower() for item in encodings] == ["chunked"]:
+        return None
+    if not encodings and len(lengths) == 1 and re.fullmatch(r"[0-9]{1,6}", lengths[0]):
+        length = int(lengths[0])
+        if length <= _MAX_WIRE:
+            return length
+    raise RemoteError("SSE response has no supported message length")
+
+
+async def _read_wire(response, active, expected: int | None = None) -> str:
+    raw = bytearray()
+    async for chunk in response.aiter_raw(chunk_size=16384):
+        if not active() or len(raw) + len(chunk) > _MAX_WIRE:
+            raise RemoteError("response access or budget exceeded")
+        raw.extend(chunk)
+    if not active():
+        raise RemoteError("response access changed")
+    if expected is not None and expected != len(raw):
+        raise RemoteError("incomplete response body")
+    return raw.decode("utf-8")
 
 
 def _headers(spec):
@@ -144,7 +221,7 @@ class Client:
 
     def _session_from_response(self, response, initialize):
         values = response.headers.get_list(_SESSION_HEADER)
-        if self.profile == SESSION and initialize:
+        if self.profile != STATELESS and initialize:
             if len(values) != 1 or not _SESSION_PATTERN.fullmatch(values[0]):
                 raise RemoteError("invalid MCP session header")
             _claim_session(values[0])  # 响应体之后即使校验失败，也不能让这个 ID 再被使用。
@@ -177,37 +254,32 @@ class Client:
 
     async def _exchange(self, payload, notify):
         initialize = payload["method"] == "initialize"
-        if self.profile == SESSION and initialize == bool(self._session_id):
+        if self.profile != STATELESS and initialize == bool(self._session_id):
             raise RemoteError("MCP session not in the expected phase")
         headers = {_SESSION_HEADER: self._session_id} if self._session_id else None
         async with self.http.stream("POST", self.url, json=payload, headers=headers) as response:
             session = self._session_from_response(response, initialize)
-            mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            mime = _response_mime(response)
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise RemoteError("compressed response unsupported")
             if notify:
                 if response.status_code in (200, 202, 204) and mime in ("", "application/json"):
                     return None
                 raise RemoteError("unsupported notification response")
-            if response.status_code != 200 or mime != "application/json":
+            sse = mime == "text/event-stream" and self.profile == SESSION_SSE
+            if response.status_code != 200 or (mime != "application/json" and not sse):
                 raise RemoteError("unexpected response")
-            raw = bytearray()
-            async for chunk in response.aiter_raw(chunk_size=16384):
-                if len(raw) + len(chunk) > _MAX_WIRE:
-                    raise RemoteError("response budget exceeded")
-                raw.extend(chunk)
-        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-        if (not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or type(parsed.get("id")) is not int
-                or parsed["id"] != payload["id"] or "error" in parsed or not isinstance(parsed.get("result"), dict)):
-            raise RemoteError("invalid RPC result")
+            expected = _sse_length(response) if sse else None
+            text = await _read_wire(response, self.active, expected)
+        result = _rpc_result(_single_sse_data(text) if sse else text, payload["id"])
         if session:
             self._session_id = session
-        return parsed["result"]
+        return result
 
 
 @asynccontextmanager
 async def connect(server, active, *, profile=STATELESS):
-    if profile not in (STATELESS, SESSION):
+    if profile not in PROFILES:
         raise RemoteError("unsupported MCP transport profile")
     url = httpx.URL(server.spec["url"])
 
