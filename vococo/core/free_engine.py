@@ -16,8 +16,9 @@ from .. import config
 from ..memory import agents, chats, free_operations, session_store
 from ..tools import danger
 from . import engine_replay, free_attachments, free_provider, free_table, free_tools, prompt
-from .agent import AgentReply, Done, TextDelta, ToolFinished, ToolStarted, effective_context_window
 from .free_provider import ProviderError
+from .model_context import effective_context_window
+from .turn_types import AgentReply, Done, TextDelta, ToolFinished, ToolStarted
 
 SDK = "sdk"
 FREE = "free"
@@ -366,6 +367,7 @@ class Usage:
 @dataclass
 class Step:
     finish: str = ""
+    reported_model: str | None = None
     parts: list[str] = field(default_factory=list)
     calls: dict[int, dict[str, str]] = field(default_factory=dict)
 
@@ -415,6 +417,8 @@ async def _step(client, route, messages, definitions, max_tokens, usage, step):
     if _text_context_size(messages) > _MAX_CONTEXT_CHARS:
         raise ProviderError("本轮任务上下文已满，暂停执行；请检查已有结果后分段继续。")
     async for event in free_provider.events(client, route, messages, definitions, max_tokens):
+        if reported := event.get("model"):
+            step.reported_model = reported
         if data := event.get("usage"):
             usage.add(data)
         for choice in event.get("choices") or []:
@@ -444,6 +448,7 @@ class Turn:
     seen: set[str] = field(default_factory=set)
     mcp_queries: dict[str, tuple[bool, str]] = field(default_factory=dict)
     steps: int = 0
+    reported_model: str | None = None
     table_rules: str | None = None
     execution: free_operations.Execution | None = None
     token_cap: int = 0
@@ -538,6 +543,10 @@ async def _loop(client, route, messages, tools: free_tools.Tools, turn: Turn, *,
                     turn.first = time.monotonic() - turn.start
                 turn.output.append(chunk)
                 yield TextDelta(chunk)
+        if turn.steps == 1 or turn.reported_model == step.reported_model:
+            turn.reported_model = step.reported_model
+        else:
+            turn.reported_model = None  # 不是每次上游请求都回报了同一 ID，不作为整轮的模型证据。
         turn.checkpoint("running")
         if step.finish == "stop" and not step.calls and "".join(step.parts).strip():
             if turn.execution:
@@ -574,6 +583,7 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
                       attachments: free_attachments.Attachments | None = None, execution_id: str | None = None):
     turn = Turn(model)
     status = "cancelled"
+    route = None
     try:
         route = model_credentials(model)
         if not route:
@@ -631,7 +641,9 @@ async def stream_turn(session_key: str, turn_id: int, model: str, text: str, *, 
     finally:
         if status == "cancelled":
             turn.checkpoint(status)
-        log.info("自研引擎 model=%s status=%s first_ms=%s total_ms=%d input=%d cached=%d steps=%d tools=%d",
-                 model, status, round(turn.first * 1000) if turn.first is not None else None,
+        log.info("自研引擎 model=%s reported_model=%s requested_effort=%s status=%s "
+                 "first_ms=%s total_ms=%d input=%d cached=%d steps=%d tools=%d",
+                 model, turn.reported_model if status == "ok" else None, route.effort if route else None, status,
+                 round(turn.first * 1000) if turn.first is not None else None,
                  round((time.monotonic() - turn.start) * 1000), turn.usage.input, turn.usage.cache,
                  turn.steps, len(turn.calls))

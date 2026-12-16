@@ -853,8 +853,9 @@ function renderEffortChip(){
   if(copy){ $("#effortPop").hidden=true; return; }
   const state=effortState(), btn=$("#effortBtn"), enabled=state.levels.length>0;
   if(S.models.chat_engine==="free"){
-    $("#effortName").textContent=S.models.free_engine_effort==="low" ? "低" : "关闭";
-    btn.disabled=true; btn.title="自研引擎试用版按供应商使用固定思考档位";
+    const fixed=S.models.free_engine_effort;
+    $("#effortName").textContent=fixed==="low" ? "低" : fixed==="off" ? "关闭" : "不可用";
+    btn.disabled=true; btn.title=fixed ? "自研请求使用固定思考档，不跟随 SDK 设置" : "此模型没有可用的自研路由";
     $("#effortPop").hidden=true;
     return;
   }
