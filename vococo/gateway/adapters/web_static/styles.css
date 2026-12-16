@@ -1445,9 +1445,10 @@
     position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap
   }
   .row.me .bubble:has(>.outgoing-status:is([data-state="uploading"],[data-state="sending"],[data-state="accepted"])){
-    animation:outgoing-breathe calc(var(--t-base)*12) ease-in-out infinite
+    animation:outgoing-breathe calc(var(--t-base)*8) ease-in-out infinite
   }
-  @keyframes outgoing-breathe{0%,100%{opacity:1}50%{opacity:.8}}
+  /* 从较浅一帧起步，快速收到回执时也能看见反馈。 */
+  @keyframes outgoing-breathe{0%,100%{opacity:.65}50%{opacity:1}}
   @media(prefers-reduced-motion:reduce){
     .row.me .bubble:has(>.outgoing-status:is([data-state="uploading"],[data-state="sending"],[data-state="accepted"])){
       animation:none;outline:1px solid var(--accent);outline-offset:2px
