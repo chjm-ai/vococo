@@ -151,6 +151,15 @@ function parseMdTableCell(text, tableColors){
   const marker=tableColors && text.match(/^\[([红绿黄蓝灰])\][ \t]+(\S.*)$/);
   return marker ? {text:marker[2], color:marker[1]} : {text, color:""};
 }
+function mdTableCellNeedsWidth(html){
+  // 按可见文字估算，长网址或编号本身可以断行，不应把整列撑开。
+  const lengths=html.split("<br>").map(line=>line.replace(/<[^>]*>/g,"")
+    .replace(/&(?:amp|lt|gt|quot|#39);/g,"x").replace(/[!-~]{25,}/g,token=>token.slice(0,16))
+    .replace(/\s+/g," ").trim().replace(/[^\x00-\x7f]/gu,"xx").length);
+  // 明显的长行和多行说明都留宽度；叠放几个短名称不算长文。
+  return lengths.some(length=>length>=36) ||
+    lengths.reduce((sum,length)=>sum+(length>=16 ? length : 0),0)>=52;
+}
 function renderMdTable(head, rows, tableColors){
   const cells=rows.map(row=>head.map((_,k)=>parseMdTableCell(row[k]||"",tableColors)));
   const numeric=/^(?:[-–—]|[+−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?%?)$/i;
@@ -161,8 +170,7 @@ function renderMdTable(head, rows, tableColors){
   }));
   const cell=(tag,{text,color},k)=>{
     const html=inlineMd(text,"table");
-    // 列表式长内容要有足够的阅读宽度；「是<br>否」之类的短项不用额外撑开。
-    const wide=tag==="td" && text.length>=32 && html.includes("<br>");
+    const wide=tag==="td" && textColumns[k] && mdTableCellNeedsWidth(html);
     const size=wide ? "md-table-text md-table-long" : textColumns[k] ? "md-table-text" : "";
     return "<"+tag+(size?' class="'+size+'"':"")+(color?' data-md-color="'+color+'"':"")+">"+html+"</"+tag+">";
   };
