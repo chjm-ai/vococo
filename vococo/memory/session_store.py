@@ -829,6 +829,13 @@ def pending_restart_retries() -> list[tuple[str, int]]:
     ).fetchall()
 
 
+def live_turn_stamp(session_key: str, turn_id: int) -> float | None:
+    row = _conn().execute("SELECT ts FROM turns WHERE id=? AND session_key=? AND in_progress=1 AND NOT EXISTS "
+                          "(SELECT 1 FROM turns WHERE session_key=? AND id>? AND user_text!='')",
+                          (turn_id, session_key, session_key, turn_id)).fetchone()
+    return row[0] if row else None
+
+
 def finish_turn(
     turn_id: int,
     assistant_text: str,
@@ -838,6 +845,7 @@ def finish_turn(
     failed: bool = False,
     agy_usage: dict[str, str | int] | None = None,
     free_attachment_result: dict | None = None,
+    expected_stamp: float | None = None,
 ) -> bool:
     """用 AI 回复填完 start_turn 占的坑;events=该轮过程时间线(可选)。
 
@@ -868,6 +876,10 @@ def finish_turn(
     if session_key is not None:
         sql += " AND session_key=?"
         params += (session_key,)
+    if expected_stamp is not None:
+        sql += (" AND in_progress=1 AND ts=? AND NOT EXISTS (SELECT 1 FROM turns newer "
+                "WHERE newer.session_key=turns.session_key AND newer.id>turns.id AND newer.user_text!='')")
+        params += (expected_stamp,)
     with c:
         cur = c.execute(sql, params)
         if cur.rowcount == 1 and agy_usage:
@@ -947,20 +959,23 @@ def recover_interrupted_turns() -> list[dict]:
 
     保留中断标记，由网关决定是否重发。不再自动重发已经由重启触发的轮次。
     """
+    from . import free_operations
+
     c = _conn()
-    rows = c.execute(
-        "SELECT id, session_key, user_text, events FROM turns WHERE in_progress=1"
-    ).fetchall()
-    if not rows:
-        return []
-    message = "⚠️ 服务重启导致本轮回复中断。"
-    c.executemany(
-        "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0, "
-        "restart_recovery=CASE WHEN restart_recovery=0 AND retry_model IS NOT NULL THEN ? "
-        "ELSE restart_recovery END WHERE id=?",
-        [(message, _interrupted_events(row[3]), time.time(), _RESTART_PENDING, row[0]) for row in rows],
-    )
-    c.commit()
+    with c:
+        unknown = free_operations.recover(c)
+        rows = c.execute(
+            "SELECT id, session_key, user_text, events FROM turns WHERE in_progress=1"
+        ).fetchall()
+        message = "⚠️ 服务重启导致本轮回复中断。"
+        verify = "有已开始但结果不明的工具操作，请先核对，不要直接重试。"
+        c.executemany(
+            "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0, "
+            "restart_recovery=CASE WHEN restart_recovery=0 AND retry_model IS NOT NULL THEN ? "
+            "ELSE restart_recovery END WHERE id=?",
+            [(message + (verify if unknown.get((row[0], row[1])) else ""), _interrupted_events(row[3]),
+              time.time(), _RESTART_PENDING, row[0]) for row in rows],
+        )
     return [
         {"turn_id": row[0], "session_key": row[1], "user_text": row[2]}
         for row in rows
@@ -1076,6 +1091,7 @@ def clear(session_key: str) -> None:
     purge_session_audio(c, session_key)  # 音频同理
     purge_session_files(c, session_key)  # 通用附件同理
     purge_session_videos(c, session_key)  # 视频同理(体积最大,更不能留孤儿)
+    c.execute("DELETE FROM free_operations WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM turns WHERE session_key=?", (session_key,))
     c.execute(
         "UPDATE session_meta SET ctx_tokens=0, total_tokens=0, ctx_cli_window=0, ctx_compact_threshold=0, "
@@ -1701,6 +1717,7 @@ def delete_session(session_key: str, *, prevent_web_revival: bool = False) -> No
     purge_session_audio(c, session_key)  # 音频同理
     purge_session_files(c, session_key)  # 通用附件同理
     purge_session_videos(c, session_key)  # 视频同理(体积最大,更不能留孤儿)
+    c.execute("DELETE FROM free_operations WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM turns WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM session_meta WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM session_archive_times WHERE session_key=?", (session_key,))

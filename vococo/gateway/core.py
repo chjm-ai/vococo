@@ -408,6 +408,9 @@ async def _converse(
                                        restart_retry_of=restart_retry_of, free_file_replay=free_file_replay)
     if not turn_id:
         return None
+    free_stamp = session_store.live_turn_stamp(session_key, turn_id) if free_path else None
+    if free_path and free_stamp is None:
+        return None
     if free_inputs and (files or audios or images):
         try:
             if audios or images:
@@ -423,7 +426,8 @@ async def _converse(
     from ..core import dispatch
 
     execution_id = None
-    if dispatch.enabled() and not (compact or free_path):
+    free_task = free_path and not (free_refusal or free_inputs) and chats.mode(session_key) == "task"
+    if dispatch.enabled() and not compact and (not free_path or free_task):
         execution_id = dispatch.begin(session_key, turn_id, source_access)
     await sink.turn_saved()
     manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
@@ -474,11 +478,13 @@ async def _converse(
             else:
                 async with aclosing(free_engine.stream_turn(
                     session_key, turn_id, free_model, user_text, cwd=cwd, attachments=free_inputs,
+                    execution_id=execution_id,
                 )) as events:
                     async for ev in events:
+                        if session_store.live_turn_stamp(session_key, turn_id) != free_stamp:
+                            return None
                         await shared.observe(ev)
-                        if isinstance(ev, (ToolStarted, ToolFinished)):
-                            # 持久化边界先于下一次模型请求；未完成的工具不能在重启后重放。
+                        if isinstance(ev, (ToolStarted, ToolFinished)) and session_store.live_turn_stamp(session_key, turn_id) == free_stamp:
                             session_store.flush_events(session_key, turn_id, timeline.blocks)
         elif codex_path:
             from contextlib import aclosing
@@ -546,9 +552,16 @@ async def _converse(
         # 凭空消失,下一轮完全没上下文(第一轮被取消时=彻底失忆)。
         # 这里把「提问 + 已产出的部分回复」补落库,再原样抛出让 CancelScope 正常收尾。
         partial = danger.redact_secrets(shared.draft).strip()
+        if free_path:
+            from ..memory import free_operations
+
+            if free_operations.unconfirmed(session_key, turn_id):
+                note = "\n\n有工具已开始但结果未确认，请先核对目标，不要直接重试。"
+                partial = (partial or "(上一条回复已被取消)") + note
+                timeline.text(note)
         persisted = session_store.finish_turn(
             turn_id, partial or "(上一条回复已被取消)", events=timeline.blocks,
-            session_key=session_key, failed=True,
+            session_key=session_key, failed=True, expected_stamp=free_stamp,
         )
         # 会话已被删除时,旧请求的 turn id 可能已被新会话复用。归属校验失败即停止:
         # 不能重建 session_meta,也不能再向客户端推被删会话的终态事件。
@@ -557,7 +570,7 @@ async def _converse(
                 shared.record_usage(shared.reply)
             # 通知渲染层本轮已被人为取消(Web 端可据此清理进行中快照,防止刷新后重放旧内容)
             if not compact:
-                await _finish_execution(session_key, task_id, "cancelled", partial, turn_id)
+                await _finish_execution(session_key, task_id, "cancelled", partial, turn_id, guard_dispatch=free_path)
             await sink.cancelled()
         raise  # 原样抛出;cwd 由 finally 统一 reset
     except Exception as exc:
@@ -568,7 +581,11 @@ async def _converse(
         danger.reset_cwd(cwd_token)
         if shared.reply:
             automatic_usage = max(automatic_usage, shared.reply.stream_tokens, shared.reply.turn_tokens)
-        if dispatch.enabled() and not free_path:
+        if dispatch.enabled() and (not free_path or execution_id):
+            if free_path:
+                from ..memory import free_operations
+
+                automatic_usage = max(automatic_usage, free_operations.checkpoint_tokens(session_key, turn_id, execution_id))
             dispatch.record_usage(session_key, turn_id, automatic_usage, execution_id=execution_id)
         if automatic and task and task.get("origin") != "chat" and automatic_usage:
             bg_tasks.add_daily_usage(automatic_usage)
@@ -629,10 +646,12 @@ async def _converse(
                 note = f"\n\n{reply.error}"
                 reply.text += note
                 timeline.text(note)
+        if free_path and session_store.live_turn_stamp(session_key, turn_id) != free_stamp:
+            return reply
         shared.flush_draft()
         persisted = session_store.finish_turn(
             turn_id, reply.text, events=timeline.blocks, session_key=session_key, failed=reply.is_error,
-            agy_usage=reply.agy_usage, free_attachment_result=free_result,
+            agy_usage=reply.agy_usage, free_attachment_result=free_result, expected_stamp=free_stamp,
         )
         # 删除会话会删掉这轮的行;后续旧流即使拿着被 SQLite 复用的 id 也必须止步，
         # 不得借 set_last_error / usage / sink.done 把已删除会话重新建回来。
@@ -645,17 +664,18 @@ async def _converse(
         session_store.set_last_error(session_key, bool(reply.is_error))
         shared.record_usage(reply)
         if not compact:
-            await _finish_execution(session_key, task_id, "failed" if reply.is_error else "done", reply.text, turn_id)
+            await _finish_execution(session_key, task_id, "failed" if reply.is_error else "done", reply.text, turn_id,
+                                    guard_dispatch=free_path)
         await sink.done(reply, turn_id)
-    else:
+    elif not free_path or session_store.live_turn_stamp(session_key, turn_id) == free_stamp:
         session_store.cancel_turn(turn_id, session_key=session_key)
         if not compact:
-            await _finish_execution(session_key, task_id, "cancelled", "", turn_id)
+            await _finish_execution(session_key, task_id, "cancelled", "", turn_id, guard_dispatch=free_path)
     return reply
 
 
 async def _finish_execution(session_key: str, task_id: str | None, status: str,
-                            text: str, turn_id: int) -> None:
+                            text: str, turn_id: int, *, guard_dispatch: bool = False) -> None:
     """人工输入的一轮统一收尾；旧的派发/定时关联不改变本轮通知策略。"""
     import anyio
     from ..core import completion, task_events, task_runner, tasks
@@ -668,7 +688,7 @@ async def _finish_execution(session_key: str, task_id: str | None, status: str,
         from ..core import dispatch
 
         # 订阅者（包括语音播报）必须先看见协调等待态，不能把单轮结束当成整树完成。
-        waiting = dispatch.finish(session_key, status) if dispatch.enabled() else False
+        waiting = dispatch.finish(session_key, status, turn_id=turn_id if guard_dispatch else None) if dispatch.enabled() else False
         if finished_task:
             await task_events.emit_terminal(task_id, emit_session=False)
         if finished_task or dispatch.enabled():

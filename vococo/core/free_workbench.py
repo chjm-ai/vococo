@@ -54,17 +54,6 @@ def normalized(name: str, args: dict) -> dict:
     return data
 
 
-def effect_args(name: str, args: dict) -> dict:
-    data = normalized(name, args)
-    data.pop("reason", None)
-    if name == UPDATE:
-        task_id = data.get("task")
-        task = workbench.get_task(task_id) if isinstance(task_id, str) else None
-        # 同轮可以确实改回旧状态；一次批准和结果不能跨数据库版本复用。
-        data["revision"] = (task["updatedAt"], task["deletedAt"]) if task else None
-    return data
-
-
 def valid(name: str, args: dict) -> bool:
     schema = _SCHEMAS.get(name)
     if not schema or not Draft202012Validator(schema).is_valid(args):
@@ -131,7 +120,7 @@ def _plan(name, args) -> Change | None:
     return Change(project, fields, task, args["reason"]) if project and fields else None
 
 
-async def invoke(key: str, turn_id: int, name: str, args: dict) -> tuple[bool, str]:
+async def invoke(key: str, turn_id: int, name: str, args: dict, *, operation=None) -> tuple[bool, str]:
     if not allowed(key, turn_id, name) or not valid(name, args):
         return False, "本轮工具不可用，或参数未通过校验。"
     plan = _plan(name, normalized(name, args))
@@ -140,14 +129,26 @@ async def invoke(key: str, turn_id: int, name: str, args: dict) -> tuple[bool, s
     preview = free_mcp.approval_detail(plan.preview())
     if free_mcp._credential_text(preview):
         return False, "操作详情可能含凭据，未提交审批。"
+    if operation:
+        target = plan.task["id"] if plan.task else plan.project["id"]
+        version = (plan.project["id"], plan.project["name"], plan.task["updatedAt"] if plan.task else None)
+        operation.prepare(target, version, canonical_args=plan.fields, approval_detail=preview)
     if not await danger.require_approval("自研写入工作台人工待办", preview, force_prompt=True, private_detail=True):
         return False, "未获得本轮批准，工作台没有修改。"
     if not allowed(key, turn_id, name):
         return False, "审批结束时原轮或工具已关闭，工作台没有修改。"
+    if operation:
+        operation.approve()
+        operation.start()
     try:
         task = plan.apply()
     except sqlite3.Error:
         return False, "工作台写入结果未确认，请先查询状态，不要直接重试。"
     if task is None:
+        if operation:
+            operation.receipt(False, "目标已变化，未修改")
         return False, "批准后目标已变化，未修改；请重新查询，不要沿用旧批准。"
-    return True, f"已{'新建' if name == CREATE else '修改'}人工待办，ID：{task['id']}。"
+    note = f"已{'新建' if name == CREATE else '修改'}人工待办，ID：{task['id']}。"
+    if operation:
+        operation.receipt(True, note)
+    return True, note
