@@ -250,10 +250,11 @@ async def authorize_source(session_key: str | None, source: str) -> tuple[str, s
     if scoped and not turn:
         raise ValueError("此自动来源不能授权未关联仓库；请在原会话直接发起开发")
     reason = "写入未关联仓库（仅本轮使用隔离副本）" if turn else "写入未关联仓库（授权本会话使用隔离副本）"
-    if not await danger.require_approval(reason, requested):
+    receipt = danger.ApprovalReceipt()
+    if not await danger.require_approval(reason, requested, receipt=receipt):
         raise ValueError("未获仓库操作授权；未创建副本，无需到设置中关联仓库")
     if turn:
-        return requested, "", turn[0]
+        return requested, "turn_full" if receipt.decision == "full_access" else "", turn[0]
     if was_full and not permissions.is_full(session_key):
         raise ValueError("完全访问已失效，请按当前权限重新授权")
     return requested, "full" if was_full else "approved", None
@@ -274,20 +275,23 @@ def prepare_for_session(session_key: str | None, source: str, authorization: str
     with lease(owner["id"], session_digest(session_key)):
         if authorization == "full" and not permissions.is_full(session_key):
             raise ValueError("完全访问已失效，请按当前权限重新授权")
+        if authorization == "turn_full" and (not turn or not permissions.continuation_auto_allows(session_key)):
+            raise ValueError("跨会话免批已失效，请按当前权限重新授权")
         if turn:
             active = session_store.active_repository_turn(session_key)
             if not active or active[0] != turn:
                 raise ValueError("仓库授权轮次已经结束，请重新发起开发")
         elif str(requested) not in session_sources(owner, session_key) and authorization not in ("full", "approved"):
             raise ValueError("尚未获得该仓库的会话授权；未创建或修改任何副本")
-        if authorization:
+        if authorization and not turn:
             access = session_store.active_source_access(session_key)
             if access and access.get("mode") != permissions.FULL:
                 raise ValueError("当前轮次不允许建立会话级仓库授权")
         binding = copy_for_source(owner["id"], session_key, str(requested))
         _prepare_copy(binding)
         if turn:
-            if not session_store.grant_turn_repository(session_key, turn, owner["id"], source):
+            if not session_store.grant_turn_repository(session_key, turn, owner["id"], source,
+                                                       requires_dual_full=authorization == "turn_full"):
                 raise ValueError("仓库授权轮次已经结束，已保留副本但不可写")
         elif authorization:
             access = session_store.active_source_access(session_key)

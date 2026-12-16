@@ -50,7 +50,7 @@ def delivery_access(key: str, access: dict, model: str = "", *, allow_agy_native
         bound = agy_trial.continuation_binding(key)
         if not bound:
             raise ValueError("目标还没有可恢复的 Antigravity 原生会话，请先在目标网页运行一轮。")
-        return {**access, "mode": permissions.STANDARD, "cross_session_delivery": True,
+        return {**access, "mode": permissions.STANDARD, "cross_session_delivery": True, "dual_full": False,
                 "agy_continuation": {"model": chosen, "segment": bound.get("segment"), "id": bound["id"]}}
     return access
 
@@ -179,12 +179,14 @@ def _send_access(source: str, target: str, denied: tuple, capabilities: dict) ->
     for key in (source, target):
         if agents.runtime_for_session(key).get("disallowed_tools"):
             raise ValueError("来源或目标 Agent 当前存在工具权限限制，不能发送")
-    source_mode = permissions.state(source)["mode"]
-    if source_mode != permissions.FULL and permissions.state(target)["mode"] == permissions.FULL:
+    source_full = permissions.state(source)["mode"] == permissions.FULL
+    target_full = permissions.state(target)["mode"] == permissions.FULL
+    if not source_full and target_full:
         raise ValueError("目标权限高于来源，不能借续聊提升权限")
-    # 会话级完全访问不转授给另一个执行轮；该轮仍可按标准流程审批。
+    # 仅记录本轮免批资格；来源、工具和仓库仍按跨会话边界隔离。
     return {"session": source, "mode": permissions.STANDARD, "cross_session_delivery": True,
-            "repository_approval": True, "capabilities": _capability_ceiling(capabilities)}
+            "dual_full": source_full and target_full, "repository_approval": True,
+            "capabilities": _capability_ceiling(capabilities)}
 
 
 def _task_return_access(source: str, target: str, denied: tuple, capabilities: dict) -> dict:
