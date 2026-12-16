@@ -1,6 +1,7 @@
 """外部写入仅在合成服务和临时 SQLite 中验证，不接真实连接器。"""
 import asyncio
 import json
+import secrets
 from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,7 +30,7 @@ def _definition(name, *, readonly):
 
 
 @asynccontextmanager
-async def _server(isolated, monkeypatch):
+async def _server(isolated, monkeypatch, *, stateful=False):
     data = SimpleNamespace(write=_definition("record_note", readonly=False), read=_definition("lookup", readonly=True),
                            writes=[], reads=[], calls=[], mode="ack", key="", arrived=asyncio.Event(), release=asyncio.Event())
     monkeypatch.setattr(settings_store, "_PATH", isolated / "mcp-settings.json")
@@ -37,6 +38,7 @@ async def _server(isolated, monkeypatch):
     monkeypatch.setattr(chats, "mode", lambda _: "task")
     ask = AsyncMock(return_value=True)
     monkeypatch.setattr(danger, "require_approval", ask)
+    data.sessions, data.write_sessions, data.read_sessions = {}, [], []
 
     async def upstream(request):
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
@@ -44,11 +46,31 @@ async def _server(isolated, monkeypatch):
         payload = await request.json()
         method = payload["method"]
         data.calls.append(method)
+        session = request.headers.get("Mcp-Session-Id")
+        response_headers = {}
+        if stateful and method == "initialize":
+            assert session is None
+            offered = next(iter(data.sessions), None) if data.mode == "reuse_session" else None
+            offered = offered or secrets.token_urlsafe(24)
+            data.sessions[offered] = False
+            if data.mode != "missing_session":
+                response_headers["Mcp-Session-Id"] = offered
+        elif stateful:
+            assert session in data.sessions
+            if method == "notifications/initialized":
+                assert not data.sessions[session]
+                data.sessions[session] = True
+            else:
+                assert data.sessions[session]
+        else:
+            assert session is None
         if "id" not in payload:
             if data.mode == "notification_sse":
                 return web.Response(text="data: {}\n\n", content_type="text/event-stream")
             return web.Response(status=202)
         if method == "initialize":
+            if data.mode == "bad_init_body":
+                return web.Response(text="not-json", content_type="application/json", headers=response_headers)
             result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {"tools": {}}}
         elif method == "tools/list":
             result = {"tools": [data.write, data.read]}
@@ -66,11 +88,18 @@ async def _server(isolated, monkeypatch):
             assert method == "tools/call"
             if payload["params"]["name"] == "lookup":
                 data.reads.append(payload["params"]["arguments"])
-                result = {"content": [{"type": "text", "text": "合成只读结果"}]}
+                data.read_sessions.append(session)
+                text = session if data.mode == "leak_session" else "合成只读结果"
+                if data.mode == "leak_previous_session":
+                    text = next(iter(data.sessions))
+                result = {"content": [{"type": "text", "text": text}]}
             else:
                 assert payload["params"]["name"] == "record_note"
                 data.writes.append(payload["params"]["arguments"])
+                data.write_sessions.append(session)
                 data.arrived.set()
+                if data.mode == "expired":
+                    return web.Response(status=404)
                 if data.mode == "lost":
                     return web.Response(status=503)
                 if data.mode == "wait":
@@ -86,12 +115,15 @@ async def _server(isolated, monkeypatch):
                     result["isError"] = True
                 if data.mode == "secret":
                     result["structuredContent"]["receipt_id"] = SECRET
+                if data.mode == "embedded_old_session":
+                    result["structuredContent"]["receipt_id"] = f"receipt-{next(iter(data.sessions))}-suffix"
                 if data.mode == "duplicate_status":
                     wire = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
                     wire = wire.replace('"status": "committed"', '"status": "pending", "status": "committed"')
                     return web.Response(text=wire, content_type="application/json")
-        headers = {"Mcp-Session-Id": "fixture-stateful"} if data.mode == "session" else {}
-        return web.json_response({"jsonrpc": "2.0", "id": payload["id"], "result": result}, headers=headers)
+        if data.mode == "session" or (stateful and method == "tools/list" and data.mode == "drift_session"):
+            response_headers["Mcp-Session-Id"] = "fixture-unexpected-session"
+        return web.json_response({"jsonrpc": "2.0", "id": payload["id"], "result": result}, headers=response_headers)
 
     app = web.Application()
     app.router.add_post("/mcp", upstream)
@@ -102,6 +134,9 @@ async def _server(isolated, monkeypatch):
                       "free_write": {"fixture": {"url": data.url, "tools": {"record_note": {
                           "description": "写入一条合成记录", "definition_sha256": free_mcp.definition_digest(data.write),
                       }}}}}
+        if stateful:
+            for lane in data.rules.values():
+                lane["fixture"]["transport"] = "session_json"
         monkeypatch.setattr(settings_store, "effective_external_mcp", lambda names: {
             name: data.spec for name in {"fixture", "renamed"} & names})
         monkeypatch.setattr(free_mcp, "section", lambda _: data.rules)
@@ -341,3 +376,112 @@ async def test_cancel_after_send_leaves_uncertain_operation_without_replay(isola
             finally:
                 fake.release.set()
         assert len(fake.writes) == 1 and _operations(key)[0][0] == "unknown"
+
+
+@pytest.mark.anyio
+async def test_session_http_creates_fresh_private_sessions_for_each_read_and_write(isolated, monkeypatch):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        for _ in range(2):
+            key = _key()
+            with _turn(key) as turn_id:
+                session_store.set_external_mcp_names(key, {"fixture"})
+                tools, turn = await _runtime(key, turn_id)
+                assert tools.mcp[WRITE].profile == "session_json"
+                write = await turn.invoke(tools, WRITE, ARGS)
+                read = await turn.invoke(tools, READ, ARGS)
+                assert write[0] and read[0]
+                for secret in fake.sessions:
+                    assert secret not in repr((write, read, _operations(key), fake.ask.await_args_list))
+        carried = fake.write_sessions + fake.read_sessions
+        assert len(fake.sessions) == 6 and len(set(carried)) == 4 and None not in carried
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["reuse_session", "drift_session", "missing_session", "profile_conflict", "empty_lane_conflict"])
+async def test_session_http_refuses_ambiguous_negotiation_before_write(isolated, monkeypatch, mode):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            if mode in {"profile_conflict", "empty_lane_conflict"}:
+                fake.rules["free_write"]["fixture"].pop("transport")
+                if mode == "empty_lane_conflict":
+                    fake.rules["free_write"]["fixture"]["tools"].clear()
+                assert not await free_mcp.discover(key, turn_id) and not fake.calls
+                return
+            tools, turn = await _runtime(key, turn_id)
+            fake.mode = mode
+            ok, _ = await turn.invoke(tools, WRITE, ARGS)
+        assert not ok and not fake.writes
+        assert _operations(key)[0][0] == "not_run" and _operations(key)[0][2] is None
+
+
+@pytest.mark.anyio
+async def test_session_http_expiry_after_send_is_not_reinitialized_or_retried(isolated, monkeypatch):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            tools, turn = await _runtime(key, turn_id)
+            fake.mode = "expired"
+            ok, text = await turn.invoke(tools, WRITE, ARGS)
+            assert not ok and "结果不明" in text
+            assert _operations(key)[0][0] == "unknown"
+            assert not (await turn.invoke(tools, WRITE, {"note": "仍不能重发"}))[0]
+            assert len(fake.sessions) == 2 and fake.writes == [ARGS]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["leak_session", "leak_previous_session"])
+async def test_session_http_filters_session_ids_in_tool_output(isolated, monkeypatch, mode):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            tools, turn = await _runtime(key, turn_id)
+            fake.mode = mode
+            ok, text = await turn.invoke(tools, READ, ARGS)
+        assert not ok and fake.read_sessions and all(secret not in text for secret in fake.sessions)
+
+
+@pytest.mark.anyio
+async def test_session_header_from_bad_initialize_body_is_quarantined(isolated, monkeypatch):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            fake.mode = "bad_init_body"
+            assert not await free_mcp.discover(key, turn_id)
+            fake.mode = "reuse_session"
+            assert not await free_mcp.discover(key, turn_id)
+        assert fake.calls == ["initialize", "initialize"]
+
+
+@pytest.mark.anyio
+async def test_old_session_embedded_in_receipt_is_not_forwarded_or_persisted(isolated, monkeypatch):
+    async with _server(isolated, monkeypatch, stateful=True) as fake:
+        key = _key()
+        with _turn(key) as turn_id:
+            session_store.set_external_mcp_names(key, {"fixture"})
+            tools, turn = await _runtime(key, turn_id)
+            fake.mode = "embedded_old_session"
+            ok, text = await turn.invoke(tools, WRITE, ARGS)
+        assert not ok and "结果不明" in text and _operations(key)[0][0] == "unknown"
+        assert all(secret not in (text + repr(_operations(key))) for secret in fake.sessions)
+
+
+def test_session_quarantine_reclaims_capacity_only_after_window(monkeypatch):
+    from vococo.core import free_mcp_http as transport
+
+    clock = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: clock.value))
+    monkeypatch.setattr(transport, "_ASSIGNED_SESSIONS", {})
+    monkeypatch.setattr(transport, "_SESSION_LIMIT", 1)
+    first, second = "fixture-token-first", "fixture-token-second"
+    transport._claim_session(first)
+    with pytest.raises(transport.RemoteError):
+        transport._claim_session(second)
+    clock.value += transport._SESSION_QUARANTINE_SECONDS
+    transport._claim_session(second)
+    assert not transport.contains_known_session(first)
+    assert transport.contains_known_session("prefix-" + second)

@@ -44,23 +44,27 @@ def manual_task_active(key, turn_id):
 class Review:
     description: str
     write_digest: str = ""
+    profile: str = free_mcp_http.STATELESS
 
 
-def _audit_entries(rules, server) -> dict:
+def _audit_entries(rules, server) -> tuple[dict, str | None]:
     row = rules.get(server.name) if isinstance(rules, dict) else None
-    if (not isinstance(row, dict) or set(row) != {"url", "tools"} or row["url"] != server.spec.get("url")
-            or not isinstance(row["tools"], dict)):
-        return {}
-    return {name: value for name, value in row["tools"].items()
-            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)}
+    if (not isinstance(row, dict) or set(row) - {"url", "tools", "transport"}
+            or row.get("url") != server.spec.get("url") or not isinstance(row.get("tools"), dict)):
+        return {}, None
+    profile = row.get("transport", free_mcp_http.STATELESS)
+    if profile not in (free_mcp_http.STATELESS, free_mcp_http.SESSION):
+        return {}, None
+    return ({name: value for name, value in row["tools"].items()
+             if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)}, profile)
 
 
-def _write_review(entry) -> Review | None:
+def _write_review(entry, profile) -> Review | None:
     if not isinstance(entry, dict) or set(entry) != {"description", "definition_sha256"}:
         return None
     desc, digest = entry["description"], entry["definition_sha256"]
     if isinstance(desc, str) and 0 < len(desc) <= 240 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
-        return Review(desc, digest)
+        return Review(desc, digest, profile)
     return None
 
 
@@ -73,13 +77,16 @@ def _approved(server) -> dict[str, Review]:
                 or not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
             return {}
         config = section("mcp")
-        reads = _audit_entries(config.get("free_read_only"), server)
-        writes = _audit_entries(config.get("free_write"), server)
+        reads, read_profile = _audit_entries(config.get("free_read_only"), server)
+        writes, write_profile = _audit_entries(config.get("free_write"), server)
     except (KeyError, OSError, ValueError, TypeError):
         return {}
-    result = {name: Review(desc) for name, desc in reads.items()
+    if read_profile is not None and write_profile is not None and read_profile != write_profile:
+        return {}  # 同一连接器不能用两个不同协议解释同一个目录。
+    result = {name: Review(desc, profile=read_profile) for name, desc in reads.items()
               if name not in writes and isinstance(desc, str) and 0 < len(desc) <= 240}
-    result.update({name: review for name, entry in writes.items() if name not in reads and (review := _write_review(entry))})
+    result.update({name: review for name, entry in writes.items()
+                   if name not in reads and (review := _write_review(entry, write_profile))})
     return result
 
 
@@ -143,7 +150,7 @@ def _credential_text(text: str, values=()) -> bool:
     from ..gateway.agy_trial import _APPROVAL_SECRET, _AUTH_HEADER
 
     return bool(contains_credentials(text) or _APPROVAL_SECRET.search(text) or _AUTH_HEADER.search(text)
-                or agy_tools._scrub_upstream(text, values) != text)
+                or free_mcp_http.contains_known_session(text) or agy_tools._scrub_upstream(text, values) != text)
 
 
 def _connector_values() -> tuple[str, ...]:
@@ -184,16 +191,17 @@ class McpTool:
     digest: str = ""
     mutation: bool = False
     generation: tuple | None = None
+    profile: str = free_mcp_http.STATELESS
 
     def spec(self):
         return {"type": "function", "function": {"name": self.name, "description": self.description,
                                                   "parameters": self.schema}}
 
-    def valid(self, args):
+    def valid(self, args, private_values=()):
         wire = json.dumps(args, ensure_ascii=False, allow_nan=False, sort_keys=True)
         if len(wire.encode("utf-8")) > 4000 or not Draft202012Validator(self.schema).is_valid(args):
             return False
-        values = (*self.server.values, *_connector_values()) if self.server else ()
+        values = (*self.server.values, *_connector_values(), *private_values) if self.server else ()
         if _credential_text(wire, values):
             return False
         return not any(isinstance(item, str) and _credential_text(item, values) for item in args.values())
@@ -228,10 +236,16 @@ def _audited_tool(server, raw, review, denied, values, generation) -> McpTool | 
     if len(details.encode()) > 4000 or _credential_text(details, values):
         return None
     mutation = bool(review.write_digest)
-    return McpTool(name, host_name, review.description, schema, server, digest, mutation, generation if mutation else None)
+    return McpTool(name, host_name, review.description, schema, server, digest, mutation,
+                   generation if mutation else None, review.profile)
 
 
-def _external_specs(key, server, catalog, denied) -> dict[str, McpTool]:
+def _profile(server) -> str | None:
+    review = next(iter(_approved(server).values()), None)
+    return review.profile if review else None
+
+
+def _external_specs(key, server, catalog, denied, profile, private_values) -> dict[str, McpTool]:
     tools = catalog.get("tools")
     approved = _approved(server)
     if not isinstance(tools, list) or not approved:
@@ -241,10 +255,11 @@ def _external_specs(key, server, catalog, denied) -> dict[str, McpTool]:
     result = {}
     entries = [item for item in tools[:80] if isinstance(item, dict) and isinstance(item.get("name"), str)]
     names = [item["name"] for item in entries]
-    values = (*server.values, *_connector_values())
+    values = (*server.values, *_connector_values(), *private_values)
     for item in entries:
         name = item["name"]
-        if names.count(name) != 1 or not (review := approved.get(name)) or (review.write_digest and generation is None):
+        if (names.count(name) != 1 or not (review := approved.get(name)) or review.profile != profile
+                or (review.write_digest and generation is None)):
             continue
         if tool := _audited_tool(server, item, review, denied, values, generation):
             result[tool.name] = tool
@@ -266,17 +281,21 @@ async def discover(key, turn_id) -> dict[str, McpTool]:
     try:
         async with asyncio.timeout(10):
             for server in servers:
+                profile = _profile(server)
+
                 def active():
-                    return manual_task_active(key, turn_id) and _selected(key, server) and bool(_approved(server))
+                    return (profile is not None and manual_task_active(key, turn_id)
+                            and _selected(key, server) and _profile(server) == profile)
 
                 if not active():
                     continue
                 try:
-                    async with free_mcp_http.connect(server, active) as client:
+                    async with free_mcp_http.connect(server, active, profile=profile) as client:
                         found = await client.rpc("tools/list")
+                        private = client.private_values
                     if not active():
                         continue
-                    specs = _external_specs(key, server, found, _denied(key))
+                    specs = _external_specs(key, server, found, _denied(key), profile, private)
                     for name, tool in specs.items():
                         if len(result) >= _MAX_TOOLS:
                             return result
@@ -350,7 +369,7 @@ def can_use(key, turn_id, tool: McpTool) -> bool:
         return False
     if not tool.server:
         return settings_store.vococo_enabled()
-    expected = Review(tool.description, tool.digest if tool.mutation else "")
+    expected = Review(tool.description, tool.digest if tool.mutation else "", tool.profile)
     if not _selected(key, tool.server) or _approved(tool.server).get(tool.host_name) != expected:
         return False
     return not tool.mutation or (tool.generation is not None and tool.generation == _write_generation(key))
@@ -370,13 +389,16 @@ def _external_approval(tool, args) -> str:
 
 async def _call_reviewed(key, tool, args, active, operation):
     async with asyncio.timeout(30):
-        async with free_mcp_http.connect(tool.server, active) as client:
+        async with free_mcp_http.connect(tool.server, active, profile=tool.profile) as client:
             found = await client.rpc("tools/list")
-            specs = _external_specs(key, tool.server, found, _denied(key))
-            if not active() or specs.get(tool.name) != tool or not tool.valid(args) or not _external_guard(tool, args):
+            private = client.private_values
+            specs = _external_specs(key, tool.server, found, _denied(key), tool.profile, private)
+            if (not active() or specs.get(tool.name) != tool or not tool.valid(args, private)
+                    or not _external_guard(tool, args)):
                 raise free_mcp_http.RemoteError("工具定义、凭据或会话状态已变化，没有调用。")
-            return await client.rpc("tools/call", {"name": tool.host_name, "arguments": args},
-                                    before_send=operation.start if operation else None)
+            result = await client.rpc("tools/call", {"name": tool.host_name, "arguments": args},
+                                      before_send=operation.start if operation else None)
+            return result, private
 
 
 def _write_receipt(value):
@@ -396,16 +418,17 @@ async def _invoke_external(key, turn_id, tool, args, operation):
     detail = _external_approval(tool, args)
     if operation:
         endpoint = free_mcp_http.endpoint_identity(tool.server.spec["url"])
-        operation.prepare((endpoint, tool.host_name), (tool.digest, tool.server.name, tool.generation), approval_detail=detail)
+        operation.prepare((endpoint, tool.host_name), (tool.digest, tool.server.name, tool.profile, tool.generation),
+                          approval_detail=detail)
     reason = "自研执行已审核的外部 MCP 写入" if operation else "自研向已登记 MCP 外发查询参数"
     if not await danger.require_approval(reason, detail, force_prompt=True, private_detail=True) or not active():
         return agy_tools._result("外发未获本轮批准或权限已失效；没有调用服务器工具。", error=True)
     if operation:
         operation.approve()
-    value = await _call_reviewed(key, tool, args, active, operation)
+    value, private = await _call_reviewed(key, tool, args, active, operation)
     if not active():
         return agy_tools._result("工具权限或原轮已改变，不交回外部结果。", error=True)
-    text = _result_text(value, (*tool.server.values, *_connector_values()))
+    text = _result_text(value, (*tool.server.values, *_connector_values(), *private))
     if operation:
         identifier = _write_receipt(value)
         if identifier is None:
