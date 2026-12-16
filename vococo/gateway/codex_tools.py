@@ -139,13 +139,15 @@ def _create(folder, name, text, mode=None):
         file.write(text)
 
 
-def _edit(folder, name, args):
+def _edit(folder, name, args, expect_file=None):
     before, mode = _read_at(name, folder)
     if not args["old_text"] or before.count(args["old_text"]) != 1:
         raise ToolDenied("原文字没有唯一匹配；请先读取文件再局部编辑。")
     after = before.replace(args["old_text"], args["new_text"], 1)
     if len(after.encode()) > _MAX_FILE:
         raise ToolDenied("编辑后的文件超过单次大小上限。")
+    if expect_file is not None:
+        expect_file(after)
     scratch = ".vococo-edit-" + secrets.token_hex(12)
     _create(folder, scratch, after, mode)
     try:
@@ -158,10 +160,12 @@ def _edit(folder, name, args):
     return "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True), fromfile=name, tofile=name))
 
 
-def _write(path, args, edit):
+def _write(path, args, edit, expect_file=None):
     with _directory(path.parent, create=not edit) as folder:
         if edit:
-            return _edit(folder, path.name, args)
+            return _edit(folder, path.name, args, expect_file)
+        if expect_file is not None:
+            expect_file(args["content"])
         _create(folder, path.name, args["content"])
     return "已新增文件。"
 
@@ -342,7 +346,7 @@ class CodeTools:
             _check_path(str(path), root, {root})
         # 受限大小的本地提交不交给可脱离取消范围的线程。
         try:
-            result = _write(path, args, edit)
+            result = _write(path, args, edit, operation.expect_file) if operation else _write(path, args, edit)
         except (ToolDenied, FileExistsError):
             if operation:
                 operation.receipt(False, "写入条件未满足，未改目标文件")
@@ -350,6 +354,31 @@ class CodeTools:
         if operation:
             operation.receipt(True, "本地文件已写入")
         return True, result
+
+    async def verify_file_operation(self, turn_id, args, active):
+        from ..memory import free_operations
+
+        path = _check_path(args["path"], self.cwd, await asyncio.to_thread(self._roots))
+        root = await self._prepared(path)
+        if not active():
+            raise ToolDenied("原轮已经关闭，未核对文件。")
+        expected = free_operations.expected_file_digest(self.key, args["operation_id"], str(path), turn_id)
+        if not expected:
+            return False, "没有匹配的本会话未确认操作，或该操作没有可用的文件证据。"
+        await self._approve("Read", {"file_path": str(path)}, self.cwd)
+        if not active() or await self._prepared(path) != root or not active():
+            raise ToolDenied("副本权限或原轮已变化，未核对文件。")
+        try:
+            actual, _ = await asyncio.to_thread(_read, path)
+        except FileNotFoundError:
+            actual = None
+        if not active() or await self._prepared(path) != root or not active():
+            raise ToolDenied("副本权限或原轮已变化，未交回结果。")
+        if actual is None:
+            return False, "核对时目标文件不存在，不能确认原操作；没有重试。"
+        if free_operations.digest(actual) != expected:
+            return False, "当前文件与预期内容不一致，不能确认原操作；没有重试。"
+        return True, "已核对：当前文件与预期内容一致；这不能证明原操作成功，未修改回执或重试。"
 
     def _list(self, path):
         names = []

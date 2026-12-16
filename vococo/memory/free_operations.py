@@ -47,6 +47,15 @@ def checkpoint_tokens(key, turn_id, execution_id) -> int:
     return int(json.loads(row[0]).get("tokens", 0)) if row and row[0] else 0
 
 
+def expected_file_digest(key: str, identifier: str, path: str, before_turn: int) -> str | None:
+    row = _db.conn().execute(
+        "SELECT expected_file_digest FROM free_operations WHERE id=? AND session_key=? AND kind='file' "
+        "AND state='unknown' AND target_digest=? AND turn_id<?",
+        (identifier, key, digest(path), before_turn),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def unconfirmed(key, turn_id) -> bool:
     return _db.conn().execute(
         "SELECT 1 FROM turns t JOIN free_operations o ON o.session_key=t.session_key "
@@ -55,7 +64,7 @@ def unconfirmed(key, turn_id) -> bool:
     ).fetchone() is not None
 
 
-def recover(c) -> dict[tuple[int, str], bool]:
+def recover(c) -> dict[tuple[int, str], list[str]]:
     interrupt(c)
     outcomes = {}
     for turn_id, key, execution_id, prior in c.execute(
@@ -64,7 +73,7 @@ def recover(c) -> dict[tuple[int, str], bool]:
     ).fetchall():
         state = json.loads(prior) if prior else {}
         _checkpoint(c, key, turn_id, execution_id, dict(state, status="interrupted"))
-        outcomes[turn_id, key] = any(row["state"] == "unknown" for row in _evidence(c, key, execution_id))
+        outcomes[turn_id, key] = [row["operation"] for row in _evidence(c, key, execution_id) if row["state"] == "unknown"]
     return outcomes
 
 
@@ -191,6 +200,12 @@ class Operation:
         if self.state != "approved":
             raise OperationStopped("没有本次操作的批准，未执行。")
         self._update("executing", ", started_at=?", (time.time(),))
+
+    def expect_file(self, text: str) -> None:
+        self.execution.require_active()
+        if self.state != "executing" or self.kind != "file":
+            raise OperationStopped("只有已批准的当前文件操作可以登记预期内容。")
+        self._update("executing", ", expected_file_digest=?", (digest(text),))
 
     def receipt(self, ok: bool, evidence: str = ""):
         self.execution.require_active()

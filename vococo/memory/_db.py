@@ -183,6 +183,9 @@ def conn() -> sqlite3.Connection:
         )
         _DB.execute("PRAGMA journal_mode=WAL")
         _DB.executescript(_SCHEMA)
+        operation_cols = {r[1] for r in _DB.execute("PRAGMA table_info(free_operations)")}
+        if "expected_file_digest" not in operation_cols:
+            _DB.execute("ALTER TABLE free_operations ADD COLUMN expected_file_digest TEXT")
         turn_cols = {r[1] for r in _DB.execute("PRAGMA table_info(turns)")}
         if "source_access" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN source_access TEXT")

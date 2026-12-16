@@ -241,6 +241,46 @@ async def test_write_that_loses_its_receipt_stops_even_if_file_was_committed(har
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+async def test_unknown_file_can_be_verified_without_changing_history_or_authorizing_retry(harness, monkeypatch, tool):
+    key, tools, root = harness
+    turn = _turn(key)
+    target = root / "verify.txt"
+    args = {"path": target.name, "content": "预期文本\n"}
+    if tool == "edit_file":
+        target.write_text("原文\n")
+        args = {"path": target.name, "old_text": "原文", "new_text": "预期文本"}
+    write = codex_tools._write
+
+    def lose_receipt(*args):
+        write(*args)
+        raise OSError("合成中断")
+
+    monkeypatch.setattr(codex_tools, "_write", lose_receipt)
+    assert not (await turn.invoke(tools, tool, args))[0]
+    identifier = rows(key)[0][0]
+    verify = {"path": target.name, "operation_id": identifier}
+    monkeypatch.setattr(free_tools.free_mcp, "manual_task_active", lambda *_: True)
+    tools.turn_id = turn.execution.turn_id
+    assert not (await tools.run("verify_file_operation", verify))[0]
+    session_store.finish_turn(turn.execution.turn_id, "结果不明", session_key=key, failed=True)
+    later = _turn(key)
+    tools.turn_id = later.execution.turn_id
+    ok, detail = await tools.run("verify_file_operation", verify)
+    assert ok and "不能证明原操作成功" in detail and "预期文本" not in detail
+    assert rows(key)[0][1] == "unknown"
+    assert not (await later.invoke(tools, tool, args))[0]
+    assert not (await tools.run("verify_file_operation", {**verify, "path": "another.txt"}))[0]
+    target.write_text("之后被修改")
+    assert not (await tools.run("verify_file_operation", verify))[0]
+    target.unlink()
+    ok, detail = await tools.run("verify_file_operation", verify)
+    assert not ok and "目标文件不存在" in detail
+    monkeypatch.setattr(codex_tools, "_allowed", lambda *_: False)
+    assert not (await tools.run("verify_file_operation", verify))[0]
+
+
+@pytest.mark.anyio
 async def test_restart_recovers_before_start_and_after_start_without_requeue(harness, monkeypatch):
     key, tools, _ = harness
     turn = _turn(key)
@@ -257,7 +297,8 @@ async def test_restart_recovers_before_start_and_after_start_without_requeue(har
     assert session_store.recover_interrupted_turns()[0]["turn_id"] == turn.execution.turn_id
     assert [row[1] for row in rows(key)] == ["unknown", "not_run"]
     assert session_store.pending_restart_retries() == []
-    assert "结果不明" in session_store.load_recent(key)[-1].assistant
+    recovered_text = session_store.load_recent(key)[-1].assistant
+    assert "结果不明" in recovered_text and op.identifier in recovered_text
     assert free_operations.checkpoint_tokens(key, turn.execution.turn_id, turn.execution.identifier) == 15
     assert session_store.recover_interrupted_turns() == []
     monkeypatch.setattr(codex_tools, "_run_command", AsyncMock())
