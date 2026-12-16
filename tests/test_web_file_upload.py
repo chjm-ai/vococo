@@ -298,8 +298,11 @@ def test_pending_acceptance_preserves_other_conversation_draft():
     _check_composer_state("background")
 
 
-def test_confirmed_send_removes_only_submitted_content():
-    _check_composer_state("accepted")
+@pytest.mark.parametrize("scenario", [
+    "accepted", "busy", "upload", "uncertain", "late_ack", "publish_retry", "resume_attachments", "expired_upload",
+])
+def test_optimistic_send_preserves_new_draft_and_reconciles_by_request_id(scenario):
+    _check_composer_state(scenario)
 
 
 @pytest.mark.anyio

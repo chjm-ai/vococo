@@ -182,6 +182,11 @@ async def test_outbox_plain_answer_unblocks_only_an_open_text_question(isolated,
     monkeypatch.setattr(clarify, "_by_session", {key: ["q"]})
     adapter = WebAdapter()
     async with TestClient(TestServer(app_for(adapter))) as client:
+        response = await client.post("/outbox/send", json=message("retry", text="旧消息"),
+                                     headers={"X-Vococo-Chat-Retry": "1"})
+        assert response.status == 200 and (await response.json())["queued"]
+        assert prompt.response is None and await ids(client) == ["retry"]
+        await client.post("/outbox/action", json={"conv": "main", "id": "retry", "action": "cancel"})
         response = await client.post("/outbox/send", json=message("answer", text="这是回答"))
         assert (await response.json())["answered"] and prompt.response == "这是回答"
         assert await ids(client) == []
@@ -191,6 +196,33 @@ async def test_outbox_plain_answer_unblocks_only_an_open_text_question(isolated,
         clarify._by_session[key] = ["buttons"]
         await send(client, "followup", text="继续")
         assert prompt.response is None and await ids(client) == ["followup"]
+
+
+@pytest.mark.anyio
+async def test_outbox_distinguishes_in_flight_and_expired_attachment(isolated, monkeypatch):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    prepare = adapter._prepare_message
+    reached, unblock = asyncio.Event(), asyncio.Event()
+
+    async def paused_prepare(*args, **kwargs):
+        reached.set()
+        await unblock.wait()
+        return await prepare(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_prepare_message", paused_prepare)
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        result = asyncio.create_task(client.post("/outbox/send", json=message("checking", files=[{"id": "expired"}])))
+        try:
+            await asyncio.wait_for(reached.wait(), 3)
+            check = await client.get("/outbox", params={"request_id": "checking"})
+            assert await check.json() == {"items": [], "accepted": False, "in_flight": True}
+        finally:
+            unblock.set()
+        response = await result
+        assert response.status == 400 and (await response.json())["code"] == "upload_expired"
+        check = await client.get("/outbox", params={"request_id": "checking"})
+        assert await check.json() == {"items": [], "accepted": False, "in_flight": False}
 
 
 @pytest.mark.anyio

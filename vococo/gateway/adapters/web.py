@@ -641,6 +641,14 @@ class ModelChangedError(RuntimeError):
     pass
 
 
+class UploadExpiredError(RuntimeError):
+    pass
+
+
+def _upload_expired_response() -> web.Response:
+    return web.json_response({"code": "upload_expired", "error": "附件上传已失效，请重新上传后再发送"}, status=400)
+
+
 class WebAdapter:
     platform = "web"
 
@@ -1405,7 +1413,9 @@ class WebAdapter:
         if not self.session_closing(key):
             items = self._outbox.items(key)
             accepted = bool(request_id and self._outbox.receipt(key, request_id) is not None)
-        return web.json_response({"items": items, "accepted": accepted}, headers={"Cache-Control": "no-store"})
+        in_flight = bool(request_id and (conv, request_id) in self._send_pending)
+        return web.json_response({"items": items, "accepted": accepted, "in_flight": in_flight},
+                                 headers={"Cache-Control": "no-store"})
 
     @_authed
     @_json_body
@@ -1436,7 +1446,7 @@ class WebAdapter:
         # 转写可能让出事件循环；提交前确认临时附件还没被别的请求消费。
         uploads = [(cache, item["id"]) for field, cache in self._upload_caches() for item in body.get(field) or []]
         if any(item_id not in cache for cache, item_id in uploads):
-            return web.json_response({"error": "附件上传已失效，请重新上传后再发送"}, status=400)
+            return _upload_expired_response()
         _bind_browser_session(key, ownership)
         fingerprint = self._send_pending[(str(message.chat_id), request_id)][0]
         try:
@@ -1567,7 +1577,9 @@ class WebAdapter:
                         raise ModelChangedError
 
             await check_model()
+            # 重试只重发原消息；当前回合后来开启的文本审批不能消费它。
             if (save_queue and chat_engine != free_engine.FREE and text
+                    and request.headers.get("X-Vococo-Chat-Retry") != "1"
                     and not any(body.get(field) for field in ("files", "audios", "videos", "images", "library_refs"))):
                 from .. import clarify
 
@@ -1642,7 +1654,7 @@ class WebAdapter:
             if any(cache.get(upload) is not row for cache, rows in (
                 (self._pending_audio, audio_rows), (self._pending_files, file_rows),
             ) for upload, row in rows.items()):
-                raise free_engine.ProviderError("附件上传已失效，请重新上传后再发送。")
+                raise UploadExpiredError
 
         try:
             if files or images:
@@ -1664,6 +1676,8 @@ class WebAdapter:
                     for cache, rows in ((self._pending_audio, audio_rows), (self._pending_files, file_rows)):
                         for upload in rows:
                             cache.pop(upload)
+        except UploadExpiredError:
+            return _upload_expired_response()
         except free_engine.ProviderError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         conv = str(body.get("conv") or "main")
@@ -1686,7 +1700,7 @@ class WebAdapter:
                 return web.json_response({"error": "附件格式不正确"}, status=400)
             ids = [item.get("id") for item in items]
             if any(not isinstance(item_id, str) or item_id not in pending for item_id in ids):
-                return web.json_response({"error": "附件上传已失效，请重新上传后再发送"}, status=400)
+                return _upload_expired_response()
             if len(set(ids)) != len(ids):
                 return web.json_response({"error": "附件不能重复提交"}, status=400)
         if free_attachment_key and any(body.get(k) for k in ("files", "audios", "images")):
@@ -1731,9 +1745,7 @@ class WebAdapter:
         requested_file_ids = [str(item.get("id") or "") for item in body.get("files") or []]
         missing_file_ids = [file_id for file_id in requested_file_ids if file_id not in self._pending_files]
         if missing_file_ids:
-            return web.json_response(
-                {"error": "文件附件上传已失效，请重新上传后再发送"}, status=400
-            )
+            return _upload_expired_response()
         audios: list[AudioAttachment] = []
         consumed_audio = {}
         try:
@@ -1770,7 +1782,7 @@ class WebAdapter:
             pending = self._pending_files.get(file_id)
             if pending is None:
                 self._pending_audio.update(consumed_audio)
-                return web.json_response({"error": "文件附件上传已失效，请重新上传后再发送"}, status=400)
+                return _upload_expired_response()
             data, filename, media_type, _ts = pending
             files.append(FileAttachment(data=data, filename=filename, media_type=media_type))
         if error := attachment_policy.file_batch_error(files):

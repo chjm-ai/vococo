@@ -1433,6 +1433,13 @@
     align-items:center;justify-content:center}
   #pending .pi .pdel:hover{background:var(--err);color:var(--on-accent)}
   #pending .pi .pnow:hover{background:var(--panel2);color:var(--accent)}
+  #pending .pi .pending-text-action{width:auto;padding-inline:var(--sp-2);font-size:var(--fs-md);color:var(--text)}
+  #pending .pi .pending-text-action:hover{background:var(--panel2);color:var(--accent)}
+  #pending .pending-thumb{flex-shrink:0;width:calc(var(--sp-5)*2);height:calc(var(--sp-5)*2);object-fit:cover;border-radius:var(--r-sm)}
+  #pending .pending-local-status{max-width:45%;font-size:var(--fs-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .outgoing-status{margin-top:var(--sp-2);display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;color:var(--dim);font-size:var(--fs-sm)}
+  .outgoing-status[data-state="failed"],.outgoing-status[data-state="uncertain"]{color:var(--warn)}
+  .bubble .outgoing-status .bact{margin:0;padding:var(--sp-1) var(--sp-2)}
   #pending .pi .pnow svg{width:calc(var(--sp-5) + var(--sp-3));height:calc(var(--sp-5) + var(--sp-3))}
   #pending .pi .pdel:disabled{opacity:.5;cursor:wait}
   #pending .pi[aria-busy="true"] .ptext{color:var(--accent)}
