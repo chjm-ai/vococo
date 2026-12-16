@@ -74,6 +74,6 @@ def test_local_sent_flag_is_per_conversation():
     assert "localSent: {}," in app_core
     assert "S.localSent = true;" not in composer
     assert "S.localSent[sendConv] = true;" in composer
-    assert "if(S.localSent[e.conv]){ delete S.localSent[e.conv]; break; }" in stream
+    assert "if(!e.from_outbox && S.localSent[e.conv]){ delete S.localSent[e.conv]; break; }" in stream
     # local- 转正时钥匙要跟着换,否则新会话第一条会重复冒泡
     assert "if(S.localSent[oldConv]){ delete S.localSent[oldConv]; S.localSent[sendConv]=true; }" in composer

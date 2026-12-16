@@ -775,6 +775,7 @@ function handleEvent(e){
   }
   if(e.type==="outbox_changed"){
     acknowledgeSend(e.accepted_request_id);
+    if(e.accepted_request_id) acceptOutgoingReceipt(e.conv,e.accepted_request_id);
     if(e.conv===S.conv) refreshPending();
     else delete S.pending[e.conv];
     return;
@@ -852,6 +853,10 @@ function handleEvent(e){
   // 说明服务端已完成 _ingest 并入队，可作为这条 POST 的可靠成功确认。
   if(e.type==="user" && e.client_request_id){
     acknowledgeSend(e.client_request_id);
+    if(e.from_outbox){
+      acceptOutgoingReceipt(e.conv,e.client_request_id);
+      if(e.conv!==S.conv) takeOutgoing(e,false);
+    }
   }
   if(e.type==="title"){
     window.updateCallChatTitle?.(e);
@@ -1096,14 +1101,15 @@ function applyStreamEvent(e){
     case "user": {
       if(!e.from_outbox && S.localSent[e.conv]){ delete S.localSent[e.conv]; break; }
       if(!e.from_outbox && !S.stream) break;
-      if(e.turn_id!=null && [...$("#wrap").querySelectorAll('.row.me[data-tid],.turn-block[data-tid]')]
-          .some(row=>row.dataset.tid===String(e.turn_id))) break;
-      // 大附件只广播文件名，原件播放器由这一轮的历史补齐。
+      const known=e.turn_id!=null && [...$("#wrap").querySelectorAll('.row.me[data-tid],.turn-block[data-tid]')]
+        .some(row=>row.dataset.tid===String(e.turn_id));
+      const localRow=e.from_outbox ? takeOutgoing(e,!known) : null;
+      if(known) break;
+      // 大附件只广播文件名。已有本地气泡时先保留原播放器，权威历史之后补齐。
       const names=(e.attachment_names||[]).length ? "\n\n📎 "+e.attachment_names.join("、") : "";
       const vids=(e.video_names||[]).length ? "\n\n🎬 "+e.video_names.join("、") : "";
-      const bubble=addBubble("me",e.text+names+vids,e.images,null,true);
+      const row=localRow || addBubble("me",e.text+names+vids,e.images,null,true).closest(".row");
       if(e.from_outbox){
-        const row=bubble.closest(".row");
         if(e.turn_id!=null) row.dataset.tid=String(e.turn_id);
         const stream=ensureStream(); stream.userRow=row;
         // 快照已恢复 AI 气泡时，仍把补上的用户气泡放在这轮回复前。
