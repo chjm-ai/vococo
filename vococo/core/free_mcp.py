@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from copy import deepcopy
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from types import SimpleNamespace
@@ -14,9 +15,10 @@ from urllib.parse import unquote, urlsplit
 
 from jsonschema import Draft202012Validator
 
+from .. import config
 from ..gateway import agy_tools, clarify, settings_store
 from ..instance_config import section
-from ..memory import agents, chats, session_store
+from ..memory import agents, chats, free_operations, session_store
 from ..tools import danger
 from . import free_mcp_http
 
@@ -34,29 +36,75 @@ def manual_task_active(key, turn_id):
     return bool(ctx and ctx.session_key == key and ctx.turn_id == turn_id
                 and getattr(ctx.adapter, "platform", None) == "web"
                 and session_store.get_chat_engine(key) == "free" and chats.mode(key) == "task"
+                and session_store.latest_user_turn_id(key) == turn_id
                 and session_store.has_live_manual_turn(key, turn_id))
 
 
-def _approved(server) -> dict:
-    # 实例运维配置是独立允许列表；服务器声明只读只是附加条件，不构成授权。
+@dataclass(frozen=True)
+class Review:
+    description: str
+    write_digest: str = ""
+
+
+def _audit_entries(rules, server) -> dict:
+    row = rules.get(server.name) if isinstance(rules, dict) else None
+    if (not isinstance(row, dict) or set(row) != {"url", "tools"} or row["url"] != server.spec.get("url")
+            or not isinstance(row["tools"], dict)):
+        return {}
+    return {name: value for name, value in row["tools"].items()
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)}
+
+
+def _write_review(entry) -> Review | None:
+    if not isinstance(entry, dict) or set(entry) != {"description", "definition_sha256"}:
+        return None
+    desc, digest = entry["description"], entry["definition_sha256"]
+    if isinstance(desc, str) and 0 < len(desc) <= 240 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+        return Review(desc, digest)
+    return None
+
+
+def _approved(server) -> dict[str, Review]:
+    # 实例运维配置才授权；服务器注解只可收窄。两份审核名单冲突时不暴露该工具。
     try:
-        rules = section("mcp").get("free_read_only", {})
-        row = rules.get(server.name) if isinstance(rules, dict) else None
-        if not isinstance(row, dict) or set(row) != {"url", "tools"} or row["url"] != server.spec.get("url"):
-            return {}
-        url = urlsplit(row["url"])
-        if (server.spec["type"] != "http" or url.query or not isinstance(row["tools"], dict)
+        url = urlsplit(server.spec["url"])
+        if (server.spec["type"] != "http" or url.query or not url.hostname or url.fragment
+                or url.username is not None or url.password is not None
                 or not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
             return {}
+        config = section("mcp")
+        reads = _audit_entries(config.get("free_read_only"), server)
+        writes = _audit_entries(config.get("free_write"), server)
     except (KeyError, OSError, ValueError, TypeError):
         return {}
-    return {name: desc for name, desc in row["tools"].items()
-            if isinstance(desc, str) and 0 < len(desc) <= 240 and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)}
+    result = {name: Review(desc) for name, desc in reads.items()
+              if name not in writes and isinstance(desc, str) and 0 < len(desc) <= 240}
+    result.update({name: review for name, entry in writes.items() if name not in reads and (review := _write_review(entry))})
+    return result
 
 
 def _selected(key, server) -> bool:
     refs = session_store.get_external_mcp_names(key)
     return server in agy_tools.external_servers(refs, _denied(key))
+
+
+def _file_revision(path):
+    try:
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+    except FileNotFoundError:
+        return ()
+
+
+def _write_generation(key) -> tuple | None:
+    # 配置撤销后原样恢复也要使旧批准失效；只看本机文件版本，不读或保存凭据。
+    owner = session_store.session_binding(key).get("agent_id") or agents.legacy_owner_id(key)
+    try:
+        return (session_store.external_mcp_revision(key), _file_revision(settings_store._PATH),
+                _file_revision(config.DATA_DIR / "instance_config.json"), owner,
+                _file_revision(agents.home(owner) / "agent.json") if agents.valid_id(owner) else ())
+    except (OSError, ValueError):
+        return None
 
 
 def _schema(raw) -> dict | None:
@@ -127,13 +175,15 @@ def _connector_values() -> tuple[str, ...]:
 
 
 @dataclass(frozen=True)
-class ReadTool:
+class McpTool:
     name: str
     host_name: str
     description: str
     schema: dict
     server: agy_tools._External | None = None
     digest: str = ""
+    mutation: bool = False
+    generation: tuple | None = None
 
     def spec(self):
         return {"type": "function", "function": {"name": self.name, "description": self.description,
@@ -141,7 +191,7 @@ class ReadTool:
 
     def valid(self, args):
         wire = json.dumps(args, ensure_ascii=False, allow_nan=False, sort_keys=True)
-        if len(wire) > 4000 or not Draft202012Validator(self.schema).is_valid(args):
+        if len(wire.encode("utf-8")) > 4000 or not Draft202012Validator(self.schema).is_valid(args):
             return False
         values = (*self.server.values, *_connector_values()) if self.server else ()
         if _credential_text(wire, values):
@@ -149,38 +199,59 @@ class ReadTool:
         return not any(isinstance(item, str) and _credential_text(item, values) for item in args.values())
 
 
-def _external_specs(server, tools, denied) -> dict[str, ReadTool]:
+def definition_digest(tool: dict) -> str:
+    wire = json.dumps(tool, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(wire.encode()).hexdigest()
+
+
+def _audited_tool(server, raw, review, denied, values, generation) -> McpTool | None:
+    host_name = raw["name"]
+    name = f"mcp__{server.name}__{host_name}"
+    if (len(name) > 64 or "__" in server.name or "__" in host_name
+            or agy_tools._matches_denied((name, host_name), denied)):
+        return None
+    annotation = raw.get("annotations")
+    raw_schema = raw.get("inputSchema")
+    schema = _schema(raw_schema)
+    if not isinstance(annotation, dict) or schema is None:
+        return None
+    digest = definition_digest(raw)
+    if review.write_digest:
+        if (digest != review.write_digest or annotation.get("readOnlyHint") is not False
+                or annotation.get("destructiveHint") is not False or raw_schema.get("additionalProperties") is not False
+                or set(schema["required"]) != set(schema["properties"])
+                or any("default" in prop for prop in raw_schema.get("properties", {}).values())):
+            return None
+    elif annotation.get("readOnlyHint") is not True or annotation.get("destructiveHint") is True:
+        return None
+    details = json.dumps([name, review.description, schema], ensure_ascii=False, allow_nan=False)
+    if len(details.encode()) > 4000 or _credential_text(details, values):
+        return None
+    mutation = bool(review.write_digest)
+    return McpTool(name, host_name, review.description, schema, server, digest, mutation, generation if mutation else None)
+
+
+def _external_specs(key, server, catalog, denied) -> dict[str, McpTool]:
+    tools = catalog.get("tools")
     approved = _approved(server)
+    if not isinstance(tools, list) or not approved:
+        return {}
+    complete = len(tools) <= 80 and catalog.get("nextCursor") is None
+    generation = _write_generation(key) if complete and any(review.write_digest for review in approved.values()) else None
     result = {}
-    if not isinstance(tools, list):
-        return result
+    entries = [item for item in tools[:80] if isinstance(item, dict) and isinstance(item.get("name"), str)]
+    names = [item["name"] for item in entries]
     values = (*server.values, *_connector_values())
-    for tool in tools[:80]:
-        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+    for item in entries:
+        name = item["name"]
+        if names.count(name) != 1 or not (review := approved.get(name)) or (review.write_digest and generation is None):
             continue
-        host_name = tool["name"]
-        description = approved.get(host_name)
-        annotation = tool.get("annotations")
-        if (not description or not isinstance(annotation, dict) or annotation.get("readOnlyHint") is not True
-                or annotation.get("destructiveHint") is True):
-            continue
-        name = f"mcp__{server.name}__{host_name}"
-        if (len(name) > 64 or "__" in server.name or "__" in host_name
-                or name in result or agy_tools._matches_denied((name, host_name), denied)):
-            continue
-        schema = _schema(tool.get("inputSchema"))
-        if schema is None:
-            continue
-        details = json.dumps([name, description, schema], ensure_ascii=False, allow_nan=False)
-        if len(details) > 4000 or _credential_text(details, (*server.values, *values)):
-            continue
-        wire = json.dumps(tool, sort_keys=True, ensure_ascii=False, allow_nan=False)
-        digest = hashlib.sha256(wire.encode()).hexdigest()
-        result[name] = ReadTool(name, host_name, description, schema, server, digest)
+        if tool := _audited_tool(server, item, review, denied, values, generation):
+            result[tool.name] = tool
     return result
 
 
-async def discover(key, turn_id) -> dict[str, ReadTool]:
+async def discover(key, turn_id) -> dict[str, McpTool]:
     if not manual_task_active(key, turn_id):
         return {}
     denied = _denied(key)
@@ -189,9 +260,9 @@ async def discover(key, turn_id) -> dict[str, ReadTool]:
     for name in _LOCAL_READ:
         if name in local and not agy_tools._denied(name, denied):
             tool = local[name]
-            result[name] = ReadTool(name, name, tool.description, dict(tool.input_schema, additionalProperties=False))
+            result[name] = McpTool(name, name, tool.description, dict(tool.input_schema, additionalProperties=False))
     refs = session_store.get_external_mcp_names(key)
-    servers = [server for server in agy_tools.external_servers(refs, denied) if _approved(server)][: _MAX_SERVERS]
+    servers = [deepcopy(server) for server in agy_tools.external_servers(refs, denied) if _approved(server)][: _MAX_SERVERS]
     try:
         async with asyncio.timeout(10):
             for server in servers:
@@ -205,7 +276,7 @@ async def discover(key, turn_id) -> dict[str, ReadTool]:
                         found = await client.rpc("tools/list")
                     if not active():
                         continue
-                    specs = _external_specs(server, found.get("tools"), _denied(key))
+                    specs = _external_specs(key, server, found, _denied(key))
                     for name, tool in specs.items():
                         if len(result) >= _MAX_TOOLS:
                             return result
@@ -274,49 +345,90 @@ def _result_text(value: dict, values: tuple[str, ...]) -> str:
     return text
 
 
-async def _invoke_external(key, turn_id, tool, args):
-    server = tool.server
-    def active():
-        return (manual_task_active(key, turn_id) and _selected(key, server)
-                and not agy_tools._matches_denied((tool.name, tool.host_name), _denied(key))
-                and _approved(server).get(tool.host_name) == tool.description)
+def can_use(key, turn_id, tool: McpTool) -> bool:
+    if not manual_task_active(key, turn_id) or agy_tools._matches_denied((tool.name, tool.host_name), _denied(key)):
+        return False
+    if not tool.server:
+        return settings_store.vococo_enabled()
+    expected = Review(tool.description, tool.digest if tool.mutation else "")
+    if not _selected(key, tool.server) or _approved(tool.server).get(tool.host_name) != expected:
+        return False
+    return not tool.mutation or (tool.generation is not None and tool.generation == _write_generation(key))
 
-    if not active():
-        return agy_tools._result("外部工具已关闭或本轮已结束。", error=True)
+
+def _external_guard(tool, args) -> bool:
     cwd = danger.current_cwd()
-    # 只接受宿主分级为普通查询的工具；不进入通用弹窗，避免先推送原参数再做私密审批。
-    if danger._hard_guard(tool.name, args, cwd) or danger.classify(tool.name, args, cwd=cwd)[0] != "allow":
-        return agy_tools._result("宿主规则阻止了该查询。", error=True)
-    url = urlsplit(server.spec["url"])
-    detail = approval_detail({"注册目标": server.name, "来源": f"{url.scheme}://{url.netloc}",
-                              "工具": tool.host_name, "完整参数": args})
-    if not await danger.require_approval("自研向已登记 MCP 外发查询参数", detail,
-                                         force_prompt=True, private_detail=True):
-        return agy_tools._result("外发未批准；没有调用服务器工具。", error=True)
+    tier, _, _ = danger.classify(tool.name, args, cwd=cwd)
+    return not danger._hard_guard(tool.name, args, cwd) and (tier == "allow" or (tool.mutation and tier == "escalate"))
+
+
+def _external_approval(tool, args) -> str:
+    url = urlsplit(tool.server.spec["url"])
+    return approval_detail({"注册目标": tool.server.name, "来源": f"{url.scheme}://{url.netloc}", "工具": tool.host_name,
+                            "动作": tool.description if tool.mutation else "只读查询", "完整参数": args})
+
+
+async def _call_reviewed(key, tool, args, active, operation):
     async with asyncio.timeout(30):
-        if not active():
-            return agy_tools._result("审批后工具配置变化，没有调用。", error=True)
-        async with free_mcp_http.connect(server, active) as client:
+        async with free_mcp_http.connect(tool.server, active) as client:
             found = await client.rpc("tools/list")
-            specs = _external_specs(server, found.get("tools"), _denied(key))
-            if not active() or specs.get(tool.name) != tool or not tool.valid(args):
-                return agy_tools._result("工具定义、凭据或会话状态已变化，没有调用。", error=True)
-            value = await client.rpc("tools/call", {"name": tool.host_name, "arguments": args})
-    try:
-        text = _result_text(value, (*server.values, *_connector_values()))
-    except (ValueError, TypeError):
-        return agy_tools._result("外部结果格式无效、过长或可能含凭据，未交给模型。", error=True)
+            specs = _external_specs(key, tool.server, found, _denied(key))
+            if not active() or specs.get(tool.name) != tool or not tool.valid(args) or not _external_guard(tool, args):
+                raise free_mcp_http.RemoteError("工具定义、凭据或会话状态已变化，没有调用。")
+            return await client.rpc("tools/call", {"name": tool.host_name, "arguments": args},
+                                    before_send=operation.start if operation else None)
+
+
+def _write_receipt(value):
+    structured = value.get("structuredContent")
+    if value.get("isError", False) is not False or not isinstance(structured, dict) or structured.get("status") != "committed":
+        return None
+    identifier = structured.get("receipt_id")
+    return identifier if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", identifier) else None
+
+
+async def _invoke_external(key, turn_id, tool, args, operation):
+    def active():
+        return can_use(key, turn_id, tool) and (operation is None or operation.execution.active())
+
+    if not active() or not _external_guard(tool, args):
+        return agy_tools._result("外部工具已关闭、原轮已结束或被宿主规则拦截。", error=True)
+    detail = _external_approval(tool, args)
+    if operation:
+        endpoint = free_mcp_http.endpoint_identity(tool.server.spec["url"])
+        operation.prepare((endpoint, tool.host_name), (tool.digest, tool.server.name, tool.generation), approval_detail=detail)
+    reason = "自研执行已审核的外部 MCP 写入" if operation else "自研向已登记 MCP 外发查询参数"
+    if not await danger.require_approval(reason, detail, force_prompt=True, private_detail=True) or not active():
+        return agy_tools._result("外发未获本轮批准或权限已失效；没有调用服务器工具。", error=True)
+    if operation:
+        operation.approve()
+    value = await _call_reviewed(key, tool, args, active, operation)
+    if not active():
+        return agy_tools._result("工具权限或原轮已改变，不交回外部结果。", error=True)
+    text = _result_text(value, (*tool.server.values, *_connector_values()))
+    if operation:
+        identifier = _write_receipt(value)
+        if identifier is None:
+            return agy_tools._result("外部服务未给出明确提交回执，请核对目标，不要重试。", error=True)
+        operation.receipt(True, f"外部服务回报已提交，回执 ID：{identifier}。")
     return agy_tools._result(text, error=bool(value.get("isError")))
 
 
-async def invoke(key, turn_id, tool: ReadTool, args: dict) -> tuple[bool, str]:
+async def invoke(key, turn_id, tool: McpTool, args: dict, *, operation=None) -> tuple[bool, str]:
     try:
-        if not manual_task_active(key, turn_id) or not tool.valid(args):
+        if not can_use(key, turn_id, tool) or not tool.valid(args):
             return False, "参数不符合工具定义、含疑似凭据，或原轮已结束。"
-        result = (await _invoke_external(key, turn_id, tool, args) if tool.server
+        if tool.mutation and (not operation or operation.tool != tool.name or operation.kind != "mcp_write"
+                              or (operation.execution.key, operation.execution.turn_id) != (key, turn_id)):
+            return False, "外部写入没有绑定本轮宿主操作，未执行。"
+        if not tool.mutation and operation:
+            return False, "只读工具不能复用写入批准。"
+        result = (await _invoke_external(key, turn_id, tool, dict(args), operation) if tool.server
                   else await _invoke_local(key, turn_id, tool, args))
+    except free_operations.OperationStopped as exc:
+        return False, str(exc)  # 宿主生成的回执或拒绝说明，不透出上游原始异常。
     except Exception:
-        return False, "MCP 工具未完成，请核对服务状态后再试。"
+        return False, "MCP 工具未完成或回执不可用，请先核对服务状态。"
     text = "\n".join(item["text"] for item in result.get("content", ()) if item.get("type") == "text")
     if not text or _credential_text(text):
         return False, "工具未返回合规文字。"

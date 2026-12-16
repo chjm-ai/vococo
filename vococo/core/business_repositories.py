@@ -5,8 +5,11 @@ import asyncio
 import hashlib
 import fcntl
 import logging
+import os
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -54,12 +57,14 @@ def repository_sources(agent: dict, *, is_current=None) -> list[str]:
         try:
             result = subprocess.run(
                 ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-                capture_output=True, text=True, timeout=2,
+                capture_output=True, text=True, timeout=2, env=_local_git_env(),
             )
         except (OSError, subprocess.TimeoutExpired):
             continue  # 目录授权不依赖 Git 是否可用；状态面板单独报告仓库故障。
         if result.returncode == 0:
-            roots.append(str(Path(result.stdout.strip()).resolve()))
+            detected = Path(result.stdout.strip())
+            if detected.is_absolute() and path.is_relative_to(detected.resolve()):
+                roots.append(str(detected.resolve()))
     return list(dict.fromkeys(roots))
 
 
@@ -104,11 +109,43 @@ def copies_for_session(agent: dict, session_key: str) -> tuple[RepositoryCopy, .
                  for source in session_sources(agent, session_key))
 
 
+def has_session_copy(session_key: str, source: str) -> bool:
+    """只检查是否已有目标位置，不能用作读取或写入授权。"""
+    from ..memory import agents
+
+    owner = agents.agent_for_session(session_key)
+    if not owner:
+        return False
+    binding = copy_for_source(owner["id"], session_key, source)
+    return binding.checkout.exists()
+
+
+_LOCAL_PREPARATION = ContextVar("local_repository_preparation", default=False)
+
+
+@contextmanager
+def local_preparation():
+    """自研人工准备不加载全局 Git 配置、项目钩子或远端传输。"""
+    token = _LOCAL_PREPARATION.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_PREPARATION.reset(token)
+
+
+def _local_git_env() -> dict[str, str]:
+    return {"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+
 def _git(cwd: Path, *args: str) -> str:
     timeout = 300 if args[:2] == ("worktree", "add") else 60
-    result = subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout,
-    )
+    command = ["git", "-C", str(cwd)]
+    options = {}
+    if _LOCAL_PREPARATION.get():
+        command.extend(("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"))
+        options["env"] = _local_git_env()
+    result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=timeout, **options)
     if result.returncode:
         # 不把可能含远程凭据的 Git stderr 带进提示词或接口回执。
         raise ValueError(f"仓库副本 Git 操作失败（{args[0]}），请检查目录和仓库状态：{cwd}")
@@ -157,20 +194,29 @@ def verify_checkout_branch(checkout: Path, branch: str) -> None:
         )
 
 
-def _prepare_copy(binding: RepositoryCopy) -> None:
+def _prepare_copy(binding: RepositoryCopy, *, is_current=None, before_checkout=None, approved_head=None) -> None:
+    if is_current and not is_current():
+        raise ValueError("会话仓库授权已过期，未准备副本。")
     binding.checkout.parent.mkdir(parents=True, exist_ok=True)
     # 同一会话可能同时被前台和任务引擎初始化，跨线程/进程串行处理。
     with (binding.checkout.parent / f".{binding.checkout.name}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if is_current and not is_current():
+            raise ValueError("会话仓库授权已过期，未准备副本。")
         if binding.checkout.exists() or binding.checkout.is_symlink():
             _verify_copy(binding)
             return  # 保留现有提交和未提交改动，不自动重置或拉取。
         normalize_repositories([str(binding.source)])
-        _create_worktree(binding)
+        if is_current and not is_current():
+            raise ValueError("会话仓库授权已过期，未准备副本。")
+        if before_checkout is not None:
+            _create_worktree(binding, approved_head=approved_head, before_checkout=before_checkout)
+        else:
+            _create_worktree(binding)
         _verify_copy(binding)
 
 
-def _resume_worktree(binding: RepositoryCopy) -> bool:
+def _resume_worktree(binding: RepositoryCopy, *, before_checkout=None) -> bool:
     registered = _git(binding.source, "worktree", "list", "--porcelain", "-z")
     checkout = None
     for field in registered.split("\0"):
@@ -182,24 +228,31 @@ def _resume_worktree(binding: RepositoryCopy) -> bool:
                 raise ValueError(f"会话分支已被其它工作树使用：{binding.checkout}")
             _verify_copy(replace(binding, checkout=checkout))
             # 进程中断留下的工作树只移动不清空，保留其中可能存在的成果。
+            if before_checkout is not None:
+                before_checkout()
             _git(binding.source, "worktree", "move", str(checkout), str(binding.checkout))
             return True
     return False
 
 
-def _create_worktree(binding: RepositoryCopy) -> None:
-    if _resume_worktree(binding):
+def _create_worktree(binding: RepositoryCopy, *, approved_head: str | None = None, before_checkout=None) -> None:
+    if _resume_worktree(binding, before_checkout=before_checkout):
         return
     staging = Path(tempfile.mkdtemp(prefix=".initializing-", dir=binding.checkout.parent))
     try:
         # 只检出工作文件，共享本地 Git 历史；不复制对象，也不改原目录当前分支。
+        ref = f"refs/heads/{binding.branch}"
         branches = _git(binding.source, "for-each-ref", "--format=%(refname)", "refs/heads/")
-        if f"refs/heads/{binding.branch}" in branches.splitlines():
+        if ref in branches.splitlines():
+            if approved_head is not None and _git(binding.source, "rev-parse", "--verify", ref) != approved_head:
+                raise ValueError("未绑定的会话分支不在本次批准的起点，请先核对原有成果。")
             args = (str(staging), binding.branch)  # 上次初始化中断留下的会话分支。
-        elif not _git(binding.source, "rev-parse", "--revs-only", "HEAD"):
+        elif approved_head == "" or (approved_head is None and not _git(binding.source, "rev-parse", "--revs-only", "HEAD")):
             args = ("--orphan", "-b", binding.branch, str(staging))
         else:
-            args = ("-b", binding.branch, str(staging), "HEAD")
+            args = ("-b", binding.branch, str(staging), approved_head or "HEAD")
+        if before_checkout is not None:
+            before_checkout()
         _git(binding.source, "worktree", "add", *args)
         _git(binding.source, "worktree", "move", str(staging), str(binding.checkout))
     finally:
@@ -261,7 +314,8 @@ async def authorize_source(session_key: str | None, source: str) -> tuple[str, s
 
 
 def prepare_for_session(session_key: str | None, source: str, authorization: str = "",
-                        turn: tuple[int, float] | None = None) -> RepositoryCopy:
+                        turn: tuple[int, float] | None = None, *, is_current=None, publish: bool = True,
+                        before_checkout=None, approved_head: str | None = None) -> RepositoryCopy:
     from ..memory import agents, session_store
     from . import permissions
     from .repository_locks import lease, session_digest
@@ -288,7 +342,12 @@ def prepare_for_session(session_key: str | None, source: str, authorization: str
             if access and access.get("mode") != permissions.FULL:
                 raise ValueError("当前轮次不允许建立会话级仓库授权")
         binding = copy_for_source(owner["id"], session_key, str(requested))
-        _prepare_copy(binding)
+        if is_current is None:
+            _prepare_copy(binding)
+        else:
+            _prepare_copy(binding, is_current=is_current, before_checkout=before_checkout, approved_head=approved_head)
+        if not publish:
+            return binding  # 自研调用在事件循环复核仍属于原轮，再发布会话授权。
         if turn:
             if not session_store.grant_turn_repository(session_key, turn, owner["id"], source,
                                                        requires_dual_full=authorization == "turn_full"):

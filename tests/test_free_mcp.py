@@ -1,4 +1,6 @@
 """自研 MCP 的手动授权、工具定义和本机 Streamable HTTP 闭环。"""
+import asyncio
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -171,12 +173,18 @@ async def test_private_approval_is_visible_only_in_web_session(isolated, monkeyp
     from vococo.gateway.core import Choice
 
     adapter = WebAdapter()
-    emit, push = Mock(), Mock()
-    monkeypatch.setattr(adapter, "_emit", emit)
+    push = Mock()
     monkeypatch.setattr(adapter, "_push_notify", push)
     key = chats.create("general")["key"]
-    await adapter.present_choice(key, Choice("外发前只在网页显示此样本", [], private=True))
-    assert emit.call_args.args[0]["prompt"] == "外发前只在网页显示此样本"
+    online = asyncio.Queue()
+    adapter._clients.add(online)
+    adapter._emit({"type": "start", "conv": key})
+    online.get_nowait()
+    private = "外发前只在网页显示此样本"
+    await adapter.present_choice(key, Choice(private, [], private=True))
+    _, event = online.get_nowait()
+    assert json.loads(event)["prompt"] == private
+    assert private not in repr(adapter._buffer) and private not in repr(adapter._live)
     push.assert_not_called()
 
 

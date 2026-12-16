@@ -1063,6 +1063,50 @@ async def test_only_matching_live_approval_escapes_the_gateway(rig):
 
 
 @pytest.mark.anyio
+async def test_web_manual_task_prepares_then_updates_only_returned_checkout(rig, isolated, monkeypatch):
+    from test_business_repositories import repository
+    from vococo.core import business_repositories, permissions
+    from vococo.tools import danger
+
+    key, adapter, runner, app = rig
+    source = repository(isolated / "web-synthetic-source")
+    checkout = business_repositories.copy_for_source(agents.GENERAL_ID, key, str(source)).checkout
+    monkeypatch.setattr(chats, "mode", lambda _: "task")
+    monkeypatch.setattr(permissions, "is_full", lambda *_: False)
+    ask = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", ask)
+    requests = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        requests.append(body)
+        if len(requests) == 1:
+            assert "prepare_repository" in {spec["function"]["name"] for spec in body["tools"]}
+            call = {"name": "prepare_repository", "arguments": json.dumps({"path": str(source)})}
+        elif len(requests) == 2:
+            assert f"仓库副本已就绪：{checkout}" in body["messages"][-1]["content"]
+            call = {"name": "edit_file", "arguments": json.dumps({"path": str(checkout / "article.md"),
+                                                               "old_text": "原文", "new_text": "合成修改"})}
+        else:
+            assert len(requests) == 3 and "+合成修改" in body["messages"][-1]["content"]
+            return httpx.Response(200, content=sse(event({"content": "只改了副本"}), event(finish="stop")))
+        call = {"index": 0, "id": f"tool-{len(requests)}", "function": call}
+        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                "text": f"在 `{source}` 准备副本，把文章改成合成修改。"}
+        assert (await client.post("/send", json=body)).status == 200
+        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+    ask.assert_awaited_once()
+    assert (source / "article.md").read_text() == "原文\n"
+    assert (checkout / "article.md").read_text() == "合成修改\n"
+    assert session_store.load_recent(key)[-1].assistant == "只改了副本"
+
+
+@pytest.mark.anyio
 async def test_side_effect_without_host_execution_is_not_sent():
     run = AsyncMock()
     tools = type("Tools", (), {"run": run})()
