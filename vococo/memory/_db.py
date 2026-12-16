@@ -203,7 +203,7 @@ def conn() -> sqlite3.Connection:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_file_replay TEXT")
         if "free_attachment_result" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_attachment_result TEXT")
-        for col in ("free_execution_id", "free_checkpoint"):
+        for col in ("free_execution_id", "free_checkpoint", "restart_route", "restart_receipts"):
             if col not in turn_cols:
                 _DB.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
         if "conversation_mode" not in {r[1] for r in _DB.execute("PRAGMA table_info(session_meta)")}:

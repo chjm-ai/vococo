@@ -30,6 +30,7 @@ class GatewayRunner:
         self._tg: anyio.abc.TaskGroup | None = None  # nursery,用于并发派发
         self._cancel_scopes: dict[str, anyio.CancelScope] = {}  # 每会话当前轮 CancelScope
         self._turn_finished: dict[str, anyio.Event] = {}  # 当前轮收尾信号,删除会话时等待它退出
+        self._restart_reviews = anyio.CapacityLimiter(2)
 
     async def push(self, platform: str, chat_id, text: str) -> None:
         adapter = self.adapters.get(platform)
@@ -94,6 +95,14 @@ class GatewayRunner:
         self.models[session_key] = model
 
     async def _dispatch(self, adapter: Adapter, inc: Incoming) -> None:
+        if inc.restart_retry:
+            # 等名额时不占会话锁，但保留待派发计数，避免后台队列先于核对投递。
+            async with self._restart_reviews:
+                await self._dispatch_ready(adapter, inc)
+        else:
+            await self._dispatch_ready(adapter, inc)
+
+    async def _dispatch_ready(self, adapter: Adapter, inc: Incoming) -> None:
         from ..core import dispatch, task_runner
         from ..tools import sessions
 
@@ -103,7 +112,7 @@ class GatewayRunner:
         else:
             self._pending_dispatch.pop(inc.session_key, None)
         key = inc.session_key
-        source, receipt, remote_key = sessions.delivery_receipt(key, inc.text)
+        source, receipt, remote_key = (None, None, None) if inc.restart_retry else sessions.delivery_receipt(key, inc.text)
         outcome = "未确认执行结果，请在目标会话核对后再重试。"
         restart = False
         try:
@@ -111,7 +120,7 @@ class GatewayRunner:
             automatic = bool((inc.source_access or {}).get("dispatch_resume"))
             if automatic and not dispatch.valid_resume(inc.session_key, inc.source_access):
                 return
-            queued = sessions.is_queued_instruction(inc.session_key, inc.text)
+            queued = not inc.restart_retry and sessions.is_queued_instruction(inc.session_key, inc.text)
             if queued and (clarify.has_pending(inc.session_key)
                            or inc.session_key in clarify._active_sessions
                            or task_runner.session_busy(inc.session_key)
@@ -132,7 +141,8 @@ class GatewayRunner:
                 text, restart = result
                 outcome = text or outcome
         finally:
-            sessions.dispatch_finished(key, inc.text)
+            if not inc.restart_retry:
+                sessions.dispatch_finished(key, inc.text)
             dispatch.fail_resume(key, inc.source_access)
             if remote_key:
                 from .brain_routes import record_history_outcome
@@ -172,7 +182,7 @@ class GatewayRunner:
         from ..tools import sessions
 
         automatic = bool((inc.source_access or {}).get("dispatch_resume"))
-        queued = sessions.is_queued_instruction(inc.session_key, inc.text)
+        queued = not inc.restart_retry and sessions.is_queued_instruction(inc.session_key, inc.text)
         if (not (automatic or queued or inc.retry_turn or inc.outbox)
                 and session_store.get_chat_engine(inc.session_key) != "free"
                 and await self._try_clarify(adapter, inc)):
@@ -263,7 +273,7 @@ class GatewayRunner:
             if inc.chat_engine_route != current_route:
                 await adapter.send(inc.chat_id, "引擎或上下文已变化，排队消息未发送，请确认后重试。")
                 return "引擎或上下文已变化，消息未发送。"
-        if sessions.is_queued_instruction(key, inc.text):
+        if not inc.restart_retry and sessions.is_queued_instruction(key, inc.text):
             agy_scope = (inc.source_access or {}).get("agy_continuation")
             if clarify.has_pending(key):
                 error = "目标正在等用户回答。"
@@ -278,7 +288,8 @@ class GatewayRunner:
         # 会话)——自动取消归档,任何会话(web: 普通对话 / task: 后台任务)一视同仁,
         # 否则归档中的会话在侧边栏「工作中」过滤下不可见,续聊完也找不到
         # (见 web_static/sidebar.js buildVoiceTaskRow/buildConvRow 的 convFilter)。
-        session_store.set_conv_archived(key, False)
+        if not inc.restart_retry:
+            session_store.set_conv_archived(key, False)
         if not inc.restart_retry and not core.is_command(inc.text):
             try:
                 notices.close_asks_for_session(key)
@@ -311,6 +322,7 @@ class GatewayRunner:
             model = model or config.MODEL
             session_store.set_chosen_model(key, model)
             self.models[key] = model
+        request_text = inc.text
         restart_retry_of = None
         if inc.retry_turn is not None:
             from ..core import task_runner
@@ -318,12 +330,16 @@ class GatewayRunner:
             turn_id, expected_model, segment = inc.retry_turn
             if inc.restart_retry:
                 restart_retry_of = turn_id
+                request_text = session_store.restart_text(key, turn_id, model)
+                valid_text = bool(request_text) and not core.is_command(request_text)
+            else:
+                valid_text = session_store.retry_text(key, turn_id, model) == request_text
             context = session_store.engine_context(key)
             if (model != expected_model or context.get("segment") != segment
-                    or turn_id <= context.get("cutoff", 0)
-                    or session_store.retry_text(key, turn_id, model) != inc.text
+                    or turn_id <= context.get("cutoff", 0) or not valid_text
                     or clarify.has_pending(key) or task_runner.session_busy(key)
-                    or (inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None))):
+                    or (inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None
+                                               or session_store.get_chat_engine(key) != "sdk"))):
                 if inc.restart_retry:
                     session_store.discard_restart_retry(key, turn_id)
                     return
@@ -404,7 +420,7 @@ class GatewayRunner:
                 try:
                     with anyio.fail_after(config.AGENT_TURN_TIMEOUT):  # 单轮硬超时(含等 clarify)
                         reply = await core.converse(
-                            key, inc.text, model, adapter.make_sink(inc.chat_id),
+                            key, request_text, model, adapter.make_sink(inc.chat_id),
                             images=inc.images, audios=inc.audios, files=inc.files,
                             videos=inc.videos,
                             store_user=inc.store_text, cwd_override=cwd_override,
@@ -459,7 +475,7 @@ class GatewayRunner:
                 except Exception as exc:
                     print(f"[gateway] 中断轮次 {turn_id} 未能入队，保留原记录: {exc}", flush=True)
         if interrupted or queued:
-            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复，自动重发入队 {queued} 条", flush=True)
+            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复，自动核对入队 {queued} 条", flush=True)
 
     async def _resume_after_restart(self) -> None:
         """向发起自我重启的会话发送明确保存的验证计划。"""

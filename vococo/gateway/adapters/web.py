@@ -1083,13 +1083,14 @@ class WebAdapter:
         self._queued_sessions[incoming.session_key] += 1
 
     def queue_restart_retry(self, key: str, turn_id: int) -> bool:
-        """在 Web 监听前登记待重发轮，沿用手动重试的来源与模型校验。"""
+        """在 Web 监听前登记自动核对，不把原消息放回发送队列。"""
         from ...core import tasks
         from ...cron.scheduler import model_for_session
 
         if not (key.startswith(("web:", "session:")) or key == config.SESSION_KEY):
             return False
-        if tasks.task_for_session(key) is not None or model_for_session(key) is not None:
+        if (tasks.task_for_session(key) is not None or model_for_session(key) is not None
+                or session_store.get_chat_engine(key) != "sdk"):
             return False
         conv = _conv_id_for_key(key)
         if (config.resolve_session_key("web", conv) != key or self.session_closing(key)
@@ -1098,13 +1099,13 @@ class WebAdapter:
         model = _retry_model(key)
         if not _can_regenerate(key, turn_id) or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
             return False
-        text = session_store.retry_text(key, turn_id, model)
+        text = session_store.restart_text(key, turn_id, model)
         if not text or is_command(text):
             return False
         segment = session_store.engine_context(key).get("segment")
         self._queue_incoming(Incoming(
-            platform="web", chat_id=conv, text=text, retry_turn=(turn_id, model, segment),
-            manual_web=True, restart_retry=True,
+            platform="web", chat_id=conv, text="", retry_turn=(turn_id, model, segment),
+            restart_retry=True,
         ))
         return True
 

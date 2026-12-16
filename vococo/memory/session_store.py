@@ -791,36 +791,83 @@ def grant_turn_repository(session_key: str, turn: tuple[int, float], agent_id: s
     return result.rowcount == 1
 
 
-_RESTART_PENDING = 1
+# 值 0/1 曾用于可执行的自动重发。新轮不用它们，旧进程回滚后也不会误重发。
 _RESTART_RETRIED = 2
+_RESTART_ARMED = 3
+_RESTART_PENDING = 4
 
 
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
                replay_excluded: bool = False, retry_model: str | None = None,
-               restart_retry_of: int | None = None, free_file_replay: str | None = None) -> int:
-    """入库并返回轮次 ID；重发原轮已失效时返回 0，不创建新轮。"""
+               restart_route: str | None = None, free_file_replay: str | None = None) -> int:
+    """入库并返回轮次 ID。重启核对资格和手动重发资格分开保存。"""
     c = _conn()
     with c:
-        if restart_retry_of is not None:
-            # 消费重发请求和创建新轮必须同时提交，否则启动中再次退出会丢失请求。
-            if retry_text(session_key, restart_retry_of, retry_model or "") != user_text:
-                return 0
-            if not _discard_restart_retry(c, session_key, restart_retry_of):
-                return 0
         cur = c.execute(
             "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
-            "replay_excluded,retry_model,restart_recovery,free_file_replay) VALUES (?,?,?,'',?,1,?,?,?,?)",
+            "replay_excluded,retry_model,restart_route,restart_recovery,free_file_replay) VALUES (?,?,?,'',?,1,?,?,?,?,?)",
             (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
-             int(replay_excluded), retry_model, _RESTART_RETRIED if restart_retry_of is not None else 0,
+             int(replay_excluded), retry_model, restart_route, _RESTART_ARMED if restart_route else 0,
              free_file_replay),
         )
     return cur.lastrowid  # type: ignore[return-value]
 
 
+def start_restart_review(session_key: str, turn_id: int, text: str, model: str, route: str) -> tuple[int, float] | None:
+    """原轮只消费一次，自动核对作为系统回复，不伪造一条新用户消息。"""
+    c = _conn()
+    with c:
+        if (get_chat_engine(session_key) != "sdk" or get_chosen_model(session_key) != model
+                or turn_id <= engine_context(session_key).get("cutoff", 0)
+                or restart_text(session_key, turn_id, model, route=route) != text
+                or not _discard_restart_retry(c, session_key, turn_id)):
+            return None
+        stamp = time.time()
+        cur = c.execute(
+            "INSERT INTO turns(session_key,ts,user_text,assistant_text,in_progress,restart_recovery) "
+            "VALUES (?,?,'','',1,?)", (session_key, stamp, _RESTART_RETRIED),
+        )
+    return int(cur.lastrowid), stamp
+
+
+def save_restart_receipts(session_key: str, turn_id: int, receipts: list[dict]) -> None:
+    c = _conn()
+    with c:
+        c.execute("UPDATE turns SET restart_receipts=? WHERE session_key=? AND id=? AND in_progress=1",
+                  (json.dumps(receipts, ensure_ascii=False), session_key, turn_id))
+
+
+def restart_evidence(session_key: str, turn_id: int, route: str) -> dict:
+    c = _conn()
+    cutoff = max(_watermark(c, session_key), engine_context(session_key).get("cutoff", 0))
+    rows = c.execute(
+        "SELECT id,user_text,assistant_text FROM turns "
+        "WHERE session_key=? AND id>? AND id<? AND in_progress=0 AND user_text!='' AND failed=0 "
+        "AND source_access IS NULL AND replay_excluded=0 AND restart_route=? ORDER BY id DESC LIMIT 5",
+        (session_key, cutoff, turn_id, route),
+    ).fetchall()
+    row = c.execute("SELECT draft_text, restart_receipts, events FROM turns WHERE session_key=? AND id=?",
+                    (session_key, turn_id)).fetchone()
+    draft, receipts, events = row or ("", None, None)
+    checklist = next((item.get("items", []) for item in _loads_list(events)
+                      if isinstance(item, dict) and item.get("type") == "checklist"), None)
+    if checklist is None and (sid := get_sdk_session_id(session_key)):
+        checklist = load_checklist(session_key, sid)
+    return {"历史": list(reversed(rows)), "中断前草稿": draft, "工具回执": _loads_list(receipts), "清单": checklist or []}
+
+
+def abandon_restart_review(session_key: str, turn_id: int, stamp: float, message: str) -> None:
+    """核对被新轮抢先时只结束自己的旧占位，不覆盖新轮或复用过的 ID。"""
+    c = _conn()
+    with c:
+        c.execute("UPDATE turns SET assistant_text=?,failed=1,in_progress=0 WHERE session_key=? AND id=? "
+                  "AND ts=? AND in_progress=1 AND restart_recovery=?", (message, session_key, turn_id, stamp, _RESTART_RETRIED))
+
+
 def _discard_restart_retry(c, session_key: str, turn_id: int) -> bool:
     return bool(c.execute(
-        "UPDATE turns SET restart_recovery=0 WHERE id=? AND session_key=? AND restart_recovery=?",
-        (turn_id, session_key, _RESTART_PENDING),
+        "UPDATE turns SET restart_recovery=? WHERE id=? AND session_key=? AND restart_recovery=?",
+        (_RESTART_RETRIED, turn_id, session_key, _RESTART_PENDING),
     ).rowcount)
 
 
@@ -871,7 +918,7 @@ def finish_turn(
             ev_json = json.dumps(events, ensure_ascii=False)
         except (TypeError, ValueError):
             ev_json = None  # 时间线序列化失败不影响正文落库
-    sql = "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=?, ts=?, in_progress=0"
+    sql = "UPDATE turns SET assistant_text=?, events=?, draft_text='', restart_receipts=NULL, failed=?, ts=?, in_progress=0"
     params: tuple = (assistant_text, ev_json, int(failed), time.time())
     if free_attachment_result is not None and not failed and assistant_text.strip() and session_key:
         provenance = dict(free_attachment_result, version=1, session=session_key, result_turn=turn_id,
@@ -916,17 +963,50 @@ def cancel_turn(turn_id: int, *, session_key: str | None = None) -> bool:
 
 def retry_text(session_key: str, turn_id: int, model: str) -> str | None:
     """只重试有可信网页来源且模型未变的最新纯文本轮。"""
+    return _retry_text(session_key, turn_id, model, route=None)
+
+
+def restart_text(session_key: str, turn_id: int, model: str, *, route: str | None = None) -> str | None:
+    """仅核对供应商未变且有新版本恢复标记的中断轮。"""
+    from ..core.agent import sdk_route_fingerprint
+
+    try:
+        return _retry_text(session_key, turn_id, model, route=route or sdk_route_fingerprint(model))
+    except ValueError:
+        return None
+
+
+def _retry_text(session_key: str, turn_id: int, model: str, *, route: str | None) -> str | None:
     if latest_user_turn_id(session_key) != turn_id:
         return None
+    predicate = "retry_model=?"
+    params = (session_key, turn_id, model)
+    if route:
+        predicate = ("restart_route=? AND restart_recovery=? "
+                     "AND NOT EXISTS (SELECT 1 FROM session_meta m WHERE m.session_key=turns.session_key AND m.archived=1)")
+        params = (session_key, turn_id, route, _RESTART_PENDING)
     row = _conn().execute(
         "SELECT user_text,in_progress,source_access,replay_excluded,images,audios,files,videos "
-        "FROM turns WHERE session_key=? AND id=? AND retry_model=?", (session_key, turn_id, model),
+        f"FROM turns WHERE session_key=? AND id=? AND {predicate}", params,
     ).fetchone()
     if not row or not row[0].strip() or any(row[1:4]):
         return None
-    if any(value not in (None, '', '[]') for value in row[4:]):
+    if route:
+        images, audios, files, videos = row[4:]
+        if (_has_user_media(images, AI_IMAGE_PREFIX) or _has_user_media(videos, AI_VIDEO_PREFIX, "file")
+                or any(value not in (None, '', '[]') for value in (audios, files))):
+            return None
+    elif any(value not in (None, '', '[]') for value in row[4:]):
         return None
     return row[0]
+
+
+def _has_user_media(raw: str | None, prefix: str, field: str = "") -> bool:
+    for entry in _loads_list(raw):
+        name = entry.get(field) if field and isinstance(entry, dict) else entry
+        if not isinstance(name, str) or not name.startswith(prefix):
+            return True
+    return False
 
 
 def delete_last_turn(session_key: str, turn_id: int) -> str | None:
@@ -953,11 +1033,7 @@ def delete_last_turn(session_key: str, turn_id: int) -> str | None:
 
 
 def _interrupted_events(raw: str | None) -> str:
-    try:
-        events = json.loads(raw) if raw else []
-    except (ValueError, TypeError):
-        events = []
-    snapshots = [block for block in (events if isinstance(events, list) else [])
+    snapshots = [block for block in _loads_list(raw)
                  if isinstance(block, dict) and block.get("type") == "checklist"]
     return json.dumps(snapshots[-1:] + [{"type": "interrupted"}], ensure_ascii=False)
 
@@ -965,13 +1041,15 @@ def _interrupted_events(raw: str | None) -> str:
 def recover_interrupted_turns() -> list[dict]:
     """将进程重启遗留的进行中回合收尾，避免前端永久显示加载中。
 
-    保留中断标记，由网关决定是否重发。不再自动重发已经由重启触发的轮次。
+    有资格的原轮保留少量证据供只读核对；自动核对轮本身中断时不循环恢复。
     """
     from . import free_operations
 
     c = _conn()
     with c:
         unknown = free_operations.recover(c)
+        # 旧版已排队的请求没有可验证的供应商指纹；也不留给回滚后的旧代码自动重发。
+        c.execute("UPDATE turns SET restart_recovery=? WHERE restart_recovery=1", (_RESTART_RETRIED,))
         rows = c.execute(
             "SELECT id, session_key, user_text, events FROM turns WHERE in_progress=1"
         ).fetchall()
@@ -982,11 +1060,11 @@ def recover_interrupted_turns() -> list[dict]:
                 message += f"有已开始但结果不明的工具操作，请先核对，不要直接重试。操作 ID：{ids}"
             return message
         c.executemany(
-            "UPDATE turns SET assistant_text=?, events=?, draft_text='', failed=1, ts=?, in_progress=0, "
-            "restart_recovery=CASE WHEN restart_recovery=0 AND retry_model IS NOT NULL THEN ? "
-            "ELSE restart_recovery END WHERE id=?",
-            [(interrupted_text(row[0], row[1]), _interrupted_events(row[3]),
-              time.time(), _RESTART_PENDING, row[0]) for row in rows],
+            "UPDATE turns SET assistant_text=?, events=?, failed=1, ts=?, in_progress=0, "
+            "draft_text=CASE WHEN restart_recovery=? THEN draft_text ELSE '' END, "
+            "restart_recovery=CASE WHEN restart_recovery=? THEN ? ELSE ? END WHERE id=?",
+            [(interrupted_text(row[0], row[1]), _interrupted_events(row[3]), time.time(),
+              _RESTART_ARMED, _RESTART_ARMED, _RESTART_PENDING, _RESTART_RETRIED, row[0]) for row in rows],
         )
     return [
         {"turn_id": row[0], "session_key": row[1], "user_text": row[2]}
