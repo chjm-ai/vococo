@@ -27,13 +27,6 @@ CREATE TABLE IF NOT EXISTS turns(
   in_progress INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_key, id);
-CREATE TABLE IF NOT EXISTS free_operations(
-  id TEXT PRIMARY KEY, session_key TEXT NOT NULL, turn_id INTEGER NOT NULL, execution_id TEXT NOT NULL,
-  tool TEXT NOT NULL, kind TEXT NOT NULL, intent_digest TEXT NOT NULL, target_digest TEXT, target_version TEXT,
-  replay_digest TEXT, approval_digest TEXT, state TEXT NOT NULL, approved_at REAL, started_at REAL,
-  evidence TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_free_operations_session ON free_operations(session_key, execution_id);
 CREATE TABLE IF NOT EXISTS agy_turn_usage(
   turn_id INTEGER UNIQUE,
   session_key TEXT,
@@ -183,9 +176,6 @@ def conn() -> sqlite3.Connection:
         )
         _DB.execute("PRAGMA journal_mode=WAL")
         _DB.executescript(_SCHEMA)
-        operation_cols = {r[1] for r in _DB.execute("PRAGMA table_info(free_operations)")}
-        if "expected_file_digest" not in operation_cols:
-            _DB.execute("ALTER TABLE free_operations ADD COLUMN expected_file_digest TEXT")
         turn_cols = {r[1] for r in _DB.execute("PRAGMA table_info(turns)")}
         if "source_access" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN source_access TEXT")
@@ -203,7 +193,7 @@ def conn() -> sqlite3.Connection:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_file_replay TEXT")
         if "free_attachment_result" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_attachment_result TEXT")
-        for col in ("free_execution_id", "free_checkpoint", "restart_route", "restart_receipts"):
+        for col in ("restart_route", "restart_receipts"):
             if col not in turn_cols:
                 _DB.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
         if "outbox_id" not in turn_cols:

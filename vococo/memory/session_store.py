@@ -1094,33 +1094,20 @@ def _interrupted_events(raw: str | None) -> str:
 
 
 def recover_interrupted_turns() -> list[dict]:
-    """将进程重启遗留的进行中回合收尾，避免前端永久显示加载中。
-
-    有资格的原轮保留少量证据供只读核对；自动核对轮本身中断时不循环恢复。
-    """
-    from . import free_operations
-
+    """先落库中断或已确认取消，再由带原件的发送队列判断是否重发。"""
+    message = "⚠️ 服务重启导致本轮回复中断。若有已开始的操作，请先核对结果，不要直接重试。"
     c = _conn()
     with c:
-        unknown = free_operations.recover(c)
-        # 不再运行旧版纯文本重发或只读核对；恢复仅由带原件的发送队列认领。
+        # 不再运行旧版纯文本重发或只读核对。
         c.execute("UPDATE turns SET restart_recovery=? WHERE restart_recovery IN (1,3,4)", (_RESTART_RETRIED,))
         rows = c.execute(
             "SELECT id,session_key,user_text,events,outbox_cancelled FROM turns WHERE in_progress=1"
         ).fetchall()
-        def interrupted_text(turn_id, key):
-            message = "⚠️ 服务重启导致本轮回复中断。"
-            if operation_ids := unknown.get((turn_id, key)):
-                ids = "、".join(operation_ids)
-                message += f"有已开始但结果不明的工具操作，请先核对，不要直接重试。操作 ID：{ids}"
-            return message
         c.executemany(
-            "UPDATE turns SET assistant_text=?, events=?, failed=1, ts=?, in_progress=0, "
-            "draft_text=CASE WHEN restart_recovery=? THEN draft_text ELSE '' END, "
-            "restart_recovery=CASE WHEN restart_recovery=? THEN ? ELSE ? END WHERE id=?",
-            [("(上一条回复已被取消)" if row[4] else interrupted_text(row[0], row[1]),
-              row[3] if row[4] else _interrupted_events(row[3]), time.time(),
-              _RESTART_ARMED, _RESTART_ARMED, _RESTART_PENDING, _RESTART_RETRIED, row[0]) for row in rows],
+            "UPDATE turns SET assistant_text=?,events=?,failed=1,ts=?,in_progress=0, "
+            "draft_text='',restart_recovery=? WHERE id=?",
+            [("(上一条回复已被取消)" if row[4] else message,
+              row[3] if row[4] else _interrupted_events(row[3]), time.time(), _RESTART_RETRIED, row[0]) for row in rows],
         )
     return [
         {"turn_id": row[0], "session_key": row[1], "user_text": row[2]}
@@ -1242,7 +1229,6 @@ def clear(session_key: str) -> None:
     purge_session_audio(c, session_key)  # 音频同理
     purge_session_files(c, session_key)  # 通用附件同理
     purge_session_videos(c, session_key)  # 视频同理(体积最大,更不能留孤儿)
-    c.execute("DELETE FROM free_operations WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM turns WHERE session_key=?", (session_key,))
     c.execute(
         "UPDATE session_meta SET ctx_tokens=0, total_tokens=0, ctx_cli_window=0, ctx_compact_threshold=0, "
@@ -1868,7 +1854,6 @@ def delete_session(session_key: str, *, prevent_web_revival: bool = False) -> No
     purge_session_audio(c, session_key)  # 音频同理
     purge_session_files(c, session_key)  # 通用附件同理
     purge_session_videos(c, session_key)  # 视频同理(体积最大,更不能留孤儿)
-    c.execute("DELETE FROM free_operations WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM turns WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM session_meta WHERE session_key=?", (session_key,))
     c.execute("DELETE FROM session_archive_times WHERE session_key=?", (session_key,))

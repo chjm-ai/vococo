@@ -1823,7 +1823,6 @@ async def _approve(
     receipt: ApprovalReceipt | None = None,
     lark_scoped: bool = False,
     force_prompt: bool = False,
-    private_detail: bool = False,
 ) -> bool:
     """审批底座:有交互通道 → 弹「允许一次 / 本次会话都允许 / [永远允许] / 拒绝」并阻塞等。
 
@@ -1840,20 +1839,15 @@ async def _approve(
     def done(decision: str, ok: bool) -> bool:
         if receipt is not None:
             receipt.decision = decision
-        _audit(tool, "escalate", reason, "[仅在本轮查看参数]" if private_detail else detail, decision)
+        _audit(tool, "escalate", reason, detail, decision)
         return ok
 
     from ..memory import session_store
 
     key = _current_session_key()
-    if private_detail:
-        from ..gateway import clarify
-
-        ctx = clarify.current()
-        if (not ctx or ctx.session_key != key or getattr(ctx.adapter, "platform", None) != "web"
-                or session_store.get_chat_engine(key) != "free"):
-            return done("private_approval_unavailable", False)
     try:
+        if key and session_store.get_chat_engine(key) == "free":
+            return done("chat_tool_approval_unavailable", False)
         scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
         resent = session_store.active_outbox_resend(key)
     except Exception:
@@ -1862,8 +1856,6 @@ async def _approve(
         # 不消费旧轮迟到的单次许可/会话批量许可；只能批准这次真实的工具请求。
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading="重启重发需要单次确认")
-    if scoped and private_detail:
-        return done("private_approval_unavailable", False)
     if not scoped:
         source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
         if source_decision is not None:
@@ -1912,14 +1904,13 @@ async def _approve(
     if _is_group_session(ctx.session_key):
         return done("group_deny", False)
     cat = _category(reason)
-    free = session_store.get_chat_engine(ctx.session_key) == "free"
-    if (not free and reason == PUBLISH_REASON and operation_key and ctx.turn_id is not None
+    if (reason == PUBLISH_REASON and operation_key and ctx.turn_id is not None
             and getattr(ctx, 'publish_key', '') == operation_key):
         ctx.publish_key = ""
         return done("approved_once", True)
-    if not free and _take_one_shot(ctx.session_key, cat, operation_key):
+    if _take_one_shot(ctx.session_key, cat, operation_key):
         return done("approved_once", True)  # 铃铛里事后补批发的一次性许可
-    if not free and _is_session_approved(ctx.session_key, cat):
+    if _is_session_approved(ctx.session_key, cat):
         return done("session", True)  # 本会话已选「都允许」此类操作 → 免批直接放行
     from ..core import tasks as _tasks
 
@@ -1928,19 +1919,10 @@ async def _approve(
     prompt = f"⚠️ 需要批准:{reason}\n{detail}"
     if rule:
         prompt += f"\n\n📌 永远允许 = {rule[2]}"
-    if free:
-        # 自研轮没有事后操作重放；审批只绑定仍在等待的本次工具。
-        choices = [_OPT_ONCE, _OPT_DENY]
-        rule = None
-        prompt = f"⚠️ 需要批准:{reason}\n{detail}"
-        notice = None
-    else:
-        notice = _notice(prompt, reason, detail, tool, rule, operation_key)
+    notice = _notice(prompt, reason, detail, tool, rule, operation_key)
     p = clarify.register(ctx.session_key, choices, notice=notice)
     try:
-        await ctx.adapter.present_choice(
-            ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices), private=private_detail)
-        )
+        await ctx.adapter.present_choice(ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices)))
     except Exception:
         clarify.abandon(p.clarify_id)
         return done("error", False)
@@ -2120,7 +2102,7 @@ async def _ask_approval(
 
 async def require_approval(
     reason: str, detail: str, *, restrict_noninteractive: bool = True, immutable_tool: str = "",
-    receipt: ApprovalReceipt | None = None, force_prompt: bool = False, private_detail: bool = False,
+    receipt: ApprovalReceipt | None = None, force_prompt: bool = False,
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
@@ -2131,7 +2113,6 @@ async def require_approval(
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
                           operation_key=operation_key, receipt=receipt, force_prompt=force_prompt,
-                          private_detail=private_detail,
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 

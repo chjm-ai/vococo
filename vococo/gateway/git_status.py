@@ -270,41 +270,18 @@ def _aggregate_repositories(repositories: list[dict], name: str) -> dict:
             "remote_pending": sum(known), "remote_unknown": len(ready) - len(known), **totals}
 
 
-async def _isolated_repository_status(key: str, is_current) -> dict:
-    from ..core import isolated_git_status
-    from ..memory import session_store
-
-    if not session_store.get_worktree(key):
-        return {"is_project": False}
-    base = {"is_project": True, "isolated_git": True}
-    try:
-        if not isolated_git_status.allowed(key):
-            return {**base, "state": "unavailable"}
-        dirty, files = await isolated_git_status.tracked_files(key, is_current=is_current)
-    except (OSError, ValueError, TimeoutError):
-        return {**base, "state": "unavailable"}
-    return {**base, "state": "ready", "dirty": dirty, "files": files}
-
-
 async def session_repository_status(session_key: str) -> dict:
-    """标题栏只汇总当前会话已准备的 Git 副本。"""
+    """标题栏只汇总任务模式已准备的 Git 副本。"""
     from ..memory import chats, session_store
 
-    engine = session_store.get_chat_engine(session_key)
-    if (chats.mode(session_key, probe_legacy_git=False) if engine == "free" else chats.mode(session_key)) == "chat":
+    if session_store.get_chat_engine(session_key) != "sdk" or chats.mode(session_key) == "chat":
         return {"is_project": False}
     segment = session_store.engine_context(session_key).get("segment")
 
     def is_current():
-        return (session_store.get_chat_engine(session_key) == engine
+        return (session_store.get_chat_engine(session_key) == "sdk"
                 and session_store.engine_context(session_key).get("segment") == segment)
 
-    if engine == "free":
-        def free_is_current():
-            return is_current() and chats.mode(session_key, probe_legacy_git=False) != "chat"
-
-        result = await _isolated_repository_status(session_key, free_is_current)
-        return result if free_is_current() else {"is_project": False}
     token = _status_current.set(is_current)
     try:
         result = await _sdk_repository_status(session_key)
