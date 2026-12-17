@@ -30,7 +30,7 @@ class GatewayRunner:
         self._tg: anyio.abc.TaskGroup | None = None  # nursery,用于并发派发
         self._cancel_scopes: dict[str, anyio.CancelScope] = {}  # 每会话当前轮 CancelScope
         self._turn_finished: dict[str, anyio.Event] = {}  # 当前轮收尾信号,删除会话时等待它退出
-        self._restart_reviews = anyio.CapacityLimiter(2)
+        self._restart_resends = anyio.CapacityLimiter(2)
 
     async def push(self, platform: str, chat_id, text: str) -> None:
         adapter = self.adapters.get(platform)
@@ -68,6 +68,7 @@ class GatewayRunner:
             stopped_children = dispatch.cancel_session(session_key)
         scope = self._cancel_scopes.get(session_key)
         if scope is not None:
+            session_store.mark_outbox_cancelled(session_key)
             scope.cancel()
             return True
         return stopped_children
@@ -84,6 +85,7 @@ class GatewayRunner:
         lock = self._lock_for(session_key)
         was_running = scope is not None or lock.locked()
         if scope is not None:
+            session_store.mark_outbox_cancelled(session_key)
             scope.cancel()
         with anyio.move_on_after(timeout) as timeout_scope:
             async with lock:
@@ -96,8 +98,8 @@ class GatewayRunner:
 
     async def _dispatch(self, adapter: Adapter, inc: Incoming) -> None:
         if inc.restart_retry:
-            # 等名额时不占会话锁，但保留待派发计数，避免后台队列先于核对投递。
-            async with self._restart_reviews:
+            # 等名额时不占会话锁，但保留待派发计数，避免后续消息超车。
+            async with self._restart_resends:
                 await self._dispatch_ready(adapter, inc)
         else:
             await self._dispatch_ready(adapter, inc)
@@ -322,29 +324,20 @@ class GatewayRunner:
             model = model or config.MODEL
             session_store.set_chosen_model(key, model)
             self.models[key] = model
-        request_text = inc.text
-        restart_retry_of = None
         if inc.retry_turn is not None:
             from ..core import task_runner
 
             turn_id, expected_model, segment = inc.retry_turn
-            if inc.restart_retry:
-                restart_retry_of = turn_id
-                request_text = session_store.restart_text(key, turn_id, model)
-                valid_text = bool(request_text) and not core.is_command(request_text)
-            else:
-                valid_text = session_store.retry_text(key, turn_id, model) == request_text
             context = session_store.engine_context(key)
             if (model != expected_model or context.get("segment") != segment
-                    or turn_id <= context.get("cutoff", 0) or not valid_text
-                    or clarify.has_pending(key) or task_runner.session_busy(key)
-                    or (inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None
-                                               or session_store.get_chat_engine(key) != "sdk"))):
-                if inc.restart_retry:
-                    session_store.discard_restart_retry(key, turn_id)
-                    return
+                    or turn_id <= context.get("cutoff", 0)
+                    or session_store.retry_text(key, turn_id, model) != inc.text
+                    or clarify.has_pending(key) or task_runner.session_busy(key)):
                 await adapter.send(inc.chat_id, "重新生成未执行：原轮、模型或会话状态已变化。原记录保留。")
                 return
+        if inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None
+                                  or session_store.get_chat_engine(key) != "sdk" or core.is_command(inc.text)):
+            return "当前会话不是普通网页任务，未重发。"
         compact_flag = False  # /compact 命令:不短路,走下方 converse 的压缩轮
         if core.is_command(inc.text):
             outcome = core.handle_command(inc.text, key, model)
@@ -406,7 +399,8 @@ class GatewayRunner:
                 return False
 
             outbox_hooks = {"before_turn": before_turn,
-                            "on_turn_started": lambda turn_id: adapter.start_outbox(inc, turn_id)}
+                            "on_turn_started": lambda turn_id: adapter.start_outbox(inc, turn_id),
+                            "outbox_id": delivery.id, "resend_of": delivery.recovery_of}
         # 设置本轮路由上下文(供 ask_user 工具反问时找到该发给谁),随 contextvar 传入工具
         token = clarify.set_current(key, adapter, inc.chat_id, publish_key=inc.publish_key)
         clarify.mark_active(key)  # 全局登记"我在跑了",供 restart_self 等查"还有谁没结束"
@@ -420,7 +414,7 @@ class GatewayRunner:
                 try:
                     with anyio.fail_after(config.AGENT_TURN_TIMEOUT):  # 单轮硬超时(含等 clarify)
                         reply = await core.converse(
-                            key, request_text, model, adapter.make_sink(inc.chat_id),
+                            key, inc.text, model, adapter.make_sink(inc.chat_id),
                             images=inc.images, audios=inc.audios, files=inc.files,
                             videos=inc.videos,
                             store_user=inc.store_text, cwd_override=cwd_override,
@@ -428,7 +422,7 @@ class GatewayRunner:
                             compact=compact_flag, source_access=inc.source_access,
                             allow_agy_trial=allow_agy_trial,
                             codex_session_refs=inc.codex_session_refs, allow_interrupt=not (inc.retry_turn or inc.outbox),
-                            manual_web=inc.manual_web, restart_retry_of=restart_retry_of, **outbox_hooks,
+                            manual_web=inc.manual_web, **outbox_hooks,
                         )
                 except TimeoutError:
                     return "目标执行超时，请先核对已有结果，不要直接重发。"
@@ -463,19 +457,8 @@ class GatewayRunner:
 
     def _recover_interrupted_turns(self) -> None:
         interrupted = session_store.recover_interrupted_turns()
-        queue_retry = getattr(self.adapters.get("web"), "queue_restart_retry", None)
-        queued = 0
-        if queue_retry is not None:
-            for key, turn_id in session_store.pending_restart_retries():
-                try:
-                    if queue_retry(key, turn_id):
-                        queued += 1
-                    else:
-                        session_store.discard_restart_retry(key, turn_id)
-                except Exception as exc:
-                    print(f"[gateway] 中断轮次 {turn_id} 未能入队，保留原记录: {exc}", flush=True)
-        if interrupted or queued:
-            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复，自动核对入队 {queued} 条", flush=True)
+        if interrupted:
+            print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复", flush=True)
 
     async def _resume_after_restart(self) -> None:
         """向发起自我重启的会话发送明确保存的验证计划。"""

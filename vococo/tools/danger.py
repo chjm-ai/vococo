@@ -1791,7 +1791,8 @@ def _lark_policy_source_allowed(key: str, *sources: dict) -> bool:
                 and not any(_is_group_session(session) for session in [key, *(s.get("session") or "" for s in sources)]))
 
 
-async def _approve_continuation(reason: str, detail: str, tool: str, operation_key, done) -> bool:
+async def _approve_continuation(reason: str, detail: str, tool: str, operation_key, done,
+                                *, heading: str = "跨会话续接需要单次批准") -> bool:
     from ..gateway import clarify
     from ..gateway.core import Choice
 
@@ -1799,7 +1800,7 @@ async def _approve_continuation(reason: str, detail: str, tool: str, operation_k
     if not ctx or ctx.turn_id is None or _is_group_session(ctx.session_key):
         return done("scoped_no_approval", False)
     choices = [_OPT_ONCE, _OPT_DENY]
-    prompt = f"⚠️ 跨会话续接需要单次批准:{reason}\n{detail}"
+    prompt = f"⚠️ {heading}:{reason}\n{detail}"
     notice = _notice(prompt, reason, detail, tool, None, operation_key)
     p = clarify.register(ctx.session_key, choices, notice=notice)
     try:
@@ -1848,8 +1849,13 @@ async def _approve(
         if key and session_store.get_chat_engine(key) == "free":
             return done("chat_tool_approval_unavailable", False)
         scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
+        resent = session_store.active_outbox_resend(key)
     except Exception:
         return done("remote_check_error", False)
+    if resent:
+        # 不消费旧轮迟到的单次许可/会话批量许可；只能批准这次真实的工具请求。
+        return await _approve_continuation(reason, detail, tool, operation_key, done,
+                                           heading="重启重发需要单次确认")
     if not scoped:
         source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
         if source_decision is not None:

@@ -22,6 +22,7 @@ class OutboxDelivery:
     segment: str | None
     turn_id: int = 0
     error: str = ""
+    recovery_of: int | None = None
 
 
 @dataclass
@@ -47,7 +48,10 @@ class Incoming:
     manual_web: bool = False  # 已认证的网页文本来源（含对该原文的受控重试）
     chat_engine_route: tuple[str, str | None] | None = None  # 服务端记录入队时的引擎和交接段
     outbox: OutboxDelivery | None = None  # 仅服务端待发送队列设置
-    restart_retry: bool = False  # 仅网关启动时设置：核对旧轮，而不是重新执行原消息
+
+    @property
+    def restart_retry(self) -> bool:
+        return self.outbox is not None and self.outbox.recovery_of is not None
 
     @property
     def session_key(self) -> str:

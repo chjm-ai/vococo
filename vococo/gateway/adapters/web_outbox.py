@@ -58,6 +58,11 @@ class WebOutbox:
                         transcript TEXT NOT NULL, data BLOB NOT NULL
                     );
                 """)
+                columns = {row[1] for row in db.execute("PRAGMA table_info(outbox)")}
+                if "recovery_of" not in columns:
+                    db.execute("ALTER TABLE outbox ADD COLUMN recovery_of INTEGER")
+                if "linked_claim" not in columns:
+                    db.execute("ALTER TABLE outbox ADD COLUMN linked_claim INTEGER NOT NULL DEFAULT 0")
                 self._initialized = True
             yield db
 
@@ -97,32 +102,39 @@ class WebOutbox:
 
     def items(self, key: str) -> list[dict]:
         with self._db() as db:
-            rows = db.execute("""SELECT request_id AS id, text, names, status, error, retryable FROM outbox
+            rows = db.execute("""SELECT request_id AS id, text, names,
+                CASE WHEN status='failed' AND recovery_of IS NOT NULL THEN 'waiting' ELSE status END AS status,
+                CASE WHEN recovery_of IS NOT NULL THEN '' ELSE error END AS error, retryable FROM outbox
                 WHERE session_key=? AND status IN ('waiting','failed','claimed') ORDER BY priority DESC, id""", (key,)).fetchall()
         return [{**dict(row), "names": json.loads(row["names"])} for row in rows]
 
     def ready_keys(self) -> list[str]:
         with self._db() as db:
-            return [row[0] for row in db.execute("SELECT DISTINCT session_key FROM outbox WHERE status='waiting'")]
+            return [row[0] for row in db.execute("SELECT DISTINCT session_key FROM outbox "
+                                                "WHERE status='waiting' OR (status='failed' AND recovery_of IS NOT NULL)")]
 
     def has_waiting(self, key: str) -> bool:
         with self._db() as db:
-            return db.execute("SELECT 1 FROM outbox WHERE session_key=? AND status IN ('waiting','claimed','running') LIMIT 1",
+            return db.execute("SELECT 1 FROM outbox WHERE session_key=? AND "
+                              "(status IN ('waiting','claimed','running') OR "
+                              "(status='failed' AND recovery_of IS NOT NULL)) LIMIT 1",
                               (key,)).fetchone() is not None
 
     def head(self, key: str) -> sqlite3.Row | None:
         # 已封存的不明结果或退役消息不阻塞新消息，但仍作为旧记录保留。
         with self._db() as db:
-            row = db.execute("""SELECT id, request_id, conv, text, route, status FROM outbox
+            row = db.execute("""SELECT id, request_id, conv, text, route, names, status, recovery_of FROM outbox
                 WHERE session_key=? AND status!='closed'
-                    AND NOT (status='failed' AND retryable=0 AND error IN (?,?))
-                ORDER BY priority DESC, id LIMIT 1""", (key, _RESTART_UNCERTAIN, _RETIRED_CHAT_ENGINE)).fetchone()
-        return row if row and row["status"] == "waiting" else None
+                    AND NOT (status='failed' AND retryable=0 AND recovery_of IS NULL AND error IN (?,?))
+                ORDER BY priority DESC, (status='failed' AND recovery_of IS NOT NULL) DESC, id LIMIT 1""",
+                (key, _RESTART_UNCERTAIN, _RETIRED_CHAT_ENGINE)).fetchone()
+        return row if row and (row["status"] == "waiting"
+                               or row["status"] == "failed" and row["recovery_of"] is not None) else None
 
     def retire_chat_engine(self, key: str) -> None:
         with self._db() as db:
-            db.execute("""UPDATE outbox SET status='failed', error=?, retryable=0
-                WHERE session_key=? AND status IN ('waiting','failed') AND error!=?""",
+            db.execute("""UPDATE outbox SET status='failed', error=?, retryable=0,recovery_of=NULL
+                WHERE session_key=? AND status IN ('waiting','failed') AND (error!=? OR recovery_of IS NOT NULL)""",
                        (_RETIRED_CHAT_ENGINE, key, _RESTART_UNCERTAIN))
 
     def attachments(self, item_id: int) -> dict:
@@ -139,9 +151,11 @@ class WebOutbox:
                 found[kind].append(_ATTACHMENTS[kind](**params))
         return found
 
-    def claim(self, item_id: int) -> bool:
+    def claim(self, item_id: int, *, linked: bool = False) -> bool:
         with self._db() as db:
-            return bool(db.execute("UPDATE outbox SET status='claimed' WHERE id=? AND status='waiting'", (item_id,)).rowcount)
+            return bool(db.execute("UPDATE outbox SET status='claimed',linked_claim=? WHERE id=? AND "
+                                   "(status='waiting' OR (status='failed' AND recovery_of IS NOT NULL))",
+                                   (int(linked), item_id)).rowcount)
 
     def mark_started(self, item_id: int) -> None:
         with self._db() as db:
@@ -149,20 +163,40 @@ class WebOutbox:
 
     def fail(self, item_id: int, error: str, *, retryable: bool = False) -> None:
         with self._db() as db:
-            db.execute("UPDATE outbox SET status='failed', error=?, retryable=? WHERE id=? AND status='claimed'",
-                       (error, retryable, item_id))
+            db.execute("""UPDATE outbox SET status='failed',
+                error=CASE WHEN recovery_of IS NOT NULL THEN ? ELSE ? END,
+                retryable=CASE WHEN recovery_of IS NOT NULL THEN 0 ELSE ? END,recovery_of=NULL,linked_claim=0
+                WHERE id=? AND status='claimed'""", (_RESTART_UNCERTAIN, error, retryable, item_id))
 
-    def recover(self) -> None:
-        # 崩溃时无法判定已领取的消息是否进了模型，宁可提示核对，也不自动重复执行。
+    def recover(self) -> int:
+        """网关收尾中断轮之后执行；根据聊天库已登记的原轮而不是队列状态猜测。"""
+        from ...memory import session_store
+
+        scheduled = 0
         with self._db() as db:
             self._prune(db)
-            db.execute("UPDATE outbox SET status='failed', error=?, retryable=0 WHERE status IN ('claimed','running')",
-                       (_RESTART_UNCERTAIN,))
+            rows = db.execute("SELECT id,session_key,status,linked_claim,recovery_of FROM outbox "
+                              "WHERE status IN ('claimed','running')").fetchall()
+            for item_id, key, status, linked_claim, previous_recovery in rows:
+                state, original = session_store.outbox_restart_state(key, item_id)
+                if linked_claim and status == "claimed" and original is None and previous_recovery is None:
+                    # 新版直到轮次关联入库才调用模型；尚无轮次意味着这次未发送。
+                    db.execute("UPDATE outbox SET status='waiting',linked_claim=0 WHERE id=?", (item_id,))
+                    continue
+                if state == "finished":
+                    self._close(db, item_id)
+                    continue
+                # 用旧版可识别的失败状态留存，回滚到旧代码不会意外重发。
+                recovery_of = original if state == "interrupted" else None
+                db.execute("UPDATE outbox SET status='failed',error=?,retryable=0,recovery_of=?,linked_claim=0 WHERE id=?",
+                           (_RESTART_UNCERTAIN, recovery_of, item_id))
+                scheduled += int(recovery_of is not None)
+        return scheduled
 
     def _close(self, db: sqlite3.Connection, item_id: int) -> None:
         db.execute("DELETE FROM outbox_attachments WHERE message_id=?", (item_id,))
         db.execute("""UPDATE outbox SET status='closed', text='', route='', names='', error='',
-                   size=0, retryable=0, updated=? WHERE id=?""", (time.time(), item_id))
+                   size=0, retryable=0, recovery_of=NULL, linked_claim=0, updated=? WHERE id=?""", (time.time(), item_id))
 
     def finish(self, item_id: int) -> None:
         with self._db() as db:
@@ -170,7 +204,7 @@ class WebOutbox:
 
     def action(self, key: str, request_id: str, action: str) -> bool:
         with self._db() as db:
-            row = db.execute("SELECT id,status,retryable FROM outbox WHERE session_key=? AND request_id=?",
+            row = db.execute("SELECT id,status,retryable,recovery_of FROM outbox WHERE session_key=? AND request_id=?",
                              (key, request_id)).fetchone()
             if not row or row["status"] not in {"waiting", "failed"}:
                 return False
@@ -179,7 +213,7 @@ class WebOutbox:
                 return True
             if action == "retry" and row["status"] == "failed" and row["retryable"]:
                 return bool(db.execute("UPDATE outbox SET status='waiting',error='',retryable=0 WHERE id=?", (row["id"],)).rowcount)
-            if action == "now" and row["status"] == "waiting":
+            if action == "now" and (row["status"] == "waiting" or row["recovery_of"] is not None):
                 db.execute("UPDATE outbox SET priority=0 WHERE session_key=? AND priority!=0", (key,))
                 db.execute("UPDATE outbox SET priority=1 WHERE id=?", (row["id"],))
                 return True

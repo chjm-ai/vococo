@@ -196,6 +196,13 @@ def conn() -> sqlite3.Connection:
         for col in ("restart_route", "restart_receipts"):
             if col not in turn_cols:
                 _DB.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
+        if "outbox_id" not in turn_cols:
+            _DB.execute("ALTER TABLE turns ADD COLUMN outbox_id INTEGER")
+        for col in ("outbox_attempt", "outbox_cancelled"):
+            if col not in turn_cols:
+                _DB.execute(f"ALTER TABLE turns ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+        _DB.execute("CREATE UNIQUE INDEX IF NOT EXISTS turns_outbox_attempt "
+                    "ON turns(session_key,outbox_id,outbox_attempt) WHERE outbox_id IS NOT NULL")
         if "conversation_mode" not in {r[1] for r in _DB.execute("PRAGMA table_info(session_meta)")}:
             _DB.execute("ALTER TABLE session_meta ADD COLUMN conversation_mode TEXT DEFAULT 'task'")
             _DB.execute("UPDATE session_meta SET conversation_mode='chat' WHERE session_key IN ('main','web:main','voice-chat:main')")
