@@ -1103,6 +1103,7 @@ def _known_secret_values() -> list[str]:
         config.DASHSCOPE_API_KEY,
         config.VAPID_PRIVATE_KEY,
         config.WEB_AUTH_TOKEN,
+        config.BRAVE_SEARCH_KEY,
     ]
     try:
         from ..gateway import settings_store

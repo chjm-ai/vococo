@@ -199,6 +199,8 @@ WEB_HOST: str = os.environ.get("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
 WEB_PORT: int = int(os.environ.get("WEB_PORT", "8848"))
 # 访问口令:非空则每次数据请求都要带上(浏览器首次输入后记住)。留空=不校验(仅本机调试用)。
 WEB_AUTH_TOKEN: str = os.environ.get("WEB_AUTH_TOKEN", "").strip()
+# 只供宿主搜索适配器使用，不交给模型或其他引擎子进程。
+BRAVE_SEARCH_KEY: str = os.environ.pop("VOCOCO_BRAVE_SEARCH_KEY", "").strip()
 # 是否允许从 Web 设置页注册「本地 stdio MCP」(command+args 会被当子进程拉起 = 远程 RCE 的
 # 第二条路)。默认 fail-closed 关闭;真要用就显式设 WEB_ALLOW_STDIO_MCP=1。sse/http 型不受限。
 WEB_ALLOW_STDIO_MCP: bool = _parse_bool(os.environ.get("WEB_ALLOW_STDIO_MCP", ""), False)
