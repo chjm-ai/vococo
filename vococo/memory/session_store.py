@@ -799,18 +799,73 @@ _RESTART_PENDING = 4
 
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
                replay_excluded: bool = False, retry_model: str | None = None,
-               restart_route: str | None = None, free_file_replay: str | None = None) -> int:
-    """入库并返回轮次 ID。重启核对资格和手动重发资格分开保存。"""
+               restart_route: str | None = None, free_file_replay: str | None = None,
+               outbox_id: int | None = None, resend_of: int | None = None) -> int:
+    """先原子登记来源和尝试次数，再允许这一轮进入模型。"""
     c = _conn()
     with c:
+        if resend_of is not None and (
+            outbox_id is None or not restart_route
+            or outbox_restart_state(session_key, outbox_id) != ("interrupted", resend_of)
+            or not _outbox_retry_matches(c, session_key, resend_of, user_text, restart_route)
+        ):
+            return 0
         cur = c.execute(
-            "INSERT INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
-            "replay_excluded,retry_model,restart_route,restart_recovery,free_file_replay) VALUES (?,?,?,'',?,1,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
+            "replay_excluded,retry_model,restart_route,free_file_replay,outbox_id,outbox_attempt) "
+            "VALUES (?,?,?,'',?,1,?,?,?,?,?,?)",
             (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
-             int(replay_excluded), retry_model, restart_route, _RESTART_ARMED if restart_route else 0,
-             free_file_replay),
+             int(replay_excluded), retry_model, restart_route, free_file_replay, outbox_id,
+             int(resend_of is not None)),
         )
-    return cur.lastrowid  # type: ignore[return-value]
+    return int(cur.lastrowid) if cur.rowcount == 1 else 0
+
+
+def outbox_restart_state(session_key: str, outbox_id: int) -> tuple[str, int | None]:
+    row = _conn().execute(
+        "SELECT id,in_progress,events,outbox_attempt,restart_route,outbox_cancelled FROM turns WHERE session_key=? "
+        "AND outbox_id=? ORDER BY outbox_attempt DESC LIMIT 1", (session_key, outbox_id),
+    ).fetchone()
+    if not row:
+        return "unknown", None
+    turn_id, in_progress, events, attempt, route, cancelled = row
+    if in_progress:
+        return "unknown", turn_id
+    if cancelled or not any(isinstance(item, dict) and item.get("type") == "interrupted" for item in _loads_list(events)):
+        return "finished", turn_id  # 已完成、正常报错或用户取消，均不可再投递。
+    if attempt or not route or latest_user_turn_id(session_key) != turn_id:
+        return "unknown", turn_id
+    return "interrupted", turn_id
+
+
+def mark_outbox_cancelled(session_key: str) -> None:
+    c = _conn()
+    with c:
+        c.execute("UPDATE turns SET outbox_cancelled=1 WHERE session_key=? AND in_progress=1 AND outbox_id IS NOT NULL",
+                  (session_key,))
+
+
+def active_outbox_resend(session_key: str) -> bool:
+    return bool(session_key and _conn().execute(
+        "SELECT 1 FROM turns WHERE session_key=? AND in_progress=1 AND outbox_attempt=1", (session_key,),
+    ).fetchone())
+
+
+def release_unstarted_outbox(session_key: str, turn_id: int) -> None:
+    c = _conn()
+    with c:
+        c.execute("UPDATE turns SET outbox_id=NULL WHERE session_key=? AND id=? AND in_progress=1 AND outbox_attempt=0",
+                  (session_key, turn_id))
+
+
+def _outbox_retry_matches(c, session_key: str, turn_id: int, text: str, route: str) -> bool:
+    cutoff = engine_context(session_key).get("cutoff", 0)
+    return turn_id > cutoff and c.execute(
+        "SELECT 1 FROM turns WHERE session_key=? AND id=? AND user_text=? AND restart_route=? "
+        "AND source_access IS NULL AND replay_excluded=0 AND NOT EXISTS "
+        "(SELECT 1 FROM session_meta WHERE session_key=? AND archived=1)",
+        (session_key, turn_id, text, route, session_key),
+    ).fetchone() is not None
 
 
 def start_restart_review(session_key: str, turn_id: int, text: str, model: str, route: str) -> tuple[int, float] | None:
@@ -1048,10 +1103,10 @@ def recover_interrupted_turns() -> list[dict]:
     c = _conn()
     with c:
         unknown = free_operations.recover(c)
-        # 旧版已排队的请求没有可验证的供应商指纹；也不留给回滚后的旧代码自动重发。
-        c.execute("UPDATE turns SET restart_recovery=? WHERE restart_recovery=1", (_RESTART_RETRIED,))
+        # 不再运行旧版纯文本重发或只读核对；恢复仅由带原件的发送队列认领。
+        c.execute("UPDATE turns SET restart_recovery=? WHERE restart_recovery IN (1,3,4)", (_RESTART_RETRIED,))
         rows = c.execute(
-            "SELECT id, session_key, user_text, events FROM turns WHERE in_progress=1"
+            "SELECT id,session_key,user_text,events,outbox_cancelled FROM turns WHERE in_progress=1"
         ).fetchall()
         def interrupted_text(turn_id, key):
             message = "⚠️ 服务重启导致本轮回复中断。"
@@ -1063,7 +1118,8 @@ def recover_interrupted_turns() -> list[dict]:
             "UPDATE turns SET assistant_text=?, events=?, failed=1, ts=?, in_progress=0, "
             "draft_text=CASE WHEN restart_recovery=? THEN draft_text ELSE '' END, "
             "restart_recovery=CASE WHEN restart_recovery=? THEN ? ELSE ? END WHERE id=?",
-            [(interrupted_text(row[0], row[1]), _interrupted_events(row[3]), time.time(),
+            [("(上一条回复已被取消)" if row[4] else interrupted_text(row[0], row[1]),
+              row[3] if row[4] else _interrupted_events(row[3]), time.time(),
               _RESTART_ARMED, _RESTART_ARMED, _RESTART_PENDING, _RESTART_RETRIED, row[0]) for row in rows],
         )
     return [

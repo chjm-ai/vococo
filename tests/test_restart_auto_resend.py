@@ -1,19 +1,31 @@
-"""重启后受控重发网页原消息，保留中断历史。"""
+"""强制退出与重启后，在原会话按原样重发持久队列消息。"""
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import os
+import subprocess
+import sys
 from contextlib import aclosing
+from pathlib import Path
 
 import pytest
 
 from vococo import config
-from vococo.core import tasks
 from vococo.gateway import core as gateway_core
 from vococo.gateway.adapters.base import Incoming
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
-from vococo.memory import agents, notices, session_store
+from vococo.memory import session_store
 from vococo.tools import selfops
+
+_MODEL = "test-model"
+_TEXT = "根据图片和随附文件读出校验字"
+_FILE = b"answer=BLUE-42"
+_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1kAAAAASUVORK5CYII="
+_ROUTE = {"model": _MODEL, "segment": None, "marker": "", "codex_refs": []}
+_CUT = 73
 
 
 @pytest.fixture
@@ -21,254 +33,254 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture
+def resume_env(isolated, monkeypatch):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    monkeypatch.setattr(selfops, "RESUME_PATH", isolated / "resume_task.json")
+
+
 class StubAdapter:
     platform = "web"
 
-    def __init__(self):
-        self.sent: list[tuple] = []
-
     async def send(self, chat_id, text):
-        self.sent.append((chat_id, text))
+        pytest.fail(text)
 
     def make_sink(self, chat_id):
         return object()
 
 
-@pytest.fixture
-def resume_env(isolated, monkeypatch):
-    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
-    monkeypatch.setattr(selfops, "RESUME_PATH", isolated / "resume_task.json")
-    yield
-
-
 @pytest.mark.anyio
-async def test_interrupted_session_history_survives_self_restart(resume_env, monkeypatch):
+async def test_explicit_restart_verification_is_separate(resume_env, monkeypatch):
     calls = []
 
-    async def fake_converse(key, text, model, sink, **kw):
+    async def fake_converse(key, text, model, sink, **kwargs):
         calls.append((key, text))
 
-    monkeypatch.setattr(gateway_core, "converse", fake_converse)
-
-    initiator_key = config.resolve_session_key("web", "initiator")
-    other_key = config.resolve_session_key("web", "other")
-
-    # 发起重启的会话:本轮已经完整落库(finish_turn),不算中断
-    it = session_store.start_turn(initiator_key, "改代码并重启")
-    session_store.finish_turn(it, "已改完,准备重启")
-
-    # 被连坐打断的另一个会话:进程退出时正卡在这轮
-    session_store.start_turn(other_key, "帮我查一下天气")
-
-    recovered = session_store.recover_interrupted_turns()
-    assert len(recovered) == 1
-    assert recovered[0]["session_key"] == other_key
-
-    task_data = {
-        "platform": "web",
-        "chat_id": "initiator",
-        "session_key": initiator_key,
-        "reason": "test",
-        "verify_plan": "确认没崩",
-        "rollback_commit": "deadbeef",
-    }
-    selfops.RESUME_PATH.write_text(json.dumps(task_data), encoding="utf-8")
-
-    adapter = StubAdapter()
-    runner = GatewayRunner(adapters=[adapter])
-
     async def fast_sleep(_):
-        return None
+        pass
 
+    monkeypatch.setattr(gateway_core, "converse", fake_converse)
     monkeypatch.setattr("vococo.gateway.run.anyio.sleep", fast_sleep)
+    initiator = config.resolve_session_key("web", "initiator")
+    other = config.resolve_session_key("web", "other")
+    turn = session_store.start_turn(other, "被打断的消息")
+    runner = GatewayRunner([StubAdapter()])
+    runner._recover_interrupted_turns()
+    selfops.RESUME_PATH.write_text(json.dumps({
+        "platform": "web", "chat_id": "initiator", "session_key": initiator,
+        "reason": "test", "verify_plan": "确认没崩", "rollback_commit": "deadbeef",
+    }), encoding="utf-8")
     await runner._resume_after_restart()
-
-    assert len(calls) == 1 and calls[0][0] == initiator_key
-    assert calls[0][1] != "改代码并重启"
-    other = session_store.load_history(other_key)
-    assert len(other) == 1 and other[0]["id"] == recovered[0]["turn_id"]
-    assert "重启" in other[0]["assistant"]
+    assert len(calls) == 1 and calls[0][0] == initiator
+    assert session_store.load_history(other)[0]["id"] == turn
 
 
-@pytest.mark.anyio
-async def test_startup_reviews_text_once_without_browser_or_restart_plan(resume_env, monkeypatch):
-    model = "test-model"
-    key = config.new_session_key()
-    session_store.bind_session(key, agent_id=agents.GENERAL_ID)
-    session_store.set_chosen_model(key, model)
-    route = gateway_core.sdk_route_fingerprint(model)
-    original = session_store.start_turn(key, "帮我查一下天气", retry_model=model, restart_route=route)
-    # 旧版只重发状态 0/1；新版登记时即不可按旧规则重发。
-    assert session_store._conn().execute("SELECT restart_recovery FROM turns WHERE id=?", (original,)).fetchone()[0] not in (0, 1)
+def _run_process(directory, phase):
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    result = subprocess.run([sys.executable, __file__, str(directory), phase], cwd=root,
+                            env=env, capture_output=True, text=True, timeout=20)
+    expected = _CUT if phase in ("first", "interrupt", "terminal", "cancel") else 0
+    assert result.returncode == expected, result.stdout + result.stderr
 
-    async def interrupted_again(key, text, model, sink, **kw):
-        assert not kw["manual_web"] and kw["restart_retry_of"] == original and not kw["allow_interrupt"]
-        assert session_store.start_restart_review(key, original, text, model, route)
 
-    def close_asks(_key):
-        pytest.fail("自动重发不应关闭原来的待答提问")
+@pytest.mark.parametrize("second", ["complete", "interrupt"])
+def test_real_process_loss_resends_original_text_and_attachments_once(resume_env, isolated, second):
+    _run_process(isolated, "first")
+    _run_process(isolated, second)
+    _run_process(isolated, "verify")
+    calls = [json.loads(line) for line in (isolated / "model.jsonl").read_text().splitlines()]
+    assert len(calls) == 2 and calls[0]["text"] == calls[1]["text"] == _TEXT
+    assert calls[0]["image"] == calls[1]["image"] == _IMAGE
+    assert calls[0]["file"] == calls[1]["file"] == _FILE.decode()
+    assert not calls[0]["recovery"] and "不要重复提交" in calls[1]["recovery"]
+    history = session_store.load_history(config.resolve_session_key("web", "main"))
+    assert len(history) == 2 and history[0]["events"][-1]["type"] == "interrupted"
+    assert (history[-1]["assistant"] == "文件校验字：BLUE-42") == (second == "complete")
 
-    monkeypatch.setattr(notices, "close_asks_for_session", close_asks)
-    monkeypatch.setattr(gateway_core, "converse", interrupted_again)
-    first_adapter = WebAdapter()
-    GatewayRunner(adapters=[first_adapter])._recover_interrupted_turns()
-    assert first_adapter.has_queued(key)
 
-    # 再次启动时旧进程内存队列已消失，但尚未执行的重发请求仍在。
+@pytest.mark.parametrize("phase,answer", [("terminal", "模型先给终态"), ("cancel", "(上一条回复已被取消)")])
+def test_forced_exit_does_not_resend_terminal_result_or_confirmed_cancel(resume_env, isolated, phase, answer):
+    _run_process(isolated, phase)
+    _run_process(isolated, "verify")
+    assert len((isolated / "model.jsonl").read_text().splitlines()) == 1
+    original, = session_store.load_history(config.resolve_session_key("web", "main"))
+    assert original["assistant"] == answer and not original["pending"]
+
+
+def _worker_config(directory: Path) -> None:
+    config.DATA_DIR = directory / "data"
+    config.AGENT_WORKSPACES_DIR = directory / "workspaces"
+    config.AI_BRAIN_DIR = directory / "brain"
+    config.WEB_AUTH_TOKEN = ""
+    for attr in ("IMAGES_DIR", "AUDIO_DIR", "FILES_DIR", "VIDEOS_DIR"):
+        setattr(config, attr, config.DATA_DIR / getattr(config, attr).name)
+
+
+async def _worker(directory: Path, phase: str) -> None:
+    _worker_config(directory)
     adapter = WebAdapter()
-    runner = GatewayRunner(adapters=[adapter])
-    runner._recover_interrupted_turns()
-    assert adapter.has_queued(key)
-    assert not selfops.RESUME_PATH.exists()
+    runner = GatewayRunner([adapter])
+    key = config.resolve_session_key("web", "main")
+    if phase in ("first", "terminal", "cancel"):
+        session_store.set_chosen_model(key, _MODEL)
+        message = Incoming("web", "main", _TEXT,
+                           images=[gateway_core.ImageAttachment(_IMAGE, "image/png")],
+                           files=[gateway_core.FileAttachment(_FILE, "text/plain", "input.txt")])
+        adapter._outbox.add(key, "request", "fingerprint", message, _ROUTE)
 
-    async def start_server():
-        return None
-
-    async def unexpected_message(_chat_id, text, **kwargs):
-        pytest.fail(text)
-
-    monkeypatch.setattr(adapter, "_start_server", start_server)
-    monkeypatch.setattr(adapter, "send", unexpected_message)
-    async with aclosing(adapter.receive()) as inbox:
-        await runner._dispatch(adapter, await anext(inbox))
-
-    history = session_store.load_history(key)
-    assert len(history) == 2 and history[0]["id"] == original
-    assert history[0]["events"][-1]["type"] == "interrupted"
-    GatewayRunner(adapters=[adapter])._recover_interrupted_turns()
-    assert not adapter.has_queued(key)
-    assert not history[-1]["user"] and session_store.retry_text(key, history[-1]["id"], model) is None
-
-
-@pytest.mark.anyio
-async def test_started_outbox_recovers_in_place_without_reissuing_original_message(resume_env, monkeypatch):
-    model = "test-model"
-    key = config.new_session_key()
-    session_store.bind_session(key, agent_id=agents.GENERAL_ID)
-    session_store.set_chosen_model(key, model)
-    session_store.set_sdk_session_id(key, "original-sdk", expected_model=model)
-    text = "查完后发布线上"
-    secret = 'fake"credential-for-test'
-    monkeypatch.setattr("vococo.tools.danger._known_secret_values", lambda: [secret])
-
-    class SimulatedProcessExit(BaseException):
+    async def no_listener():
         pass
 
-    async def interrupted(*args, **kwargs):
-        yield gateway_core.ToolFinished("Bash", True, "验收通过：25 项", tool_id="check")
-        yield gateway_core.ToolFinished("Read", True, "x" * 490 + secret, tool_id="secret")
-        yield gateway_core.TextDelta("待核对：是否已经发布。")
-        raise SimulatedProcessExit
+    async def fake_model(history, text, *, images, files, **kwargs):
+        assert kwargs.get("tool_guard") is None  # 重发走原模型执行，不是隔离核对请求。
+        assert base64.b64decode(images[0].data)[:8] == b"\x89PNG\r\n\x1a\n"
+        with (directory / "model.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps({"text": text, "image": images[0].data,
+                              "file": files[0].data.decode(), "recovery": kwargs.get("task_context", "")}), file=log)
+        if phase == "terminal":
+            kwargs["on_terminal"]("模型先给终态", False)
+        if phase == "cancel":
+            assert runner.cancel_turn(key)
+        if phase in ("first", "interrupt", "terminal", "cancel"):
+            # 模型已经收到原件，但 SDK 收尾并未执行；模拟正式重启的进程硬退出。
+            os._exit(_CUT)
+        yield gateway_core.Done(gateway_core.AgentReply("文件校验字：" + files[0].data.decode().split("=")[1], [], None, False))
 
-    monkeypatch.setattr(gateway_core, "stream_run", interrupted)
-    before = WebAdapter()
-    conv = config.conversation_id_for_key(key)
-    before._outbox.add(key, "request", "fingerprint", Incoming("web", conv, text),
-                       {"model": model, "segment": None, "marker": "", "codex_refs": []})
-    await before._deliver_outbox_head(key)
-    with pytest.raises(SimulatedProcessExit):
-        await GatewayRunner(adapters=[before])._dispatch(before, before._inbox.get_nowait())
-    original = session_store.latest_user_turn_id(key)
-    adapter = WebAdapter()
-    runner = GatewayRunner(adapters=[adapter])
+    adapter._start_server = no_listener
+    gateway_core.stream_turn = fake_model
     runner._recover_interrupted_turns()
-    assert adapter.has_queued(key), "已开始的持久队列纯文本轮应进入只读恢复，而非被跳过"
+    if phase == "verify":
+        assert adapter._outbox.recover() == 0
+        assert not adapter._outbox.ready_keys()
+    else:
+        async with aclosing(adapter.receive()) as inbox:
+            inc = await asyncio.wait_for(anext(inbox), 3)
+            assert inc.restart_retry == (phase in ("complete", "interrupt"))
+            await runner._dispatch(adapter, inc)
 
-    from vococo.gateway import restart_review
 
-    async def isolated_turn(history, prompt, **options):
-        assert history == [] and "验收通过：25 项" in prompt and text in prompt
-        assert "待核对：是否已经发布" in prompt
-        assert secret[:10] not in prompt and "可能含凭据" in prompt
-        assert options["expected_route"] == gateway_core.sdk_route_fingerprint(model)
-        assert options["max_turns"] == 1 and set(options["disallowed_tools"]) == {"WebSearch", "WebFetch"}
-        assert not options.get("resume") and not options.get("extra_mcp_servers")
-        for name in ("Bash", "Write", "WebFetch", "mcp__vococo__publish_website"):
-            result = await options["tool_guard"]({"tool_name": name}, None, None)
-            assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        yield gateway_core.Done(gateway_core.AgentReply("25 项验收通过，发布状态未确认。", [], None, False,
-                                                        sdk_session_id="isolated-sdk"))
-
-    async def start_server():
-        pass
-
-    monkeypatch.setattr(restart_review, "stream_turn", isolated_turn)
-    monkeypatch.setattr(adapter, "_start_server", start_server)
-    async with aclosing(adapter.receive()) as inbox:
-        await runner._dispatch(adapter, await anext(inbox))
-
-    first, review = session_store.load_history(key)
-    assert first["id"] == original and first["user"] == text and not review["user"]
-    assert "发布状态未确认" in review["assistant"] and "只读" in review["assistant"]
-    assert session_store.get_sdk_session_id(key) == "original-sdk"
-    assert session_store.external_context_state(key, "original-sdk")[1][0]["id"] == review["id"]
-    assert session_store.pending_reviews("session:")[key]
-    assert not session_store.pending_restart_retries()
-    assert not session_store.retry_text(key, original, model)
-    item, = adapter._outbox.items(key)
-    assert (item["status"], item["retryable"]) == ("failed", 0)
-    assert adapter._outbox.head(key) is None
+@pytest.mark.parametrize("condition", ["completed", "canceled", "unbound", "superseded", "already_replayed"])
+def test_recovery_does_not_resend_other_messages(resume_env, condition):
+    key = config.resolve_session_key("web", "main")
+    queue = WebAdapter()._outbox
+    queue.add(key, "request", "fingerprint", Incoming("web", "main", _TEXT), _ROUTE)
+    item_id = queue.head(key)["id"]
+    assert queue.claim(item_id)
+    queue.mark_started(item_id)
+    route = gateway_core.sdk_route_fingerprint(_MODEL)
+    if condition != "unbound":
+        turn = session_store.start_turn(key, _TEXT, restart_route=route, outbox_id=item_id)
+        if condition in ("completed", "canceled"):
+            session_store.finish_turn(turn, "结束", failed=condition == "canceled")
+        elif condition == "superseded":
+            session_store.append(key, "更新的用户消息", "结果")
+        else:
+            session_store.recover_interrupted_turns()
+            assert session_store.start_turn(key, _TEXT, restart_route=route, outbox_id=item_id, resend_of=turn)
+    session_store.recover_interrupted_turns()
+    assert queue.recover() == 0 and not queue.ready_keys()
+    assert not queue.items(key) if condition in ("completed", "canceled") else queue.items(key)[0]["status"] == "failed"
 
 
 @pytest.mark.anyio
-async def test_superseded_restart_review_closes_its_own_pending_row(resume_env, monkeypatch):
-    from vococo.gateway import restart_review
+async def test_recovery_refuses_changed_provider_before_model_call(resume_env, monkeypatch):
+    key = config.resolve_session_key("web", "main")
+    session_store.set_chosen_model(key, _MODEL)
+    adapter = WebAdapter()
+    adapter._outbox.add(key, "request", "fingerprint", Incoming("web", "main", _TEXT), _ROUTE)
+    item_id = adapter._outbox.head(key)["id"]
+    assert adapter._outbox.claim(item_id)
+    session_store.start_turn(key, _TEXT, restart_route=gateway_core.sdk_route_fingerprint(_MODEL), outbox_id=item_id)
+    session_store.recover_interrupted_turns()
+    assert adapter._outbox.recover() == 1
+    monkeypatch.setattr(gateway_core.providers, "resolve", lambda model, default: (model, {
+        "ANTHROPIC_BASE_URL": "https://changed.invalid",
+    }))
+
+    async def unexpected_model(*args, **kwargs):
+        pytest.fail("换供应商后不能自动投递")
+        yield
+
+    monkeypatch.setattr(gateway_core, "stream_turn", unexpected_model)
+    await adapter._pump_outbox()
+    await GatewayRunner([adapter])._dispatch(adapter, adapter._inbox.get_nowait())
+    assert len(session_store.load_history(key)) == 1
+    assert not adapter._outbox.ready_keys()
+
+
+def test_new_claim_without_turn_returns_to_queue(resume_env):
+    key = config.resolve_session_key("web", "main")
+    queue = WebAdapter()._outbox
+    queue.add(key, "request", "fingerprint", Incoming("web", "main", _TEXT), _ROUTE)
+    assert queue.claim(queue.head(key)["id"], linked=True)
+    assert queue.recover() == 0
+    assert queue.head(key)["status"] == "waiting" and queue.head(key)["recovery_of"] is None
+
+
+@pytest.mark.anyio
+async def test_attachment_prepare_failure_keeps_bytes_and_allows_manual_retry(resume_env, monkeypatch):
+    key = config.resolve_session_key("web", "main")
+    session_store.set_chosen_model(key, _MODEL)
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    message = Incoming("web", "main", _TEXT, files=[gateway_core.FileAttachment(_FILE, "text/plain", "input.txt")])
+    adapter._outbox.add(key, "request", "fingerprint", message, _ROUTE)
+    prepare = gateway_core.prepare_turn_attachments
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("测试磁盘故障")
+
+    monkeypatch.setattr(gateway_core, "prepare_turn_attachments", disk_failure)
+    await adapter._pump_outbox()
+    incoming = adapter._inbox.get_nowait()
+    adapter._queued_sessions.clear()
+    await runner._dispatch(adapter, incoming)
+    assert adapter._outbox.attachments(incoming.outbox.id)["files"][0].data == _FILE
+    assert adapter._outbox.action(key, "request", "retry")
+
+    async def fake_model(history, text, *, files, **kwargs):
+        assert files[0].data == _FILE
+        yield gateway_core.Done(gateway_core.AgentReply("成功", [], None, False))
+
+    monkeypatch.setattr(gateway_core, "prepare_turn_attachments", prepare)
+    monkeypatch.setattr(gateway_core, "stream_turn", fake_model)
+    await adapter._pump_outbox()
+    await runner._dispatch(adapter, adapter._inbox.get_nowait())
+    assert session_store.load_history(key)[-1]["assistant"] == "成功"
+
+
+@pytest.mark.anyio
+async def test_resent_turn_does_not_take_old_approval_or_full_access(resume_env, monkeypatch):
+    from vococo.core import permissions
+    from vococo.gateway import clarify
+    from vococo.tools import danger
 
     key = config.resolve_session_key("web", "main")
-    model, text = "test-model", "核对上轮结果"
-    session_store.set_chosen_model(key, model)
-    original = session_store.start_turn(key, text, restart_route=gateway_core.sdk_route_fingerprint(model))
+    session_store.set_permission(key, "full")
+    route = gateway_core.sdk_route_fingerprint(_MODEL)
+    original = session_store.start_turn(key, _TEXT, restart_route=route, outbox_id=1)
     session_store.recover_interrupted_turns()
+    turn = session_store.start_turn(key, _TEXT, restart_route=route, outbox_id=1, resend_of=original)
+    assert turn and not permissions.is_full(key)
+    token = clarify.set_current(key, StubAdapter(), "main")
+    bound = clarify.bind_turn(key, turn, model=_MODEL)
 
-    async def result_after_new_turn(*_args):
-        session_store.append(key, "新的请求", "新的答复")
-        return "过期的核对结果"
+    async def approval(*args, heading):
+        assert heading == "重启重发需要单次确认"
+        return False
 
-    monkeypatch.setattr(restart_review, "_analyze", result_after_new_turn)
-    assert await restart_review.converse(key, original, text, model, gateway_core.Sink()) is None
-    _, review, newer = session_store.load_history(key)
-    assert not review["pending"] and "未完成" in review["assistant"]
-    assert newer["assistant"] == "新的答复"
-    assert not session_store.external_context_state(key, None)[1]
+    def must_not_consume(*args):
+        pytest.fail("重发轮不应消费旧批准")
+
+    monkeypatch.setattr(danger, "_approve_continuation", approval)
+    monkeypatch.setattr(danger, "_take_one_shot", must_not_consume)
+    try:
+        assert not await danger.require_approval(danger.PUBLISH_REASON, "测试发布")
+    finally:
+        clarify.unbind_turn(key, turn, bound)
+        clarify.reset_current(token)
 
 
-@pytest.mark.parametrize("key,text,reason", [
-    ("web:ordinary", "继续", "no_provenance"),
-    ("web:ordinary", "继续", "legacy_provenance"),
-    ("web:ordinary", "继续", "route_changed"),
-    ("web:ordinary", "继续", "source_access"),
-    ("web:ordinary", "继续", "newer"),
-    ("web:ordinary", "继续", "model_changed"),
-    ("web:ordinary", "继续", "attachment"),
-    ("web:ordinary", "继续", "archived"),
-    ("web:ordinary", "继续", "free_engine"),
-    ("web:ordinary", "/compact", "command"),
-    ("task:background", "继续", "task"),
-    ("session:background", "继续", "bound_task"),
-    ("voice-chat:example", "继续", "voice"),
-])
-def test_startup_leaves_ineligible_turn_for_manual_followup(resume_env, monkeypatch, key, text, reason):
-    session_store.set_chosen_model(key, "other-model" if reason == "model_changed" else "test-model")
-    route = None if reason in {"no_provenance", "legacy_provenance"} else gateway_core.sdk_route_fingerprint("test-model")
-    original = session_store.start_turn(
-        key, text, retry_model=None if reason == "no_provenance" else "test-model", restart_route=route,
-        source_access={"source": "server"} if reason == "source_access" else None,
-    )
-    if reason == "route_changed":
-        monkeypatch.setattr(gateway_core.providers, "resolve", lambda model, _: (model, {"ANTHROPIC_BASE_URL": "https://new.invalid"}))
-    if reason == "newer":
-        session_store.append(key, "更新的消息", "已回复")
-    if reason == "bound_task":
-        tasks.create("后台任务", text, session_key=key)
-    if reason == "attachment":
-        assert session_store.save_turn_images(original, [gateway_core.ImageAttachment("aW1hZ2U=", "image/png")])
-    if reason == "archived":
-        session_store.set_conv_archived(key, True)
-    if reason == "free_engine":
-        session_store.set_chat_engine(key, "free", "test-model")
-    adapter = WebAdapter()
-    GatewayRunner(adapters=[adapter])._recover_interrupted_turns()
-    assert not adapter.has_queued(key)
-    assert not session_store.pending_restart_retries()
-    assert session_store.load_history(key)[0]["id"] == original
-    assert session_store.load_history(key)[0]["events"][-1]["type"] == "interrupted"
+if __name__ == "__main__":
+    asyncio.run(_worker(Path(sys.argv[1]), sys.argv[2]))

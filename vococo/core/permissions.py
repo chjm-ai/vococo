@@ -91,6 +91,10 @@ def state(session_key: str, now: float | None = None) -> dict:
     out = _configured_state(session_key, now)
     if not session_key or not out["allowed"]:
         return out
+    if session_store.active_outbox_resend(session_key):
+        # 自动重发是新的执行轮；不继承完全访问或新近提高的权限。
+        out.update(mode=STANDARD, source="automatic_source")
+        return out
     access = session_store.active_source_access(session_key)
     if access and (access.get("cross_session_delivery") or access.get("mode") != FULL):
         out.update(mode=STANDARD, source="automatic_source")

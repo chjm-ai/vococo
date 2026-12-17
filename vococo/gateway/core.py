@@ -268,9 +268,10 @@ async def converse(
     codex_session_refs: frozenset[str] = frozenset(),
     allow_interrupt: bool = True,
     manual_web: bool = False,
-    restart_retry_of: int | None = None,
     before_turn: Callable[[], bool] | None = None,
     on_turn_started: Callable[[int], None] | None = None,
+    outbox_id: int | None = None,
+    resend_of: int | None = None,
 ) -> AgentReply | None:
     from ..core import task_runner, tasks
 
@@ -281,16 +282,13 @@ async def converse(
     async with session_lease(session_key), checkout_lease(cwd_override):
         if session_store.is_deleted_web_session(session_key):
             return None
-        if restart_retry_of is not None:
-            from . import restart_review
-
-            return await restart_review.converse(session_key, restart_retry_of, user_text, model or "", sink)
-        session_store.set_conv_archived(session_key, False)
+        if resend_of is None:
+            session_store.set_conv_archived(session_key, False)
         async with task_runner.foreground_execution(task_id, interrupt=interrupt):
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,
-                codex_session_refs, manual_web, before_turn, on_turn_started,
+                codex_session_refs, manual_web, before_turn, on_turn_started, outbox_id, resend_of,
             )
 
 
@@ -313,6 +311,8 @@ async def _converse(
     manual_web: bool = False,
     before_turn: Callable[[], bool] | None = None,
     on_turn_started: Callable[[int], None] | None = None,
+    outbox_id: int | None = None,
+    resend_of: int | None = None,
 ) -> AgentReply | None:
     """跑一轮:载入历史 → 流式 → 喂 sink → 落库。
 
@@ -401,16 +401,16 @@ async def _converse(
         if free_engine.contains_credentials(stored_user):
             stored_user = "[含疑似凭据的消息未发送]"
     replay_excluded = store_user is not None or compact or bool(free_refusal or free_inputs)
-    restart_model = model if manual_web and not (free_path or agy_path or codex_path or source_access
-                                                 or replay_excluded or images or audios or files or videos) else None
-    # 持久队列只新增只读核对资格，不让已领取的消息进入普通重发路径。
-    retry_model = restart_model if on_turn_started is None else None
+    regular_web = manual_web and not (free_path or agy_path or codex_path or source_access or replay_excluded)
+    retry_model = model if regular_web and not (on_turn_started or images or audios or files or videos) else None
     if before_turn is not None and not before_turn():
         return None
-    restart_route = sdk_route_fingerprint(restart_model) if restart_model else None
+    # 原始入队请求在会话库登记时即绑定实际供应商；附件仍只保留在发送队列中等待交付。
+    restart_route = sdk_route_fingerprint(model) if regular_web and model and outbox_id is not None and not task else None
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=replay_excluded, retry_model=retry_model,
-                                       restart_route=restart_route, free_file_replay=free_file_replay)
+                                       restart_route=restart_route, free_file_replay=free_file_replay,
+                                       outbox_id=outbox_id, resend_of=resend_of)
     if not turn_id:
         return None
     free_stamp = session_store.live_turn_stamp(session_key, turn_id) if free_path else None
@@ -424,8 +424,28 @@ async def _converse(
                 session_store.save_turn_files(turn_id, files)
         except (OSError, sqlite3.Error, ValueError):
             free_refusal = "附件原件保存失败，未发送给模型。"
-    # 原件未落盘或复验未通过时，不确认已领取的附件消息，让队列保留待重试内容。
-    if on_turn_started is not None and not (free_path and (files or audios or images) and free_refusal):
+    manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
+                     and not source_access and store_user is None and not compact)
+    manual_codex = codex_path and allow_agy_trial and not source_access and store_user is None and not compact
+    prompt_files = []
+    if not free_path and ((not agy_path and not codex_path) or manual_native or manual_codex):
+        try:
+            user_text, prompt_files = prepare_turn_attachments(
+                turn_id, user_text, images=images, audios=audios, files=files, videos=videos,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            if outbox_id is None:
+                raise
+            session_store.release_unstarted_outbox(session_key, turn_id)
+            reply = AgentReply("附件准备失败，未发送给模型；队列保留了原件。", [], None, True)
+            session_store.finish_turn(turn_id, reply.text, session_key=session_key, failed=True)
+            await sink.done(reply, turn_id)
+            return reply
+    # 只有附件准备完毕才确认开始；未开始的失败保留原件，也不占原投递唯一键。
+    if free_path and (files or audios or images) and free_refusal:
+        if outbox_id is not None:
+            session_store.release_unstarted_outbox(session_key, turn_id)
+    elif on_turn_started is not None:
         on_turn_started(turn_id)
     cwd_token = danger.set_cwd(cwd, project_root=root)  # 随 contextvar 传进审批闸,使「写 cwd 外文件」规则生效
     from ..core import dispatch
@@ -434,14 +454,6 @@ async def _converse(
     if dispatch.enabled() and not compact and not free_path:
         execution_id = dispatch.begin(session_key, turn_id, source_access)
     await sink.turn_saved()
-    manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
-                     and not source_access and store_user is None and not compact)
-    manual_codex = codex_path and allow_agy_trial and not source_access and store_user is None and not compact
-    prompt_files = []
-    if not free_path and ((not agy_path and not codex_path) or manual_native or manual_codex):
-        user_text, prompt_files = prepare_turn_attachments(
-            turn_id, user_text, images=images, audios=audios, files=files, videos=videos,
-        )
     shared = SharedTurn(session_key, turn_id, sink, fresh=free_path or agy_path or codex_path)
     reply: AgentReply | None = None
     timeline = shared.timeline
@@ -528,23 +540,31 @@ async def _converse(
                 async for ev in events:
                     await shared.observe(ev)
         else:
-            from . import restart_review
-
-            if task and not compact:
+            if resend_of is not None:
+                execution_options["task_context"] = (
+                    "这是服务重启后自动重发的原消息和附件，请按原任务继续工作。"
+                    "上轮可能已执行写入、发布、外发或付费；先核对已有结果，"
+                    "不能确认尚未执行时不要重复提交，请用户确认该步骤。"
+                )
+            elif task and not compact:
                 from ..core.task_runner import continuation_context
 
                 if original := continuation_context(task, session_key, user_text):
                     execution_options["task_context"] = original
-            receipts: list[dict] = []
             if restart_route:
                 execution_options["expected_route"] = restart_route
+
+                def persist_terminal(text: str, failed: bool) -> None:
+                    # 最终结果先于 SDK 查询用量、压缩等收尾落库，避免这段时间断电后误重发。
+                    safe = danger.redact_secrets(text).strip() or "(模型已结束，未返回正文)"
+                    session_store.finish_turn(turn_id, safe, events=timeline.blocks, session_key=session_key, failed=failed)
+
+                execution_options["on_terminal"] = persist_terminal
             async for ev in stream_run(
                 shared, user_text, stream_fn=stream_turn, model=model,
                 images=images, files=prompt_files, cwd=cwd,
                 is_explicit_project=is_explicit_project, compact=compact, **execution_options,
             ):
-                if restart_model and isinstance(ev, ToolFinished):
-                    restart_review.record_receipt(session_key, turn_id, receipts, ev)
                 await shared.observe(ev)
         reply = shared.reply
         if automatic and reply and reply.budget_exceeded:

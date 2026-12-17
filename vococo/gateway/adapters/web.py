@@ -1084,33 +1084,6 @@ class WebAdapter:
         self._inbox.put_nowait(incoming)
         self._queued_sessions[incoming.session_key] += 1
 
-    def queue_restart_retry(self, key: str, turn_id: int) -> bool:
-        """在 Web 监听前登记自动核对，不把原消息放回发送队列。"""
-        from ...core import tasks
-        from ...cron.scheduler import model_for_session
-
-        if not (key.startswith(("web:", "session:")) or key == config.SESSION_KEY):
-            return False
-        if (tasks.task_for_session(key) is not None or model_for_session(key) is not None
-                or session_store.get_chat_engine(key) != "sdk"):
-            return False
-        conv = _conv_id_for_key(key)
-        if (config.resolve_session_key("web", conv) != key or self.session_closing(key)
-                or self.has_queued(key, include_outbox=False)):
-            return False
-        model = _retry_model(key)
-        if not _can_regenerate(key, turn_id) or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
-            return False
-        text = session_store.restart_text(key, turn_id, model)
-        if not text or is_command(text):
-            return False
-        segment = session_store.engine_context(key).get("segment")
-        self._queue_incoming(Incoming(
-            platform="web", chat_id=conv, text="", retry_turn=(turn_id, model, segment),
-            restart_retry=True,
-        ))
-        return True
-
     def session_closing(self, session_key: str) -> bool:
         return session_key in self._closing_sessions or session_store.is_deleted_web_session(session_key)
 
@@ -1147,19 +1120,24 @@ class WebAdapter:
             self._outbox_changed(_conv_id_for_key(key))
             return
         row = self._outbox.head(key)
-        if row is None or not self._outbox.claim(row["id"]):
+        if row is None or not self._outbox.claim(row["id"], linked=True):
             return
-        route = json.loads(row["route"])
         conv = row["conv"]
         try:
-            if self._outbox_model(key) != (route["model"], route["segment"]):
-                self._outbox.fail(row["id"], "模型或上下文已变化，请取消后重新发送。")
+            route = json.loads(row["route"])
+            if (config.resolve_session_key("web", conv) != key
+                    or self._outbox_model(key) != (route["model"], route["segment"])):
+                self._outbox.fail(row["id"], "模型、会话或上下文已变化，请取消后重新发送。")
                 return
             attachments = self._outbox.attachments(row["id"])
+            if sum(map(len, attachments.values())) != len(json.loads(row["names"])):
+                self._outbox.fail(row["id"], "有附件原件缺失，未发送。")
+                return
             await self._ingest(conv, row["text"], **attachments, client_request_id=row["request_id"],
                                agy_trial_model=route["marker"], codex_session_refs=frozenset(route["codex_refs"]),
                                manual_web=True, outbox=OutboxDelivery(row["id"], row["request_id"],
-                                                                     route["model"], route["segment"]))
+                                                                     route["model"], route["segment"],
+                                                                     recovery_of=row["recovery_of"]))
         except Exception:
             logging.getLogger(__name__).exception("待发送消息未能投递：%s", key)
             self._outbox.fail(row["id"], "投递失败，消息仍保留在队列中。", retryable=True)
@@ -1172,7 +1150,9 @@ class WebAdapter:
             return
         delivery.turn_id = turn_id
         self._outbox.mark_started(delivery.id)
-        self._emit_user(incoming, delivery.request_id, turn_id=turn_id)
+        if incoming.restart_retry:
+            print(f"[重启重发] 原轮 {delivery.recovery_of} → 新轮 {turn_id}", flush=True)
+        self._emit_user(incoming, "" if incoming.restart_retry else delivery.request_id, turn_id=turn_id)
         self._outbox_changed(str(incoming.chat_id))
 
     def finish_outbox(self, incoming: Incoming) -> None:
@@ -1188,8 +1168,10 @@ class WebAdapter:
 
     async def receive(self) -> AsyncIterator[Incoming]:
         if not self._outbox_recovered:
-            self._outbox.recover()
+            scheduled = self._outbox.recover()
             self._outbox_recovered = True
+            if scheduled:
+                print(f"[重启重发] 已登记 {scheduled} 条原消息及附件", flush=True)
         await self._start_server()
         while True:
             try:
@@ -1846,7 +1828,7 @@ class WebAdapter:
         videos = videos or []
         # 首条消息自动给会话起个名(命令 / 主会话除外):先落一个截断兜底标题,
         # 同时立刻异步起模型总结(不等 AI 首轮回复——那可能跑很久,侧边栏不能干等)
-        if retry_turn is None and not is_command(text) and conv != "main":
+        if retry_turn is None and not (outbox and outbox.recovery_of) and not is_command(text) and conv != "main":
             session_key = config.resolve_session_key("web", conv)
             if session_store.get_title(session_key) == "新聊天":
                 from ...memory import chats

@@ -906,9 +906,12 @@ def _scoped_skill_hooks(hooks: dict, skills: set[str]) -> dict:
 
 
 def sdk_route_fingerprint(selection: str, resolved: tuple[str, dict] | None = None) -> str:
-    """只存上游地址和模型的指纹，不持久化 URL 或认证信息。"""
+    """只存模型、上游、账号和附件路由的指纹，不落凭据原文。"""
     model, env = resolved if resolved is not None else providers.resolve(selection, config.MODEL)
-    return hashlib.sha256(json.dumps([selection, model, env.get("ANTHROPIC_BASE_URL", "")]).encode()).hexdigest()
+    account = env.get("ANTHROPIC_API_KEY", "") if env else config.OAUTH_TOKEN
+    return hashlib.sha256(json.dumps([
+        selection, model, env.get("ANTHROPIC_BASE_URL", ""), account, env.get("ANTHROPIC_VISION_CAPABLE", ""),
+    ]).encode()).hexdigest()
 
 
 @protect_repositories
@@ -934,6 +937,7 @@ async def stream_turn(
     replay: engine_replay.Replay | None = None,
     task_context: str = "",
     expected_route: str | None = None,
+    on_terminal: Callable[[str, bool], None] | None = None,
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
 
@@ -1701,6 +1705,8 @@ async def stream_turn(
                         # 续写综合正文,直到下一个「无 pending 的 ResultMessage」。
                         # (active_tasks 恒空,这里实际只等子代理——原因见循环开头的注释)
                         if not pending_subagents and not active_tasks:
+                            if on_terminal is not None and not compact_only:
+                                on_terminal("".join(text_parts).strip() or (getattr(msg, "result", "") or ""), is_error)
                             clean_finish = True  # 流已读到头,无残留消息,可回池
                             break
             except asyncio.CancelledError:
