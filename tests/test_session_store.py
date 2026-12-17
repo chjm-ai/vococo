@@ -66,7 +66,8 @@ def test_recover_interrupted_turns_finishes_pending_rows(isolated):
     assert recovered[0]["user_text"] == "还在吗"
     row = session_store.load_history("web:pending")[-1]
     assert row["pending"] is False
-    assert row["assistant"] == "⚠️ 服务重启导致本轮回复中断。"
+    assert "服务重启导致本轮回复中断" in row["assistant"]
+    assert "先核对结果" in row["assistant"]
     assert "draft" not in row
     # 前端用中断标记识别未自动重发、仍需手动处理的最新轮。
     assert row["events"] == [{"type": "interrupted"}]
