@@ -23,6 +23,7 @@ from vococo.memory import agents, chats, session_store
 
 MODEL = "deepseek-flash"
 TOKEN = "isolated-engine-web"
+LOCAL_ATTACHMENT_TOOLS = {"get_current_time", "calculate", "days_between"}
 
 
 def event(delta=None, finish=None):
@@ -200,7 +201,7 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
             adapter.finish_outbox(incoming)
     assert "notes" not in adapter._pending_files
     assert len(requests) == 1
-    expected_tools = {"get_current_time"} if mode == "tools_denied" else {"get_current_time", free_table.NAME}
+    expected_tools = LOCAL_ATTACHMENT_TOOLS if mode == "tools_denied" else LOCAL_ATTACHMENT_TOOLS | {free_table.NAME}
     assert {item["function"]["name"] for item in requests[0]["tools"]} == expected_tools
     head = session_store.attachment_answer_at_head(key, floor=0)
     assert head.success and bool(head.provenance) == (mode != "tools_denied")
@@ -228,7 +229,7 @@ async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monk
         if len(requests) == 1:
             text = body["messages"][-1]["content"]
             assert "large.txt" in text and "tail-marker" not in text
-            assert {item["function"]["name"] for item in body["tools"]} == {"get_current_time", "read_attachment"}
+            assert {item["function"]["name"] for item in body["tools"]} == LOCAL_ATTACHMENT_TOOLS | {"read_attachment"}
             args = json.dumps({"index": 1, "offset": len(original) - 11})
             call = {"index": 0, "id": "page_1", "function": {"name": "read_attachment", "arguments": args}}
             return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
@@ -282,7 +283,7 @@ async def test_explicit_same_engine_followup_uses_only_verified_originals(rig, m
         assert "blue-sample,42" not in str(requests[1])
         follow = requests[2]["messages"][-1]["content"]
         assert "blue-sample,42" in follow and "只统计蓝色样品" in follow
-        assert {item["function"]["name"] for item in requests[2]["tools"]} == {"get_current_time", free_table.NAME}
+        assert {item["function"]["name"] for item in requests[2]["tools"]} == LOCAL_ATTACHMENT_TOOLS | {free_table.NAME}
         assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["请按之前的规则输出一个 CSV"]
         assert [path.read_bytes() for path in config.FILES_DIR.glob("*.csv")] == [original]
         assert await free_engine.recall_attachments(key, MODEL, "请用上一批附件重新计算。") is not None
@@ -333,7 +334,7 @@ async def test_web_attachment_followup_carries_only_the_named_answer_field(rig, 
     assert '"summary": 0.1234567890123456789' in payload and "blue-sample,42" in payload
     for omitted in ("不要重放的未引用字段", "计算合成材料", "后台回执", "SDK 旧答案", "合成记忆"):
         assert omitted not in str(requests[1])
-    assert {tool["function"]["name"] for tool in requests[1]["tools"]} == {"get_current_time", free_table.NAME}
+    assert {tool["function"]["name"] for tool in requests[1]["tools"]} == LOCAL_ATTACHMENT_TOOLS | {free_table.NAME}
     assert [row[1] for row in session_store.full_handoff_rows(key, floor=0, before_id=None)] == ["SDK 旧话题"]
     assert len(list(config.FILES_DIR.glob("*.csv"))) == 1
 
@@ -382,7 +383,7 @@ async def test_web_attachment_lineage_five_rounds_with_independent_ledger(rig, m
         index, step = divmod(len(requests), 2)
         requests.append(body)
         if step == 0:
-            assert {tool["function"]["name"] for tool in body["tools"]} == {free_table.NAME, "get_current_time"}
+            assert {tool["function"]["name"] for tool in body["tools"]} == LOCAL_ATTACHMENT_TOOLS | {free_table.NAME}
             call = {"index": 0, "id": "ledger", "function": {"name": free_table.NAME, "arguments": json.dumps(rules[index])}}
             return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
         receipt = json.loads(body["messages"][-1]["content"])
@@ -869,6 +870,52 @@ async def test_tool_loop_only_runs_allowlisted_empty_argument_tool(rig, monkeypa
     assert any(isinstance(x, ToolFinished) for x in got)
     assert got[-1].reply.text == "这是北京时间"
     assert len(requests) == 2
+
+
+@pytest.mark.anyio
+async def test_chat_search_then_read_records_two_observations(rig, monkeypatch):
+    from vococo.core import free_web
+
+    key, adapter, runner, app = rig
+    monkeypatch.setattr(config, "BRAVE_SEARCH_KEY", "synthetic")
+    link = "https://weather.example/guangzhou"
+
+    async def lookup(query, *, active):
+        assert query == "广州 天气" and active()
+        return [{"url": link, "title": "天气", "summary": "合成天气索引"}]
+
+    async def read(url, *, active):
+        assert url == link and active()
+        return {"url": url, "text": "合成预报：小雨"}
+
+    monkeypatch.setattr(free_web, "search", lookup)
+    monkeypatch.setattr(free_web, "read", read)
+    requests = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        requests.append(body)
+        if len(requests) == 3:
+            assert "合成预报：小雨" in body["messages"][-1]["content"]
+            return httpx.Response(200, content=sse(event({"content": f"小雨，来源：{link}"}), event(finish="stop")))
+        name = "search_web" if len(requests) == 1 else "read_web"
+        if name == "read_web":
+            assert link in body["messages"][-1]["content"]
+        assert name in {item["function"]["name"] for item in body["tools"]}
+        args = {"query": "广州 天气"} if name == "search_web" else {"url": link}
+        call = {"index": 0, "id": name, "function": {"name": name, "arguments": json.dumps(args)}}
+        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+
+    mock_http(monkeypatch, provider)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
+        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
+                                                    "text": "查广州天气"})
+        assert response.status == 200
+        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
+    row = session_store.load_history(key, full_events=True)[-1]
+    assert row["assistant"] == f"小雨，来源：{link}"
+    assert [item["evidence"] for item in row["events"] if item["type"] == "tool"] == ["live_observation"] * 2
 
 
 @pytest.mark.anyio
