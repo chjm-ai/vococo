@@ -14,21 +14,7 @@ def _is_agent_main(key: str, agent_id: str | None) -> bool:
     return bool(owner and owner["id"] != "general" and agents.main_session_key(owner) == key)
 
 
-def _is_bound_agent_main(key: str) -> bool:
-    binding = session_store.session_binding(key)
-    agent_id = binding.get("agent_id")
-    if not agents.valid_id(agent_id) or agent_id == agents.GENERAL_ID:
-        return False
-    meta = agents._read_meta(agent_id)
-    if not isinstance(meta, dict):
-        return False
-    main = meta.get("main_conv")
-    if not main and (project_hash := binding.get("project_hash")):
-        main = f"p{project_hash}:main"
-    return isinstance(main, str) and config.resolve_session_key("web", main) == key
-
-
-def mode(key: str | None, *, probe_legacy_git: bool = True) -> str:
+def mode(key: str | None) -> str:
     if not key:
         return "task"
     if key in {"main", "web:main", "voice-chat:main"}:
@@ -37,10 +23,8 @@ def mode(key: str | None, *, probe_legacy_git: bool = True) -> str:
         "SELECT conversation_mode, agent_id FROM session_meta WHERE session_key=?", (key,),
     ).fetchone()
     # 旧版本读聊天历史时误标过 Agent 主会话；直接执行也要纠正，不能依赖先打开历史。
-    if row and row[0] == "chat":
-        is_main = _is_agent_main(key, row[1]) if probe_legacy_git else _is_bound_agent_main(key)
-        if is_main:
-            return "task"
+    if row and row[0] == "chat" and _is_agent_main(key, row[1]):
+        return "task"
     return row[0] if row and row[0] else "task"
 
 

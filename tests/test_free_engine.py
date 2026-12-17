@@ -1102,6 +1102,21 @@ async def test_old_approval_is_never_consumed_by_chat(rig):
         clarify.abandon(pending.clarify_id)
 
 
+@pytest.mark.anyio
+async def test_free_chat_cannot_inherit_sdk_tool_approval(rig, monkeypatch):
+    from vococo.core import permissions
+    from vococo.tools import danger
+
+    key, *_ = rig
+    monkeypatch.setattr(danger, "_current_session_key", lambda: key)
+    monkeypatch.setattr(permissions, "is_full", lambda _: True)
+    monkeypatch.setattr(permissions, "KEEP_ASKING", frozenset())
+    session_store.set_chat_engine(key, "free", MODEL)
+    assert not await danger.require_approval("合成工具操作", "不实际执行")
+    session_store.set_chat_engine(key, "sdk", MODEL)
+    assert await danger.require_approval("合成工具操作", "不实际执行")
+
+
 def test_isolated_model_switch_does_not_leak_old_history(rig):
     key, *_ = rig
     session_store.append(key, "旧记录", "旧回答")
