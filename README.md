@@ -95,7 +95,7 @@ Bash 与同步子代理使用正常系统网络和命令，不再注入业务沙
 | `brain` | `agent_id`：任务桥绑定的 Agent；`origin`：MCP 的 HTTPS 来源地址 |
 | `publishing` | `share_origin`：分享地址；`kimmy`：SSH 主机、发布目录、域名和部署脚本校验契约 |
 | `preferences` | `persona`、`memory_sections`、`memory_rules`（`{dir}` 为记忆目录）、`decision_rules`、`people_folders` |
-| `mcp` | `task_keywords`：工具名到关键词列表；`groups`：组名到工具名列表，`"all"` 表示所有已注册外部 MCP；`free_read_only` / `free_write`：自研引擎的外部查询 / 非破坏性写入审核名单 |
+| `mcp` | `task_keywords`：工具名到关键词列表；`groups`：组名到工具名列表，`"all"` 表示所有已注册外部 MCP |
 | `local_services` | `display_names`：launchd 标签到显示名；`proxy_launchd_label`：本机代理标签，不含 `gui/UID/`；未配置则不自动重启 |
 | `upwork` | `cdp_port`、`chrome_bin`、`chrome_profile`、`output_dir`、`search_queries`、`match_keywords`；路径为绝对路径，关键词列表可为空 |
 | `xhs_health` | `crawl_dir`：爬虫项目绝对路径；`cron_jobs_path`：正式任务 JSON 绝对路径；`publish_job_id`：发布任务编号；`publish_log_path`：远程发布日志位置（仅用于提示，不读取或执行） |
@@ -103,17 +103,12 @@ Bash 与同步子代理使用正常系统网络和命令，不再注入业务沙
 | `video_assets` | `library_dir`：视频素材库绝对路径；`VOCOCO_VIDEO_ASSETS_DIR` 可覆盖 |
 | `session_routing` | `env_file`：开发验收复用的认证文件绝对路径；`VOCOCO_SESSION_ENV_FILE` 可覆盖，仅在本安装没有 `.env` 时使用 |
 
-自研普通任务开放工作台项目/待办、定时状态和作品库的内部查询。待办查询不会触发过期日期滚动。内部写入只允许新建顶级人工待办及修改标题、备注、日期或普通状态；确认后校验目标版本，不派 AI、不删除或移动任务。
+### 自研网页聊天
 
-外部 MCP 只接 Streamable HTTP。默认无状态 JSON；已审核的会话式连接器可登记 `transport: "session_json"` 或 `transport: "session_sse"`，同一连接器的读写配置须一致。服务器须已注册启用，且在当前会话通过 `set_external_mcp` 显式挂载；自研不自动挂载。附件轮、聊天模式、后台任务及受限续接不开放。
+自研仅用于手动网页聊天。普通任务、后台、委派和 AI 定时不走自研；既有 SDK、专用原生通道和纯脚本定时入口不变。旧自研任务需在会话里切回 Claude SDK；旧聊天记录、附件、回执和副本保留，不把旧任务指令或队列自动重放。旧的 `mcp.free_read_only`、`mcp.free_write` 配置不再使用。
 
-- `mcp.free_read_only.<服务器>` 使用 `{url, tools: {<工具名>: <审核描述>}}`。只读注解不能替代审核，仍需在网页批准本次外发参数。
-- `mcp.free_write.<服务器>` 也绑定完整注册 URL；每项 `tools.<工具名>` 须登记 `description` 和 `definition_sha256`（审核过的完整 `tools/list` 工具对象，按 UTF-8 `json.dumps(sort_keys=True, ensure_ascii=False, allow_nan=False)` 取 SHA-256）。只接明确非破坏性且非只读的工具、全显式标量参数、无默认值或额外参数；同一工具的读写审核冲突时不开放。不自动更新审核指纹。
-- 每次写入都走网页私密确认及宿主回执。只有合规的 `structuredContent` 含 `status: "committed"` 和 `receipt_id` 才记为服务回报已提交，不代表独立验真。发送后没有明确回执则暂停；同一会话不得改参数或改连接器名重做同一不明目标。工具结果限制大小并拦截凭据，不截断结构化 JSON。
-- 两种会话式传输都为每次发现或真实调用独立初始化，ID 只随本次客户端发往已登记端点，不写盘、不发给模型。收到的 ID 在本机隔离一小时；客户端不自动发送 `DELETE`，接入前须确认上游会话寿命不超过隔离期。
-- `session_sse` 在 JSON 之外，只接同一 POST 响应体内的一个完整 JSON-RPC 结果和心跳注释。响应必须由 `Content-Length` 或完整的分块传输定界，校验通过才采用；仅连接关闭不算成功收尾。不接游标、事件指令、多个结果、旧式 SSE、独立 GET 流、续传、stdio、Cookie 或跳转。
-
-自研普通任务中的 `git_status` 只查看已登记且项目来源明确的本会话工作树。它用临时的干净 Git 配置和索引快照，在无网沙箱计算已追踪状态和 diff 统计，并排除私密路径；不读取原仓 Git 配置，也不修改索引、分支或源码。不含未追踪文件与子模块；业务工作区、新副本准备、网页仓库状态及归档流程不使用这个入口。
+- [模型表](vococo/core/free_provider.py)统一声明模型协议与图片能力。已登记的 GPT 使用现有本机 Codex 中转；Gemini API 需在供应商设置中填写 Google 官方兼容地址 `https://generativelanguage.googleapis.com/v1beta/openai` 和相应 API Key，并选择已登记模型。Gemini API 直连只用于自研聊天，不改变默认模型；已有 Antigravity / `agy-native:` 仍是独立原生通道，不复用其登录作为 API Key。
+- 文本和支持的 Office 文档在本地提取，长文本按需分页；音频仅将转写文字交给对话模型。支持图片的模型可发送去除元数据的静态预览和 PDF 可见页预览。自研不执行命令、不开放仓库与 MCP 工具，不支持原生视频和作品引用。
 
 旧安装升级前，从**改动前的提交**提取原值，只新建权限为 `0600` 的文件，不覆盖、不联网：
 

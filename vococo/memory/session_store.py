@@ -1559,7 +1559,7 @@ def get_chat_engine(session_key: str) -> str:
     return "free" if row and row[0] == "free" else "sdk"
 
 
-def set_chat_engine(session_key: str, engine: str, model: str) -> None:
+def set_chat_engine(session_key: str, engine: str, model: str, *, carry: bool = True) -> None:
     """跨执行引擎只接已有的文字记录，不复用另一边的 SDK 会话。"""
     if engine not in ("sdk", "free"):
         raise ValueError("未知聊天引擎")
@@ -1571,7 +1571,7 @@ def set_chat_engine(session_key: str, engine: str, model: str) -> None:
     floor = previous.get("floor", 0)
     if previous and not previous.get("carry"):
         floor = max(floor, previous.get("cutoff", 0))
-    context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=True)
+    context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor if carry else cutoff, carry=carry)
     c.execute(
         "INSERT INTO session_meta(session_key, watermark_id, chosen_model, chat_engine, engine_context) "
         "VALUES (?,0,?,?,?) ON CONFLICT(session_key) DO UPDATE SET "

@@ -14,7 +14,9 @@ from vococo.core import free_provider
     ("deepseek-v4-pro", "https://api.deepseek.com/anthropic/", "deepseek", "off", False),
     ("kimi-k3.1-pro", "https://api.moonshot.cn/anthropic", "moonshot", "off", False),
     ("gpt-6.2-sol", "http://127.0.0.1:8317", "codex_proxy", "low", True),
-    ("gpt-6.3-astra", "http://127.0.0.1:8317/", "codex_proxy", "low", False),
+    ("gpt-6.3-astra", "http://127.0.0.1:8317/", "codex_proxy", "low", True),
+    ("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini_api", "low", True),
+    ("gemini-3.1-pro-preview", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini_api", "low", True),
 ])
 def test_exact_model_route_exposes_only_its_registered_wire_settings(monkeypatch, model, base, provider, effort, vision):
     monkeypatch.setattr(free_provider.providers, "resolve", lambda *_: (
@@ -35,6 +37,21 @@ def test_exact_model_route_exposes_only_its_registered_wire_settings(monkeypatch
     else:
         assert payload["thinking"] == {"type": "disabled"} and "reasoning_effort" not in payload
     assert "service_tier" not in payload and "tools" not in payload
+
+
+def test_direct_gemini_cannot_be_selected_with_sdk_slash_command(monkeypatch, isolated):
+    from vococo.gateway.core import handle_command
+    from vococo.memory import session_store
+
+    model = "gemini-2.5-flash"
+    monkeypatch.setattr(free_provider.providers, "resolve", lambda *_: (
+        model, {"ANTHROPIC_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "ANTHROPIC_API_KEY": "fixture"},
+    ))
+    key = "web:ordinary-task"
+    result = handle_command(f"/model {model}", key, "claude-sonnet-5-5")
+    assert not result.new_model and "只用于自研聊天" in result.reply
+    assert not session_store.get_chosen_model(key)
 
 
 def test_unknown_gpt_prefix_does_not_even_resolve_credentials(monkeypatch):

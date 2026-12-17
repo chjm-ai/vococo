@@ -1142,6 +1142,10 @@ class WebAdapter:
                 await self._deliver_outbox_head(key)
 
     async def _deliver_outbox_head(self, key: str) -> None:
+        if session_store.get_chat_engine(key) == free_engine.FREE and not free_engine.accepts_session(key):
+            self._outbox.retire_chat_engine(key)
+            self._outbox_changed(_conv_id_for_key(key))
+            return
         row = self._outbox.head(key)
         if row is None or not self._outbox.claim(row["id"]):
             return
@@ -1488,24 +1492,17 @@ class WebAdapter:
             expected = body.get("agy_trial_model", "")
             chat_engine = session_store.get_chat_engine(key)
             if chat_engine == free_engine.FREE:
-                if text.startswith("/clarify "):
-                    from .. import clarify
-
-                    parts = text.split()
-                    if (config.WEB_AUTH_TOKEN and len(parts) == 3 and not any(body.get(k) for k in
-                            ("images", "files", "audios", "videos", "library_refs", "publish_reply"))
-                            and clarify.resolve_current_button(key, parts[1], parts[2])):
-                        return web.json_response({"ok": True})
-                    return web.json_response({"error": "本轮审批已结束或不属于当前会话，未执行。"}, status=409)
-                if body.get("publish_reply"):
-                    return web.json_response({"error": "旧审批需切回 Claude SDK 才能继续。"}, status=400)
+                if not free_engine.accepts_session(key):
+                    return web.json_response({"error": "自研仅保留在聊天模式；请先切回 Claude SDK。"}, status=409)
+                if text.startswith("/clarify ") or body.get("publish_reply"):
+                    return web.json_response({"error": "旧审批不会在自研聊天中执行，请重新发起操作。"}, status=409)
                 if body.get("engine_segment") != segment or body.get("expected_model") != effective:
                     raise ModelChangedError
                 route = free_engine.model_credentials(effective)
-                if not free_engine.accepts_session(key) or not route:
-                    return web.json_response({"error": "自研引擎在此会话或模型上不可用，请切回 Claude SDK。"}, status=400)
+                if not route:
+                    return web.json_response({"error": "当前模型没有可用的自研路由，请另选模型。"}, status=400)
                 if body.get("images") and not free_engine.supports_images(route):
-                    return web.json_response({"error": "当前自研模型未验证图片能力；请选 GPT-6.2 Sol 或切回 Claude SDK。"}, status=400)
+                    return web.json_response({"error": "当前模型的自研通道不支持图片，请选支持图片的模型。"}, status=400)
                 error = free_engine.message_error(text, attachments=any(body.get(k) for k in ("videos", "library_refs")))
                 if command and any(body.get(k) for k in ("files", "audios", "images")):
                     error = "命令和附件请分开发送，本轮未发送。"
@@ -1513,6 +1510,8 @@ class WebAdapter:
                     error = "自研引擎试用版不支持这条命令，请使用网页控件或切回 Claude SDK。"
                 if error:
                     return web.json_response({"error": error}, status=400)
+            elif (sdk_candidate := free_engine.model_credentials(effective)) and not sdk_candidate.profile.sdk_compatible:
+                return web.json_response({"error": "所选模型的 API 通道仅用于自研聊天，请切换引擎或模型。"}, status=400)
             clarify_reply = text.startswith("/clarify ")
             codex_marker = ""
             if codex_native.is_native_model(selected):
@@ -1915,7 +1914,7 @@ class WebAdapter:
         if not isinstance(conv, str) or not conv or engine not in (free_engine.SDK, free_engine.FREE):
             return web.json_response({"error": "无效的会话或引擎。"}, status=400)
         key = config.resolve_session_key("web", conv)
-        if self.session_closing(key) or self.has_queued(key) or web_bridge.session_busy(key):
+        if self.session_closing(key) or self.has_queued(key, include_outbox=False) or web_bridge.session_busy(key):
             return web.json_response({"error": "会话正在回复、删除或有消息待发，请结束后再切换。"}, status=409)
         model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
         if (body.get("previous_model") != model or
@@ -1927,11 +1926,28 @@ class WebAdapter:
 
         try:
             with bound_session_lease(key):
-                if engine == free_engine.FREE and (not free_engine.accepts_session(key) or not free_engine.model_credentials(model)):
-                    return web.json_response({"error": "自研引擎需使用已接入的模型，暂支持普通网页聊天和任务。"}, status=400)
-                session_store.set_chat_engine(key, engine, model)
+                chat_eligible = free_engine.accepts_session(key)
+                route = free_engine.model_credentials(model)
+                if engine == free_engine.FREE and (not chat_eligible or not route):
+                    return web.json_response({"error": "自研引擎只用于网页聊天，且需选择已接入的模型。"}, status=400)
+                if engine == free_engine.SDK and route and not route.profile.sdk_compatible:
+                    return web.json_response({"error": "请先选择可用于 Claude SDK 的模型。"}, status=400)
+                retired = engine == free_engine.SDK and not chat_eligible
+                if retired:
+                    self._outbox.retire_chat_engine(key)
+                    self._outbox_changed(conv)
+                if self._outbox.has_waiting(key):
+                    return web.json_response({"error": "会话有消息正在发送，请结束后再切换。"}, status=409)
+                if retired:
+                    from ...core import repository_cleanup
+
+                    copies = repository_cleanup.isolated_inventory(key)
+                    repository_cleanup.record_retained_session(key, copies, archive_only=True)
+                session_store.set_chat_engine(key, engine, model, carry=not retired)
         except BlockingIOError:
             return web.json_response({"error": "仓库正在执行或检查，请稍后再切换引擎。"}, status=409)
+        except (OSError, ValueError):
+            return web.json_response({"error": "无法确认旧会话仓库已保留，未切换引擎。"}, status=409)
         self.chat_route_changed(conv)
         return web.json_response({"ok": True, **session_store.session_summary(key)})
 
@@ -1971,8 +1987,12 @@ class WebAdapter:
 
         current = session_store.get_chosen_model(session_key) or settings_store.get_web_default_model() or config.MODEL
         old_context = session_store.engine_context(session_key)
-        if session_store.get_chat_engine(session_key) == free_engine.FREE and not free_engine.model_credentials(model):
+        model_route = free_engine.model_credentials(model)
+        if session_store.get_chat_engine(session_key) == free_engine.FREE and not model_route:
             return web.json_response({"error": "此模型不支持自研引擎，请先切回 Claude SDK。"}, status=400)
+        direct_only = bool(model_route and not model_route.profile.sdk_compatible)
+        if direct_only and not free_engine.accepts_session(session_key):
+            return web.json_response({"error": "所选模型的 API 通道只用于网页聊天。"}, status=400)
         if (body.get("previous_model", current) != current
                 or body.get("engine_segment", old_context.get("segment")) != old_context.get("segment")):
             return web.json_response({"code": "model_mismatch", "error": "模型已在另一处变化，请重新选择。"}, status=409)
@@ -2001,7 +2021,7 @@ class WebAdapter:
         session_store.set_chosen_model(session_key, model, handoff=handoff, portable=handoff == "full")
         if effort:
             session_store.set_model_preferences(session_key, model, {"effort": effort})
-        if not (trial or codex or crossing or old_context or session_store.agy_native_session(session_key)):
+        if not (direct_only or trial or codex or crossing or old_context or session_store.agy_native_session(session_key)):
             settings_store.set_web_default_model(model)
         # 同步更新 GatewayRunner 的内存缓存,否则下一条消息还会用旧模型
         if self._model_switch_callback:
@@ -2881,7 +2901,8 @@ class WebAdapter:
         efforts, tiers = {}, {}
         selected = chosen or active_model
         chat_engine = session_store.get_chat_engine(key) if key else free_engine.SDK
-        free_route = free_engine.model_credentials(selected)
+        chat_eligible = bool(key and free_engine.accepts_session(key))
+        free_route = free_engine.model_credentials(selected) if chat_eligible else None
         free_effort = free_route.effort if free_route else ""
         # 保留 SDK 偏好快照与切回时使用的选项；当前自研发出的档位单独返回。
         # 隐藏只影响选择器。仍在用的原生模型保留思考档位，不中断已有会话。
@@ -2921,7 +2942,7 @@ class WebAdapter:
                 "chosen_native_label": (native_models.get(chosen) or {}).get("label", ""),
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
                 "chat_engine": chat_engine,
-                "chat_engine_switchable": bool(key and free_engine.accepts_session(key)),
+                "chat_engine_switchable": chat_eligible,
                 "free_engine_available": bool(free_route),
                 "free_engine_effort": free_effort,
                 "free_engine_capabilities": free_route.capabilities() if free_route else None,

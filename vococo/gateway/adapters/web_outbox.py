@@ -17,6 +17,7 @@ _MAX_PER_SESSION = 3
 _MAX_ITEMS = 128
 _RECEIPT_TTL = 86400
 _RESTART_UNCERTAIN = "重启前的发送结果未确认，请核对聊天记录后再决定是否重新发送。"
+_RETIRED_CHAT_ENGINE = "旧自研任务已停用，该消息保留但不会自动发送。"
 
 
 class QueueFull(ValueError):
@@ -84,8 +85,8 @@ class WebOutbox:
         with self._db() as db:
             self._prune(db)
             count, used = db.execute("SELECT count(*), coalesce(sum(size), 0) FROM outbox WHERE status!='closed'").fetchone()
-            in_session = db.execute("SELECT count(*) FROM outbox WHERE session_key=? AND status IN ('waiting','failed')",
-                                    (key,)).fetchone()[0]
+            in_session = db.execute("SELECT count(*) FROM outbox WHERE session_key=? AND status IN ('waiting','failed') "
+                                    "AND error!=?", (key, _RETIRED_CHAT_ENGINE)).fetchone()[0]
             if in_session >= _MAX_PER_SESSION or count >= _MAX_ITEMS or used + size > _MAX_BYTES:
                 raise QueueFull("待发送队列已满，请等待发送或取消一条后再试。")
             cur = db.execute("""INSERT INTO outbox(session_key,request_id,fingerprint,conv,text,route,names,size,updated)
@@ -110,13 +111,19 @@ class WebOutbox:
                               (key,)).fetchone() is not None
 
     def head(self, key: str) -> sqlite3.Row | None:
-        # 仅跳过重启结果不明的旧消息；仍按失败项保留，便于核对且兼容回滚。
+        # 已封存的不明结果或退役消息不阻塞新消息，但仍作为旧记录保留。
         with self._db() as db:
             row = db.execute("""SELECT id, request_id, conv, text, route, status FROM outbox
                 WHERE session_key=? AND status!='closed'
-                    AND NOT (status='failed' AND retryable=0 AND error=?)
-                ORDER BY priority DESC, id LIMIT 1""", (key, _RESTART_UNCERTAIN)).fetchone()
+                    AND NOT (status='failed' AND retryable=0 AND error IN (?,?))
+                ORDER BY priority DESC, id LIMIT 1""", (key, _RESTART_UNCERTAIN, _RETIRED_CHAT_ENGINE)).fetchone()
         return row if row and row["status"] == "waiting" else None
+
+    def retire_chat_engine(self, key: str) -> None:
+        with self._db() as db:
+            db.execute("""UPDATE outbox SET status='failed', error=?, retryable=0
+                WHERE session_key=? AND status IN ('waiting','failed') AND error!=?""",
+                       (_RETIRED_CHAT_ENGINE, key, _RESTART_UNCERTAIN))
 
     def attachments(self, item_id: int) -> dict:
         found = {kind: [] for kind in _ATTACHMENTS}
