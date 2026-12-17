@@ -336,7 +336,6 @@ async def _converse(
     from . import agy_trial, codex_native
 
     from ..core import free_attachments, free_engine, free_tools, tasks as bg_tasks, worktree  # 懒加载
-    from ..memory import chats
 
     task_id = bg_tasks.task_id_from_session_key(session_key)
     task = bg_tasks.get(task_id) if task_id else None
@@ -355,9 +354,7 @@ async def _converse(
     agy_model = model if not free_path and agy_trial.is_trial_model(model) else None
     codex_path = not free_path and codex_native.is_native_model(model)
     if free_path:
-        # 不提前创建仓库副本；任务通过现有宿主工具显式准备。
-        cwd = (await worktree.execution_cwd(session_key)
-               if manual_web and not source_access and not task and chats.mode(session_key) == "task" else None)
+        cwd = None
     elif agy_trial.is_native_model(agy_model):
         cwd = None  # AGY 的 ACP 独立启动目录由原生路由决定。
     elif cwd_override is not None:
@@ -379,7 +376,7 @@ async def _converse(
         if files or audios or images or videos:
             free_file_replay = "{}"  # 即使附件保存失败，也不能把「上次」静默改成更早一批。
         if not manual_web or source_access or store_user is not None or compact or task:
-            free_refusal = "自研引擎仅支持普通网页会话手动发送。"
+            free_refusal = "自研引擎仅支持手动网页聊天。"
         elif not free_engine.accepts_session(session_key):
             free_refusal = "这个会话不能使用自研引擎，请切回 Claude SDK。"
         else:
@@ -389,7 +386,7 @@ async def _converse(
                 route = free_engine.model_credentials(free_model)
                 vision = free_engine.supports_images(route)
                 if images and not vision:
-                    free_refusal = "当前自研模型未验证图片能力，图片未发送。"
+                    free_refusal = "当前模型的自研通道不支持图片，未发送。"
             if not free_refusal:
                 try:
                     if files or audios or images:
@@ -434,8 +431,7 @@ async def _converse(
     from ..core import dispatch
 
     execution_id = None
-    free_task = free_path and not (free_refusal or free_inputs) and chats.mode(session_key) == "task"
-    if dispatch.enabled() and not compact and (not free_path or free_task):
+    if dispatch.enabled() and not compact and not free_path:
         execution_id = dispatch.begin(session_key, turn_id, source_access)
     await sink.turn_saved()
     manual_native = (agy_trial.is_native_model(agy_model) and allow_agy_trial
@@ -485,8 +481,7 @@ async def _converse(
                 shared.reply = AgentReply(text=free_refusal, tool_calls=[], cost_usd=None, is_error=True)
             else:
                 async with aclosing(free_engine.stream_turn(
-                    session_key, turn_id, free_model, user_text, cwd=cwd, attachments=free_inputs,
-                    execution_id=execution_id,
+                    session_key, turn_id, free_model, user_text, attachments=free_inputs,
                 )) as events:
                     async for ev in events:
                         if session_store.live_turn_stamp(session_key, turn_id) != free_stamp:
@@ -562,13 +557,6 @@ async def _converse(
         # 凭空消失,下一轮完全没上下文(第一轮被取消时=彻底失忆)。
         # 这里把「提问 + 已产出的部分回复」补落库,再原样抛出让 CancelScope 正常收尾。
         partial = danger.redact_secrets(shared.draft).strip()
-        if free_path:
-            from ..memory import free_operations
-
-            if free_operations.unconfirmed(session_key, turn_id):
-                note = "\n\n有工具已开始但结果未确认，请先核对目标，不要直接重试。"
-                partial = (partial or "(上一条回复已被取消)") + note
-                timeline.text(note)
         persisted = session_store.finish_turn(
             turn_id, partial or "(上一条回复已被取消)", events=timeline.blocks,
             session_key=session_key, failed=True, expected_stamp=free_stamp,
@@ -580,7 +568,7 @@ async def _converse(
                 shared.record_usage(shared.reply)
             # 通知渲染层本轮已被人为取消(Web 端可据此清理进行中快照,防止刷新后重放旧内容)
             if not compact:
-                await _finish_execution(session_key, task_id, "cancelled", partial, turn_id, guard_dispatch=free_path)
+                await _finish_execution(session_key, task_id, "cancelled", partial, turn_id, skip_dispatch=free_path)
             await sink.cancelled()
         raise  # 原样抛出;cwd 由 finally 统一 reset
     except Exception as exc:
@@ -591,11 +579,7 @@ async def _converse(
         danger.reset_cwd(cwd_token)
         if shared.reply:
             automatic_usage = max(automatic_usage, shared.reply.stream_tokens, shared.reply.turn_tokens)
-        if dispatch.enabled() and (not free_path or execution_id):
-            if free_path:
-                from ..memory import free_operations
-
-                automatic_usage = max(automatic_usage, free_operations.checkpoint_tokens(session_key, turn_id, execution_id))
+        if dispatch.enabled() and not free_path:
             dispatch.record_usage(session_key, turn_id, automatic_usage, execution_id=execution_id)
         if automatic and task and task.get("origin") != "chat" and automatic_usage:
             bg_tasks.add_daily_usage(automatic_usage)
@@ -675,33 +659,34 @@ async def _converse(
         shared.record_usage(reply)
         if not compact:
             await _finish_execution(session_key, task_id, "failed" if reply.is_error else "done", reply.text, turn_id,
-                                    guard_dispatch=free_path)
+                                    skip_dispatch=free_path)
         await sink.done(reply, turn_id)
     elif not free_path or session_store.live_turn_stamp(session_key, turn_id) == free_stamp:
         session_store.cancel_turn(turn_id, session_key=session_key)
         if not compact:
-            await _finish_execution(session_key, task_id, "cancelled", "", turn_id, guard_dispatch=free_path)
+            await _finish_execution(session_key, task_id, "cancelled", "", turn_id, skip_dispatch=free_path)
     return reply
 
 
 async def _finish_execution(session_key: str, task_id: str | None, status: str,
-                            text: str, turn_id: int, *, guard_dispatch: bool = False) -> None:
+                            text: str, turn_id: int, *, skip_dispatch: bool = False) -> None:
     """人工输入的一轮统一收尾；旧的派发/定时关联不改变本轮通知策略。"""
     import anyio
     from ..core import completion, task_events, task_runner, tasks
 
     with anyio.CancelScope(shield=True):
         finished_task = False
-        if task_id and tasks.get(task_id):
+        if not skip_dispatch and task_id and tasks.get(task_id):
             clean, summary = task_runner._split_summary_tag(text)
             finished_task = tasks.finish(task_id, status, clean, summary or task_runner._summarize(clean))
         from ..core import dispatch
 
         # 订阅者（包括语音播报）必须先看见协调等待态，不能把单轮结束当成整树完成。
-        waiting = dispatch.finish(session_key, status, turn_id=turn_id if guard_dispatch else None) if dispatch.enabled() else False
+        coordinating = not skip_dispatch and dispatch.enabled()
+        waiting = dispatch.finish(session_key, status) if coordinating else False
         if finished_task:
             await task_events.emit_terminal(task_id, emit_session=False)
-        if finished_task or dispatch.enabled():
+        if finished_task or coordinating:
             task_runner._maybe_start_next()
         row = tasks.get(task_id) if task_id else None
         if not waiting and not (row and row.get("relation") == "child" and status == "done"):
@@ -797,8 +782,11 @@ def handle_command(text: str, session_key: str, current_model: str) -> CommandOu
         return CommandOutcome(reply=HELP_TEXT)
     if cmd == "/model":
         if arg:
+            from ..core import free_provider
             from . import agy_trial
 
+            if (route := free_provider.resolve(arg)) and not route.profile.sdk_compatible:
+                return CommandOutcome(reply="所选模型的 API 通道只用于自研聊天，请通过网页模型面板选择。")
             if arg.startswith("codex-native:"):
                 return CommandOutcome(reply="请通过网页模型面板选择 Codex 原生。", handled=True)
             if agy_trial.is_trial_model(arg):

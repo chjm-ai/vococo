@@ -97,7 +97,7 @@ async def test_free_turn_refuses_automatic_or_resumed_input_without_model_fallba
     monkeypatch.setattr(free_engine, "stream_turn", forbidden)
     monkeypatch.setattr(core, "stream_turn", forbidden)
     reply = await core.converse(key, "合成自动来源", MODEL, QuietSink(), manual_web=manual, source_access=source)
-    assert reply.is_error and "仅支持普通网页会话手动发送" in reply.text
+    assert reply.is_error and "仅支持手动网页聊天" in reply.text
 
 
 @pytest.mark.anyio
@@ -139,7 +139,7 @@ async def test_switch_keeps_history_blocks_stale_and_routes_both_engines(rig, mo
         assert (await client.post("/send", json={**body, "files": [{"id": "fake"}]})).status == 400
         assert (await client.post("/send", json={**body, "text": "password=must-not-be-forwarded"})).status == 400
         assert (await client.post("/send", json={**body, "text": "https://user:pw@example.invalid"})).status == 400
-        assert (await client.post("/send", json={**body, "text": "发布", "publish_reply": "old"})).status == 400
+        assert (await client.post("/send", json={**body, "text": "发布", "publish_reply": "old"})).status == 409
         assert (await client.post("/send", json={**body, "engine_segment": None})).status == 409
         payload = {**body, "client_request_id": "free-send", "persist_queue": True} if queued else body
         sent = await client.post("/send", json=payload)
@@ -169,9 +169,6 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
     queued = mode == "queued"
     if mode == "tools_denied":
         monkeypatch.setattr(free_engine.free_tools, "attachment_read_allowed", lambda *args, **kwargs: False)
-    if queued:
-        monkeypatch.setattr(chats, "mode", lambda _: "task")
-        monkeypatch.setattr("vococo.core.worktree.execution_cwd", AsyncMock(return_value=str(config.FILES_DIR)))
     adapter._pending_files["notes"] = (original, "notes.csv", "application/octet-stream", 0.0)
     adapter._pending_files["private"] = (b"password=must-not-be-forwarded", "notes.txt", "text/plain", 0.0)
     adapter._pending_files["private-name"] = (b"example-data", ".env.local", "text/plain", 0.0)
@@ -221,7 +218,7 @@ async def test_text_attachment_reaches_current_turn_and_keeps_original(rig, monk
 async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monkeypatch, draft):
     key, adapter, runner, app = rig
     if draft:
-        key = config.new_session_key()
+        key = chats.create("general")["key"]
     original = b"section\n" * 4000 + b"tail-marker"
     requests = []
 
@@ -246,13 +243,9 @@ async def test_large_uploaded_text_is_paged_without_sending_whole_file(rig, monk
         uploaded = await client.post("/upload_file", data=form)
         assert uploaded.status == 200, await uploaded.text()
         body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对尾段"}
-        if draft:
-            assert not session_store.session_binding(key)
-            body["agent_id"] = "general"
         response = await client.post("/send", json={**body, "audios": [{"id": "unavailable"}]})
         assert response.status == 400 and "附件上传已失效" in (await response.json())["error"]
-        if draft:
-            assert not session_store.session_binding(key)
+        assert not session_store.load_recent(key)
         response = await client.post("/send", json={**body, "client_request_id": "large-text", "persist_queue": True,
                                                    "files": [{"id": (await uploaded.json())["id"]}]})
         assert response.status == 200, await response.text()
@@ -613,11 +606,11 @@ async def test_large_attachment_is_rejected_before_acceptance_when_read_is_disab
 
 
 @pytest.mark.anyio
-async def test_new_draft_uses_verified_agent_read_policy_without_binding(rig):
+async def test_new_chat_respects_owner_attachment_policy(rig):
     _, adapter, _, app = rig
-    key = config.new_session_key()
     owner = agents.create("附件权限样本")
     agents.update(owner["id"], disallowed_tools=["Read"])
+    key = chats.create(owner["id"])["key"]
     adapter._pending_files["large"] = (b"synthetic text\n" * 3000, "large.txt", "text/plain", 0.0)
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
         segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
@@ -626,7 +619,7 @@ async def test_new_draft_uses_verified_agent_read_policy_without_binding(rig):
                 "agent_id": owner["id"], "project_hash": owner["project_hash"]}
         rejected = await client.post("/send", json=body)
         assert rejected.status == 400 and "禁止分段读取" in (await rejected.json())["error"]
-    assert not session_store.session_binding(key) and "large" in adapter._pending_files
+    assert not session_store.load_recent(key) and "large" in adapter._pending_files
 
 
 def test_attachment_page_does_not_split_utf8_or_allow_other_attachment_numbers():
@@ -700,7 +693,7 @@ async def test_image_input_requires_verified_route_and_only_sends_clean_preview(
         body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "描述上传图片",
                 "images": [img], "files": [{"id": "notes"}]}
         denied = await client.post("/send", json=body)
-        assert denied.status == 400 and "未验证图片能力" in (await denied.json())["error"]
+        assert denied.status == 400 and "不支持图片" in (await denied.json())["error"]
         monkeypatch.setattr(free_engine, "model_credentials", lambda model: free_provider.ChatRoute(
             model, "fixture", free_provider._DEEPSEEK, vision=True))
         bmp = io.BytesIO()
@@ -717,6 +710,58 @@ async def test_image_input_requires_verified_route_and_only_sends_clean_preview(
     assert len(made) == 1 and made[0] != original
     assert [p.read_bytes() for p in config.IMAGES_DIR.glob("*.png")] == [original]
     assert session_store.full_handoff_rows(key, floor=0, before_id=None) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("model", "base", "signed"), [
+    ("gpt-6.3-astra", "http://127.0.0.1:8317", False),
+    ("gemini-3.1-pro-preview", "https://generativelanguage.googleapis.com/v1beta/openai", True),
+])
+async def test_chat_model_table_drives_image_and_paged_attachment(rig, monkeypatch, model, base, signed):
+    key, adapter, runner, app = rig
+    monkeypatch.setattr(free_engine, "model_credentials", free_provider.resolve)
+    monkeypatch.setattr(free_provider.providers, "resolve", lambda *_: (
+        model, {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": "synthetic-token"},
+    ))
+    session_store.set_chosen_model(key, model)
+    original = b"text\n" * 6000 + b"END42"
+    adapter._pending_files["fixture"] = (original, "large.txt", "text/plain", 0.0)
+    image = io.BytesIO()
+    Image.new("RGB", (24, 24), "blue").save(image, format="PNG")
+    bodies = []
+    signature = {"google": {"thought_signature": "c2lnbmVk"}, "other": "discard"}
+
+    def upstream(req):
+        body = json.loads(req.content)
+        bodies.append(body)
+        assert body["model"] == model and body["reasoning_effort"] == "low"
+        if len(bodies) == 1:
+            text, picture = body["messages"][-1]["content"]
+            assert "large.txt" in text["text"] and "END42" not in text["text"]
+            assert picture["type"] == "image_url"
+            call = {"index": 0, "id": "page", "extra_content": signature, "function": {
+                "name": "read_attachment", "arguments": json.dumps({"index": 1, "offset": 30000}),
+            }}
+            return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
+        call = body["messages"][-2]["tool_calls"][0]
+        assert call.get("extra_content") == ({"google": signature["google"]} if signed else None)
+        assert body["messages"][-1]["content"].endswith("END42")
+        return httpx.Response(200, content=sse(event({"content": "图片和附件已收到"}), event(finish="stop")))
+
+    mock_http(monkeypatch, upstream)
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
+        chosen = await (await client.get("/models", params={"conv": key})).json()
+        assert chosen["free_engine_capabilities"]["image_preview"]
+        assert chosen["free_engine_capabilities"]["sdk_compatible"] is not signed
+        changed = await client.post("/chat-engine", json={"conv": key, "engine": "free",
+                                                           "previous_model": model, "engine_segment": None})
+        assert changed.status == 200
+        body = {"conv": key, "expected_model": model, "engine_segment": (await changed.json())["engine_segment"],
+                "text": "核对图片和附件末尾", "files": [{"id": "fixture"}],
+                "images": [{"data": base64.b64encode(image.getvalue()).decode(), "media_type": "image/png"}]}
+        assert (await client.post("/send", json=body)).status == 200
+        await runner._dispatch(adapter, await asyncio.wait_for(anext(inbox), 3))
+    assert len(bodies) == 2 and session_store.load_recent(key)[-1].assistant == "图片和附件已收到"
 
 
 @pytest.mark.anyio
@@ -893,76 +938,42 @@ def test_free_reset_rotates_segment_and_return_handoff_ignores_private_turns(rig
 
 
 @pytest.mark.anyio
-async def test_task_exposes_builtin_mcp_read_and_not_write(rig, monkeypatch):
-    from vococo.cron import scheduler
+async def test_retired_task_can_switch_to_sdk_without_replaying_history(rig, isolated):
+    from vococo.core import repository_cleanup
 
-    key, adapter, runner, app = rig
-    monkeypatch.setattr(chats, "mode", lambda _: "task")
-    monkeypatch.setattr(settings_store, "vococo_enabled", lambda: True)
-    monkeypatch.setattr(scheduler, "load_jobs", lambda: [{"id": "fixture", "name": "任务合成名", "enabled": True}])
-    seen = []
+    from vococo.gateway.adapters.base import Incoming
 
-    def provider(req):
-        body = json.loads(req.content)
-        seen.append(body)
-        names = {item["function"]["name"] for item in body["tools"]}
-        assert "list_cron_jobs" in names and "add_cron_job" not in names
-        if len(seen) == 1:
-            call = {"index": 0, "id": "mcp_list", "function": {"name": "list_cron_jobs", "arguments": "{}"}}
-            return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
-        assert "任务合成名" in body["messages"][-1]["content"]
-        return httpx.Response(200, content=sse(event({"content": "有一个任务。"}), event(finish="stop")))
-
-    mock_http(monkeypatch, provider)
-    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
-        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
-        response = await client.post("/send", json={"conv": key, "expected_model": MODEL, "engine_segment": segment,
-                                                    "text": "查定时任务"})
-        assert response.status == 200
-        await runner._dispatch(adapter, await asyncio.wait_for(anext(inbox), 3))
-    assert len(seen) == 2 and session_store.load_recent(key)[-1].assistant == "有一个任务。"
-
-
-@pytest.mark.anyio
-async def test_task_reads_multiple_steps_and_returns_tool_feedback(rig, monkeypatch):
-    key, adapter, runner, app = rig
-    monkeypatch.setattr(chats, "mode", lambda _: "task")
-    from vococo.core.worktree import conversation_workspace
-
-    directory = Path(conversation_workspace(key))
-    (directory / "a.txt").write_text("甲42")
-    (directory / "b.txt").write_text("乙37")
-
-    async def cwd(_):
-        return str(directory)
-
-    monkeypatch.setattr("vococo.core.worktree.execution_cwd", cwd)
-    bodies = []
-
-    def response(req):
-        body = json.loads(req.content)
-        bodies.append(body)
-        step = len(bodies)
-        if step == 3:
-            assert any(msg.get("content") == "甲42" for msg in body["messages"] if msg["role"] == "tool")
-            assert body["messages"][-1]["content"] == "乙37"
-            return httpx.Response(200, content=sse(event({"content": "合计79"}), event(finish="stop")))
-        call = {"index": 0, "id": f"read-{step}", "function": {"name": "read_file",
-                "arguments": json.dumps({"path": "a.txt" if step == 1 else "b.txt"})}}
-        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
-
-    mock_http(monkeypatch, response)
-    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
-        state = await (await client.get("/models", params={"conv": key})).json()
-        assert state["chat_engine_switchable"] and state["free_engine_available"]
-        change = await switch(client, key, "free", None)
-        assert change.status == 200
-        segment = (await change.json())["engine_segment"]
-        assert (await client.post("/send", json={"conv": key, "expected_model": MODEL,
-                         "engine_segment": segment, "text": "读取两份文件然后算总数"})).status == 200
-        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
-    assert len(bodies) == 3
-    assert session_store.load_recent(key)[-1].assistant == "合计79"
+    _, adapter, _, app = rig
+    key = config.new_session_key()
+    session_store.bind_session(key, agent_id="general", project_hash=None)
+    checkout = isolated / "legacy-checkout"
+    checkout.mkdir()
+    session_store.set_worktree(key, str(checkout))
+    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+        models = await (await client.get("/models", params={"conv": key})).json()
+        assert not models["chat_engine_switchable"] and not models["free_engine_available"]
+        assert (await switch(client, key, "free", None)).status == 400
+        session_store.set_chat_engine(key, "free", MODEL)
+        session_store.append(key, "旧任务要求", "旧任务回复")
+        previous = session_store.engine_context(key)["segment"]
+        body = {"conv": key, "expected_model": MODEL, "engine_segment": previous, "text": "再次执行"}
+        for identifier in ("old-one", "old-two", "old-three"):
+            adapter._outbox.add(key, identifier, identifier, Incoming("web", key, identifier),
+                                {"model": MODEL, "segment": previous})
+        assert (await client.post("/send", json=body)).status == 409
+        assert (await switch(client, key, "sdk", previous)).status == 200
+        assert (await client.post("/send", json=body)).status == 409
+    assert [(row["status"], row["retryable"]) for row in adapter._outbox.items(key)] == [("failed", 0)] * 3
+    context = session_store.engine_context(key)
+    assert context["segment"] != previous and session_store.engine_handoff(key, context) == []
+    adapter._outbox.add(key, "new", "new", Incoming("web", key, "新请求"), {})
+    assert adapter._outbox.head(key)["request_id"] == "new"
+    session_store.set_chosen_model(key, "other", handoff="full")
+    after = session_store.engine_context(key)
+    assert session_store.full_handoff_rows(key, floor=after["floor"], before_id=None) == []
+    assert session_store.load_recent(key)[-1].assistant == "旧任务回复"
+    assert checkout in repository_cleanup.retained_copy_paths(isolated_only=True)
+    assert session_store.get_chat_engine(key) == "sdk"
 
 
 @pytest.mark.parametrize(("selection", "base", "target"), [
@@ -1075,118 +1086,20 @@ async def test_model_report_is_evidence_not_a_fallback(rig, monkeypatch, caplog,
 
 
 @pytest.mark.anyio
-async def test_only_matching_live_approval_escapes_the_gateway(rig):
+async def test_old_approval_is_never_consumed_by_chat(rig):
     from vococo.gateway import clarify
 
     key, _, _, app = rig
     session_store.set_chat_engine(key, "free", MODEL)
-    other = chats.create("general")["key"]
-    session_store.set_chat_engine(other, "free", MODEL)
     pending = clarify.register(key, ["允许一次", "拒绝"])
-    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
-        text = f"/clarify {pending.clarify_id} 0"
-        assert (await client.post("/send", json={"conv": other, "text": text})).status == 409
-        assert not pending.event.is_set()
-        response = await client.post("/send", json={"conv": key, "text": text})
-        assert response.status == 200 and pending.event.is_set()
-        assert (await client.post("/send", json={"conv": key, "text": text})).status == 409
-    assert await clarify.wait(pending.clarify_id, 0.1) == "允许一次"
-
-
-@pytest.mark.anyio
-async def test_web_manual_task_prepares_then_updates_only_returned_checkout(rig, isolated, monkeypatch):
-    from test_business_repositories import repository
-    from vococo.core import business_repositories, permissions
-    from vococo.tools import danger
-
-    key, adapter, runner, app = rig
-    source = repository(isolated / "web-synthetic-source")
-    checkout = business_repositories.copy_for_source(agents.GENERAL_ID, key, str(source)).checkout
-    monkeypatch.setattr(chats, "mode", lambda _: "task")
-    monkeypatch.setattr(permissions, "is_full", lambda *_: False)
-    ask = AsyncMock(return_value=True)
-    monkeypatch.setattr(danger, "require_approval", ask)
-    requests = []
-
-    def provider(req):
-        body = json.loads(req.content)
-        requests.append(body)
-        if len(requests) == 1:
-            assert "prepare_repository" in {spec["function"]["name"] for spec in body["tools"]}
-            call = {"name": "prepare_repository", "arguments": json.dumps({"path": str(source)})}
-        elif len(requests) == 2:
-            assert f"仓库副本已就绪：{checkout}" in body["messages"][-1]["content"]
-            call = {"name": "edit_file", "arguments": json.dumps({"path": str(checkout / "article.md"),
-                                                               "old_text": "原文", "new_text": "合成修改"})}
-        else:
-            assert len(requests) == 3 and "+合成修改" in body["messages"][-1]["content"]
-            return httpx.Response(200, content=sse(event({"content": "只改了副本"}), event(finish="stop")))
-        call = {"index": 0, "id": f"tool-{len(requests)}", "function": call}
-        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls")))
-
-    mock_http(monkeypatch, provider)
-    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
-        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
-        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment,
-                "text": f"在 `{source}` 准备副本，把文章改成合成修改。"}
-        assert (await client.post("/send", json=body)).status == 200
-        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
-    ask.assert_awaited_once()
-    assert (source / "article.md").read_text() == "原文\n"
-    assert (checkout / "article.md").read_text() == "合成修改\n"
-    assert session_store.load_recent(key)[-1].assistant == "只改了副本"
-
-
-@pytest.mark.anyio
-async def test_side_effect_without_host_execution_is_not_sent():
-    run = AsyncMock()
-    tools = type("Tools", (), {"run": run})()
-    turn = free_engine.Turn(MODEL)
-    ok, result = await turn.invoke(tools, "run_command", {"cwd": "a", "command": "test"})
-    assert not ok and "没有活跃的宿主执行" in result
-    run.assert_not_awaited()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("budget", ["tokens", "wall", "exact_stop"])
-async def test_free_task_budget_stops_before_next_tool_and_preserves_checkpoint(rig, monkeypatch, budget):
-    from vococo.core import dispatch
-
-    key, adapter, runner, app = rig
-    monkeypatch.setenv("VOCOCO_TASK_DISPATCH_V2", "1")
-    monkeypatch.setenv("VOCOCO_TASK_CHAIN_TOKEN_BUDGET", "9")
-    monkeypatch.setattr(chats, "mode", lambda _: "task")
-    if budget == "wall":
-        monkeypatch.setattr(free_engine, "_MAX_EXECUTION_SECONDS", 0)
-    requests = []
-
-    def provider(req):
-        requests.append(req)
-        usage = {"usage": {"prompt_tokens": 7, "completion_tokens": 2}}
-        if budget == "exact_stop":
-            return httpx.Response(200, content=sse(event({"content": "合成回复完成"}), event(finish="stop"), usage))
-        call = {"index": 0, "id": "clock", "function": {"name": "get_current_time", "arguments": "{}"}}
-        return httpx.Response(200, content=sse(event({"tool_calls": [call]}), event(finish="tool_calls"), usage))
-
-    tool = AsyncMock(side_effect=AssertionError("预算用尽后不得运行工具"))
-    monkeypatch.setattr(free_engine.free_tools.Tools, "run", tool)
-    mock_http(monkeypatch, provider)
-    async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client, aclosing(adapter.receive()) as inbox:
-        segment = (await (await switch(client, key, "free", None)).json())["engine_segment"]
-        body = {"conv": key, "expected_model": MODEL, "engine_segment": segment, "text": "核对合成结果"}
-        response = await client.post("/send", json=body)
-        assert response.status == 200, await response.text()
-        await runner._handle(adapter, await asyncio.wait_for(anext(inbox), 3))
-    tool.assert_not_awaited()
-    assert len(requests) == (0 if budget == "wall" else 1)
-    completed = budget == "exact_stop"
-    assert ("合成回复完成" if completed else "预算") in session_store.load_recent(key)[-1].assistant
-    execution = dispatch.current(key)
-    checkpoint = session_store._conn().execute("SELECT free_execution_id,free_checkpoint FROM turns WHERE id=?",
-                                               (execution["turn_id"],)).fetchone()
-    assert checkpoint[0] == execution["id"] and execution["state"] == ("completed" if completed else "failed")
-    assert json.loads(checkpoint[1])["status"] == ("model_stopped" if completed else "budget")
-    assert dispatch.usage_tokens(execution["root_id"]) == (0 if budget == "wall" else 9)
+    try:
+        async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
+            text = f"/clarify {pending.clarify_id} 0"
+            body = {"conv": key, "text": text, "engine_segment": session_store.engine_context(key)["segment"]}
+            assert (await client.post("/send", json=body)).status == 409
+            assert not pending.event.is_set()
+    finally:
+        clarify.abandon(pending.clarify_id)
 
 
 def test_isolated_model_switch_does_not_leak_old_history(rig):

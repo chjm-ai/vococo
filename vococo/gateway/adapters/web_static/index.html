@@ -1354,9 +1354,13 @@ function renderChatEngine(){
   control.value=free ? "free" : "sdk";
   $("#chatEngineBox").hidden=!S.models.chat_engine_switchable && !free;
   control.disabled=chatEngineBusy();
-  control.options[1].disabled=!free && !S.models.free_engine_available;
+  const directOnly=S.models.free_engine_capabilities?.sdk_compatible===false;
+  control.options[0].disabled=free && directOnly;
+  control.options[1].disabled=!S.models.free_engine_available;
   const hint=$("#chatEngineHint");
   hint.textContent=control.disabled ? "当前操作结束后可切换引擎。" :
+    free && !S.models.chat_engine_switchable ? "自研仅用于聊天，继续此任务请切回 Claude SDK。" :
+    directOnly ? "当前模型的 API 通道只用于自研聊天。" :
     control.options[1].disabled ? "当前模型未接入自研引擎，先切换到支持的模型。" : "";
   hint.hidden=!hint.textContent;
 }
