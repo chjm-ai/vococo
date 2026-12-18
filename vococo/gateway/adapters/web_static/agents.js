@@ -42,16 +42,29 @@ S.agents = [];
 S.agentListState = "loading";
 S.agentPanelTab = localStorage.getItem("vococo_agent_tab") || "feed";
 S.agentPanelOn = localStorage.getItem("vococo_agent_panel") === "1";   // 面板开关记住上次选择(跨会话)
-async function loadAgents(){
-  const token=S.token;
+let agentListRequest=0;
+function prefetchAgentList(request){
+  return {order:++agentListRequest,response:request("/agents").catch(()=>null)};
+}
+async function loadAgents(prefetched){
+  const token=S.token, order=prefetched?.order ?? ++agentListRequest;
+  const current=()=>token===S.token && order===agentListRequest;
+  if(!current()) return;
   try{
-    const r=await api("/agents"), d=await r.json();
-    if(token!==S.token) return;
-    if(!r.ok || !Array.isArray(d.agents)) throw new Error("Agent 列表读取失败");
+    let r=prefetched ? await prefetched.response : null;
+    if(!current()) return;
+    if(!r?.ok) r=await api("/agents");
+    if(!r.ok) throw new Error("Agent 列表读取失败");
+    const d=await r.json();
+    if(!current()) return;
+    if(!Array.isArray(d.agents)) throw new Error("Agent 列表读取失败");
     S.agents=d.agents;
+    S.sidebarAgentCache=[];
     S.agentListState="ready";
+    // 只缓存侧栏展示身份，不缓存权限配置、简介或工作状态。
+    idbSet("sidebar-agents",d.agents.map(({id,name,avatar,main_conv,project_hash})=>({id,name,avatar,main_conv,project_hash})));
   }catch(e){
-    if(token!==S.token) return;
+    if(!current()) return;
     S.agentListState="error";  // 保留上次成功列表
   }
   patchAgentTitles(S.convs);
@@ -59,6 +72,8 @@ async function loadAgents(){
   if(typeof updateEmpty==="function" && $("#empty").style.display==="flex") updateEmpty();   // 欢迎屏可能先按默认样子画了
 }
 function agentById(id){ return S.agents.find(a=>a.id===id) || null; }
+function sidebarAgents(){ return S.agents.length ? S.agents : (S.sidebarAgentCache || []); }
+function sidebarAgentById(id){ return sidebarAgents().find(a=>a.id===id); }
 function agentByMainConv(conv){ return S.agents.find(a=>a.main_conv===conv) || null; }
 // 会话属于哪个 Agent:项目会话按项目哈希;定时任务会话按任务的 agent_id;主会话 = 通用
 function agentForConv(conv){
@@ -91,7 +106,7 @@ async function agentPost(path, body){
 // 子会话 = 该 Agent 名下的独立会话(不含主会话——它固定在展开后第一行,见 buildAgentMainRow);通用 Agent 收不属于任何项目的会话
 function agentOwnsConv(a, conv){
   if(conv==="main" || conv===a.main_conv) return false;
-  const owner=agentForConv(conv);
+  const owner=agentForConv(conv) || sidebarAgentById(findConv(conv)?.agent_id);
   if(owner) return owner.id===a.id;
   const h=convProject(conv);
   return a.id==="general" ? h===null : h===a.project_hash;
@@ -113,7 +128,7 @@ function agentConvs(a){
 // agent_id 指向已不存在的 Agent 也算无主,别让任务凭空消失
 function agentTasks(a){
   return ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned
-    && ((t.agent_id && agentById(t.agent_id)) ? t.agent_id===a.id : a.id==="general"));
+    && ((t.agent_id && sidebarAgentById(t.agent_id)) ? t.agent_id===a.id : a.id==="general"));
 }
 function agentMainItem(a){
   return S.convs.find(c=>c.conv===a.main_conv) || S.sidebarPages?.conversations?.head.agent_summary[a.id]?.main || {conv:a.main_conv};
@@ -169,11 +184,14 @@ function agentKey(a){ return "agent:"+a.id; }
 // 「项目」Tab 的分组仍用 sidebar.js 的 CONV_SHOW_MAX。
 const AGENT_CONV_SHOW_MAX = 4;
 function renderAgentsTab(box, inCall){
-  if(!S.agents.length){ box.append(sideTabEmpty("加载中…")); return; }
-  withConvLookupIndex(()=>{ for(const a of S.agents) renderAgentGroup(box, a, inCall); });
+  const agents=sidebarAgents();
+  if(!agents.length){ box.append(sideTabEmpty("加载中…")); return; }
+  const cached=!S.agents.length;
+  withConvLookupIndex(()=>{ for(const a of agents) renderAgentGroup(box, a, inCall, cached); });
+  if(cached) return;  // 旧身份没有用于创建会话的实时归属。
   const add=el("div","projgrp projadd"); add.textContent="＋ 新建 Agent…"; add.onclick=openAgentModal; box.append(add);
 }
-function renderAgentGroup(box, a, inCall){
+function renderAgentGroup(box, a, inCall, cached=false){
   const convs=agentConvs(a);
   // 后台任务按 agent_id 归属(见 agentTasks),无主的归总助理,和会话按最后活跃时间混排
   const tasks=agentTasks(a).filter(t=>S.convFilter==="archived" ? t.archived : S.convFilter==="active" ? !t.archived : true);
@@ -194,6 +212,7 @@ function renderAgentGroup(box, a, inCall){
   if(unread){ const b=el("span","agbadge"); b.textContent=unread>9?"9+":String(unread); av.append(b); }
   h.append(av);
   const nm=el("span","pgname"); nm.textContent=a.name; h.append(nm);
+  if(cached){ h.setAttribute("aria-disabled","true"); box.append(h); return; }
   // 箭头只在有子会话时显示;隐藏时仍占位(visibility),右侧「＋」不跟着挪
   const caret=el("span","pgcaret"+(hasChildren?"":" agnone"));
   caret.append(el("span","chev"+(open?" down":"")));
@@ -227,7 +246,7 @@ function renderAgentGroup(box, a, inCall){
 // 「最近」Tab 每行前面的 Agent 头像(sidebar.js renderRecentTab):结构同 Agent 行,工作中蹦跳 + 「···」气泡;
 // 找不到归属(无项目的普通会话、无主任务、Agent 已删)一律算总助理,和 Agent Tab 的归属口径一致
 function convAgentAvatar(row, conv, busy){
-  const a=agentForConv(conv) || agentById("general");
+  const a=agentForConv(conv) || sidebarAgentById(findConv(conv)?.agent_id) || sidebarAgentById("general");
   const av=el("span","agavwrap");
   av.innerHTML='<span class="agjump">'+avatarSvg(a&&a.avatar)+(busy?'<span class="agbub"><i></i><i></i><i></i></span>':'')+'</span>';
   const waiting=!busy && sidebarPendingSends.has(conv);

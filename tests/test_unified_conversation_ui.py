@@ -930,7 +930,7 @@ def test_sidebar_send_feedback_precedes_request_without_claiming_work_started():
     agents = STATIC_AGENTS.read_text(encoding="utf-8")
     composer = STATIC_SIDEBAR.with_name("composer.js").read_text(encoding="utf-8")
     send = composer[composer.index("async function send("):composer.index("async function sendCmd(")]
-    assert send.index("showSidebarSendFeedback(sendConv,") < send.index("await postComposerTurn(payload)")
+    assert send.index("showSidebarSendFeedback(sendConv,") < send.index("await postComposerTurn(payload,")
     assert send.index("endSidebarSend(sendConv,clientRequestId)") > send.index("if(!sendError)")
     queued = composer[composer.index("async function refreshPending("):composer.index('$("#composer").onsubmit')]
     assert "postComposerTurn" not in queued

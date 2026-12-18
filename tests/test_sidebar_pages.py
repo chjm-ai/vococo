@@ -209,7 +209,7 @@ def _run_sidebar_state(case):
     subprocess.run([node, "-e", source + r'''
 const assert=require('node:assert/strict'), a={id:'a',main_conv:'agent-main'};
 const S={convFilter:'active',convs:[],voiceSidebar:{tasks:[]},pendingReview:{},live:{},sidebarPages:{}};
-const isChatConversation=()=>false, isChildTask=()=>false, agentById=()=>a, sidebarConvLive=c=>!!S.live[c]?.started;
+const isChatConversation=()=>false, isChildTask=()=>false, sidebarAgentById=()=>a, sidebarConvLive=c=>!!S.live[c]?.started;
 const findConv=conv=>sidebarListRow(conv) || S.searchConvs?.find(c=>c.conv===conv);
 const agentOwnsConv=(a,c)=>c!=='agent-main', patchAgentTitles=()=>{}, scheduleConvsRender=()=>{};
 let reads=[], reply; const api=url=>{reads.push(url);return new Promise(r=>reply=d=>r({ok:true,json:async()=>d}));};
@@ -324,3 +324,83 @@ const findConv=conv=>conv==="task-row"?{task_id:"t"}:null;
 })().catch(e=>{console.error(e);process.exitCode=1});
 '''
     subprocess.run([node, "-e", script], check=True)
+
+
+@pytest.mark.parametrize("status", [200, 401, 503])
+def test_sidebar_boot_parallel_reads_respect_auth_and_ignore_cached_activity(status):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行侧栏启动逻辑")
+    static = Path(__file__).parents[1] / "vococo/gateway/adapters/web_static"
+    core = (static / "app-core.js").read_text()
+    source = core[core.index("async function api("):core.index("function setServiceState(")]
+    source += core[core.index("let sidebarBoot;"):core.index('$("#loginBtn").onclick')]
+    script = source + r'''
+const assert=require('node:assert/strict'), status=Number(process.argv[1]);
+const S={token:'test',convFilter:'all',agents:[]}, elements={}, $=k=>k==='#bootSkip'?null:elements[k]??={style:{},classList:{add(){}}};
+let cachedPage, streamOpened=false, agentLoads=0;
+const localStorage={getItem:k=>k==='vococo_token'?'test':null,setItem(){}};
+const document={readyState:'interactive'}, location={search:''};
+const page={filter:'all',totals:{recent:1},main:{},conversations:[{conv:'a'}],agent_summary:{general:{working:[{conv:'a'}]}}};
+const sidebarPageUrl=k=>k==='tasks'?'/voice/sidebar':'/conversations';
+const idbGet=async k=>k==='convs'?page:[{id:'general',name:'总助理'}];
+const applyConvs=d=>{if(d!==page) cachedPage=d;};
+const setServiceState=s=>S.serviceState=s, clearWrap=()=>{}, idbSet=()=>{}, renderConvs=()=>{};
+const loadExpanded=()=>S.expanded=new Set(), prefetchHistories=()=>{}, initPush=()=>{}, connectTaskStreamOnce=()=>{};
+const openCallView=()=>Promise.resolve(), updateFilterBtn=()=>{}, initVoiceSelect=()=>{};
+const loadPrefs=()=>{}, loadProjects=()=>{}, loadCommands=()=>{}, loadVoiceOmniConfig=()=>{}, loadCronSidebar=()=>{};
+const prefetchAgentList=request=>request('/agents');
+const loadAgents=async r=>{assert.equal((await r).status,200); agentLoads++;};
+const loadVoiceSidebar=()=>{};
+S.tabLastFetch={};
+const pending=new Map();
+const fetch=(url,opts)=>new Promise(resolve=>pending.set(url,{resolve,opts}));
+const connect=()=>{streamOpened=true;};
+(async()=>{
+  const previous=api('/old').catch(error=>error.name);
+  const boot=tryEnter();
+  assert.deepEqual([...pending.keys()],['/old','/conversations','/agents']);
+  const agents=pending.get('/agents'); agents.resolve({ok:true,status:200});
+  pending.get('/old').resolve({status:401});
+  assert.equal(await previous,'AbortError');
+  await new Promise(setImmediate);
+  assert.equal(streamOpened,false); assert.equal(agentLoads,0);
+  assert.equal(cachedPage.totals,null); assert.equal(S.serviceState,'cached');
+  pending.get('/conversations').resolve({ok:status===200,status,json:async()=>page});
+  await boot; await new Promise(setImmediate);
+  assert.equal(streamOpened,status===200);
+  assert.equal(agentLoads,Number(status===200));
+  if(status!==200) assert.equal(agents.opts.signal.aborted,true);
+  if(status===401){assert.equal($('#app').hidden,true);assert.equal(S.sidebarAgentCache.length,0);}
+  if(status===503) assert.equal(S.serviceState,'offline');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    subprocess.run([node, "-e", script, str(status)], check=True, timeout=10)
+
+
+def test_agent_boot_prefetch_falls_back_and_cannot_overwrite_new_read():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行 Agent 列表预取")
+    static = Path(__file__).parents[1] / "vococo/gateway/adapters/web_static/agents.js"
+    source = static.read_text()
+    script = source[source.index("let agentListRequest="):source.index("function agentById(")] + r'''
+const assert=require('node:assert/strict'), S={token:'test'};
+const patchAgentTitles=()=>{}, renderConvs=()=>{}, syncAgentHeader=()=>{}, renderProjSelChip=()=>{};
+const writes=[], idbSet=(k,data)=>writes.push(data);
+const response=name=>({ok:true,json:async()=>({agents:[{id:'a',name,permission:'full'}]})});
+let apiReads=0;
+const api=async()=>{apiReads++;return response('新身份');};
+(async()=>{
+  let deliverOld;
+  const old=prefetchAgentList(()=>new Promise(resolve=>deliverOld=resolve));
+  const loading=loadAgents(old);
+  await loadAgents();
+  deliverOld(response('旧身份')); await loading;
+  assert.equal(S.agents[0].name,'新身份'); assert.equal(writes.length,1);
+  assert.equal('permission' in writes[0][0],false);
+  await loadAgents(prefetchAgentList(()=>Promise.reject(Error('网络断开'))));
+  assert.equal(S.agentListState,'ready'); assert.equal(apiReads,2);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    subprocess.run([node, "-e", script], check=True, timeout=10)

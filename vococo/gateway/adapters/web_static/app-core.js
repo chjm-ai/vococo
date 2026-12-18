@@ -303,16 +303,21 @@ function turnEventsSet(tid, events){
 
 // ── API ─────────────────────────────────────────────────────────────────
 async function api(path, opts={}, {trackService=true}={}){
-  opts.headers = Object.assign({"X-Auth-Token": S.token}, opts.headers||{});
+  const boot=sidebarBoot, token=S.token;
+  opts.headers = Object.assign({"X-Auth-Token": token}, opts.headers||{});
+  const current=()=>boot===sidebarBoot && token===S.token;
   let r;
   try{ r = await fetch(path, opts); }
   catch(e){
     // 自己主动取消的请求(切走会话时中止过期 /history,见 openConv)不是断网,别亮离线
-    if(trackService && !(e && e.name==="AbortError")) setServiceState("offline");
+    if(current() && trackService && e?.name!=="AbortError") setServiceState("offline");
     throw e;
   }
-  if(r.status===401){ showLogin(); throw new Error("401"); }
-  if(trackService) setServiceState(r.status>=500 ? "offline" : "online");
+  if(r.status===401){
+    if(!current()) throw new DOMException("登录状态已改变", "AbortError");
+    showLogin(); throw new Error("401");
+  }
+  if(current() && trackService) setServiceState(r.status>=500 ? "offline" : "online");
   return r;
 }
 
@@ -335,40 +340,62 @@ function setServiceState(state){
 // 不再在聊天输入框上方浮一个圆球——那个入口跟侧栏那行重复,已按用户要求去掉。
 
 // ── 登录 ────────────────────────────────────────────────────────────────
+let sidebarBoot;
 function showLogin(){
+  sidebarBoot?.abort();
+  sidebarBoot=null;
+  S.sidebarAgentCache=[];
   if(typeof resetComposerPrompts==="function") resetComposerPrompts();
   $("#login").style.display="flex"; $("#app").hidden=true;
   const bs=$("#bootSkip"); if(bs) bs.remove();  // 摘掉早期"跳过闪烁"那段强制样式,否则 #app 会被 !important 钉在显示状态
   if(S.es){S.es.close();S.es=null;}
 }
+async function paintCachedSidebar(signal,scriptsReady,canApplyConvs){
+  const [convs,agents]=await Promise.all([idbGet("convs"),idbGet("sidebar-agents"),scriptsReady]);
+  if(signal.aborted) return false;
+  const hasAgents=!S.agents.length && Array.isArray(agents) && agents.length>0;
+  if(hasAgents) S.sidebarAgentCache=agents;
+  // 只画缓存里的身份和标题，不恢复旧的工作汇总，也不触发旧游标翻页。
+  const hasConvs=canApplyConvs() && convs && (!convs.filter || convs.filter===S.convFilter);
+  if(hasConvs) applyConvs({...convs,totals:null});
+  else if(hasAgents) renderConvs();
+  if((hasConvs || hasAgents) && canApplyConvs() && S.serviceState!=="offline") setServiceState("cached");
+  return Boolean(hasConvs || hasAgents);
+}
 async function tryEnter(){
-  // 有缓存口令时,首帧就已经靠 #bootSkip 样式把口令页藏起来、#app 显示出来了(见 </head> 后那段内联脚本)。
-  // 这里立刻把内容区铺成骨架屏,不要空等——避免"口令消失→空白/欢迎屏→数据陆续到位"的中间闪烁态。
+  sidebarBoot?.abort();
+  const boot=sidebarBoot=new AbortController();
+  let entered=false, warm=false;
+  const token=S.token, initialConv=S.conv, initialSurface=S.surface;
+  try{ warm=token===localStorage.getItem("vococo_token"); }catch(e){}
   clearWrap(); $("#empty").style.display="none"; $("#convLoading").classList.add("on");
-  // 服务端偏好(/prefs)要等到下面的 secondary 批次才拉回来,首屏这次沿用
-  // localStorage 缓存的上次 filter(跟主题缓存同一个套路)——命中"active"/
-  // "archived" 时直接让后端只回那一半,省掉归档堆积后的越境传输量。
-  try{ const cf = localStorage.getItem("vococo_conv_filter"); if(cf) S.convFilter = cf; }catch(e){}
-  const cachedConvs = await idbGet("convs");
-  if(cachedConvs){ applyConvs(cachedConvs); setServiceState("cached"); }  // 缓存先画,但明确不是已同步数据
+  try{ const cf=localStorage.getItem("vococo_conv_filter"); if(cf) S.convFilter=cf; }catch(e){}
+  loadExpanded();
+  if(localStorage.getItem("vococo_expanded")===null) S.expanded.add("__default__");
+  const startedAt=S.sidebarRevision||0;
+  const request=path=>fetch(path,{headers:{"X-Auth-Token":token},signal:boot.signal});
+  const page=request(sidebarPageUrl("conversations"));
+  // 已保存口令的刷新不必等列表或磁盘缓存，先并行请求 Agent 身份。
+  const agents=warm ? prefetchAgentList(request) : undefined;
+  const scriptsReady=document.readyState!=="loading" || new Promise(resolve=>
+    window.addEventListener("DOMContentLoaded",resolve,{once:true}));
+  const cached=warm ? paintCachedSidebar(boot.signal,scriptsReady,()=>!entered).catch(()=>false) : Promise.resolve(false);
   try{
-    const sidebarStartedAt=S.sidebarRevision||0;
-    const r = await fetch(sidebarPageUrl("conversations"), {headers:{"X-Auth-Token":S.token}});
+    const r=await page;
+    if(boot.signal.aborted) return;
     if(r.status===401){ $("#loginErr").textContent="口令错误"; showLogin(); return; }
     if(!r.ok) throw new Error("HTTP "+r.status);
-    const d = await r.json();
-    // /conversations 与脚本并行下载,但不能在 composer/voice 尚未就绪时调用首页入口。
-    if(document.readyState==="loading") await new Promise(resolve=>window.addEventListener("DOMContentLoaded", resolve, {once:true}));
+    const d=await r.json();
+    await scriptsReady;
+    if(boot.signal.aborted) return;
+    entered=true;
     setServiceState("online");
-    idbSet("convs", d);   // 落盘,下次刷新页面秒出侧栏
-    localStorage.setItem("vococo_token", S.token);
+    idbSet("convs", d);
+    localStorage.setItem("vococo_token", token);
     $("#login").style.display="none"; $("#app").hidden=false;
     connect(); initPush();
     connectTaskStreamOnce();  // 启动任务 SSE,让聊天输入框顶部状态条也能实时更新
-    const hasSavedExpanded = localStorage.getItem("vococo_expanded") !== null;
-    loadExpanded();
-    if(!hasSavedExpanded){ S.expanded.add("__default__"); }  // 从没手动折叠过 → 默认项目首次展开
-    applyConvs(d,false,sidebarStartedAt);   // 这次 /conversations 顺便验证了口令,数据直接拿来用,不用再多打一次
+    applyConvs(d,false,startedAt);   // 登录回执直接用作侧栏首屏，不再重复请求。
     prefetchHistories();   // 只安装用户指向某个会话时的空闲预取
     // 独立窗口打开的工作台(?view=workbench,见 workbench.js 的 wb-win-btn):跳过通话视图,
     // 直接落地工作台内容区。sb-collapsed 把桌面侧边栏收起到宽度 0(跟手动收起是同一套
@@ -376,12 +403,14 @@ async function tryEnter(){
     // wb-standalone 只用来藏"独立窗口"按钮本身,不做二次开窗。
     // 通知冷启动没有已打开的页面接收 SW 消息，改由通知 URL 恢复任务会话。
     const pushConv=new URLSearchParams(location.search).get("conv")||"";
+    loadAgents(agents); loadVoiceSidebar();
     let primary;
     if(S.standaloneWorkbench){ document.body.classList.add("wb-standalone", "sb-collapsed"); primary=vococoLazy.run("workbench", ()=>openWorkbench()); }
-    else if(/^(session|task):[\w-]+$/.test(pushConv)) { primary=openConv(pushConv,true); }
-    else { primary=openCallView(); }  // 默认进入统一对话视图:文本和语音共用一个输入区,主会话入口不再单独占一行。
-    // 侧边栏用得到的次要数据(主题偏好/项目列表/模型/斜杠命令)并行去拉,不再堵在落地页前面。
-    loadAgents(); loadVoiceSidebar(); // Agent 身份与全局状态用于当前侧栏
+    else if(S.conv===initialConv && S.surface===initialSurface){
+      if(/^(session|task):[\w-]+$/.test(pushConv)) primary=openConv(pushConv,true);
+      else primary=openCallView();
+    }
+    // 偏好、项目等附加数据不挡首屏。
     await primary;
     const secondary = Promise.all([loadPrefs(), loadProjects(), loadCommands(), loadVoiceOmniConfig(), loadCronSidebar()])
       .then(updateFilterBtn).catch(()=>{});
@@ -393,8 +422,11 @@ async function tryEnter(){
     initVoiceSelect();
     renderConvs();  // 项目分组数据(loadProjects)到位后再补画一次侧栏分组
   }catch(e){
+    if(boot.signal.aborted) return;
     setServiceState("offline");
-    if(!cachedConvs) $("#loginErr").textContent="服务不可达，请稍后重试";
+    if(!await cached && !boot.signal.aborted) $("#loginErr").textContent="服务不可达，请稍后重试";
+  }finally{
+    if(!entered) boot.abort();
   }
 }
 $("#loginBtn").onclick = ()=>{ S.token = $("#pw").value.trim(); tryEnter(); };
