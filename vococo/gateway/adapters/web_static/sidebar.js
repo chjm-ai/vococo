@@ -596,15 +596,14 @@ function convProject(conv){
   const m = String(conv).replace(/^local-/,"").match(/^p([0-9a-f]+):/);
   return m ? m[1] : null;
 }
-// 取所有稍后处理行(含普通会话、语音和定时任务;不含主会话)。
+// 取普通会话和语音任务的稍后处理行(不含主会话)。
 // 返回 {ts,build} 而非会话对象本身,因为语音任务要用 buildVoiceTaskRow 渲染,跟
 // 普通会话的 buildConvRow 不是同一个函数(2026-07-29:语音任务开放置顶后补上,
 // 否则点了置顶按钮却不会真的挪进置顶区,是个死功能)。
 function pinnedConvs(inCall){
   const convItems = S.convs.filter(c=>!isChatConversation(c) && !isChildTask(c) && c.pinned && c.conv!=="main").map(c=>({ts:c.last_ts||0, build:()=>buildConvRow(c, inCall)}));
   const taskItems = ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && t.pinned).map(t=>({ts:t.last_ts||0, build:()=>buildVoiceTaskRow(t, inCall)}));
-  const cronItems = (S.cronJobs||[]).filter(j=>j.pinned).map(j=>({ts:j.last_ts||0, build:()=>buildCronJobRow(j, inCall)}));
-  return [...convItems, ...taskItems, ...cronItems].sort((a,b)=>(b.ts||0)-(a.ts||0));
+  return [...convItems, ...taskItems].sort((a,b)=>(b.ts||0)-(a.ts||0));
 }
 // 分组的存储键:默认项目用固定串,项目用其 hash
 function grpKey(hash){ return hash===null ? "__default__" : hash; }
@@ -820,7 +819,7 @@ const SIDE_TABS = [{key:"agents",label:"Agent"},{key:"cron",label:"定时"},{key
 const SIDE_TAB_REFRESH_MS = 30000;
 // 「稍后」「最近」还混了语音任务；「定时」只同步任务列表和 Agent 归属。
 const SIDE_TAB_REFRESHERS = {
-  pinned: () => Promise.all([loadConvs(), loadVoiceSidebar(), loadCronSidebar()]),
+  pinned: () => Promise.all([loadConvs(), loadVoiceSidebar()]),
   recent: () => Promise.all([loadConvs(), loadVoiceSidebar()]),
   cron: () => Promise.all([loadCronSidebar(), loadAgents()]),
   agents: () => Promise.all([loadConvs(), loadAgents(), loadCronSidebar(), loadVoiceSidebar()]),
@@ -853,7 +852,7 @@ function sideTabEmpty(text){ const e=el("div","tabempty"); e.textContent=text; r
 // 「置顶」Tab:扁平列表(不再是可折叠分组,Tab 本身就是入口),默认 20 条,点「更多」每次 +20
 function renderPinnedTab(box, inCall){
   const pc=pinnedConvs(inCall);
-  const total=S.sidebarPages ? fillSidebarScope("pinned",S.tabShown.pinned)+(S.cronJobs||[]).filter(j=>j.pinned).length : pc.length;
+  const total=S.sidebarPages ? fillSidebarScope("pinned",S.tabShown.pinned) : pc.length;
   if(!pc.length && !total){ box.append(sideTabEmpty("暂无稍后处理的会话")); return; }
   const shownN=Math.min(S.tabShown.pinned, pc.length);
   for(const it of pc.slice(0, shownN)){ const r=it.build(); if(r) box.append(r); }
@@ -1447,13 +1446,10 @@ const cronReminderSaves=new Set();
 function cronReminderMenuItems(job){
   const {job_id:id,reminders_enabled:current}=job;
   if(![null,true,false].includes(current)) return [];
-  const option=(value,label)=>({icon:"bell",label,keepOpen:true,cronReminderId:id,
-    run:button=>saveCronReminders(id,value,button)});
-  return [
-    ...(current!==true ? [option(true,"设为完成也提醒")] : []),
-    ...(current!==false ? [option(false,"关闭主动提醒")] : []),
-    ...(current!==null ? [option(null,"恢复默认提醒")] : []),
-  ];
+  const muted=current===false;
+  // 重新打开时恢复默认提醒策略，不额外开启常规完成通知。
+  return [{icon:"bell",label:muted?"打开主动提醒":"关闭主动提醒",keepOpen:true,cronReminderId:id,
+    run:button=>saveCronReminders(id,muted?null:false,button)}];
 }
 function closeCronReminderMenus(id){
   const item=`[data-cron-reminder-id="${CSS.escape(id)}"]`;
@@ -1753,9 +1749,6 @@ function openConvMenu(btn, conv, slim){
       reminders.onclick=ev=>{ ev.stopPropagation(); item.run(reminders); };
       m.append(reminders);
     }
-    const pin=el("button","cmitem"); pin.innerHTML=ic("pin")+(job.pinned?" 取消稍后处理":" 稍后处理");
-    pin.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); pinConv(conv, !job.pinned); };
-    m.append(pin);
     if(!slim){
       const edit=el("button","cmitem"); edit.innerHTML=ic("edit")+" 编辑";
       edit.onclick=ev=>{ ev.stopPropagation(); closeConvMenu(); if(job) openCronModal(job); };

@@ -504,7 +504,7 @@ function apStatsCard(st){
 
 // 定时:挂在这个 Agent 名下的任务;点行看该任务自己的会话
 function renderApTasks(body, a){
-  const jobs=(S.cronJobs||[]).filter(j=>!j.pinned && j.agent_id===a.id);
+  const jobs=(S.cronJobs||[]).filter(j=>j.agent_id===a.id);
   if(!jobs.length) body.append(apEmpty("还没有定时任务。"));
   for(const j of jobs){
     const row=el("div","aptask"+(S.conv===j.conv?" active":""));
@@ -551,7 +551,6 @@ function openApTaskMenu(btn, j, a){
   const others=S.agents.filter(x=>x.id!==a.id);
   apMenuAt(btn, [
     {icon:"grid", label:"在总览中查看", run:()=>openAutomationWorkbench(j.job_id)},
-    {icon:"pin", label:j.pinned?"取消稍后处理":"稍后处理", run:()=>pinConv(j.conv, !j.pinned)},
     {icon:"edit", label:"编辑", run:()=>openCronModal(j)},
     ...(typeof cronReminderMenuItems==="function" ? cronReminderMenuItems(j) : []),
     {icon:"zap", label:"试跑", run:()=>runCronNow(j)},

@@ -1,4 +1,4 @@
-"""真实浏览器验收定时任务的稍后处理入口及持久化。"""
+"""真实浏览器验收定时任务提醒切换与旧稍后标记兼容。"""
 import asyncio
 from pathlib import Path
 
