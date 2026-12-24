@@ -1,5 +1,82 @@
 const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
+
+async function cachedHistoryScenario(){
+  const conv='switch-cached-history', draft='local-switch-cached-history', originalFetch=window.fetch;
+  const old={id:701,user:'旧问题',assistant:'旧回复'};
+  const pending={id:702,user:'新问题',pending:true,draft:'旧草稿'};
+  const latest={id:702,user:'新问题',assistant:'最新完成的回复'};
+  const status=$('#latestHistoryStatus');
+  const check=(value,message)=>{if(!value) throw new Error(message);};
+  const displayed=()=>$('#wrap').textContent;
+  const requests=[];
+  const nextRequest=async()=>{
+    const until=performance.now()+4000;
+    while(!requests.length && performance.now()<until) await new Promise(resolve=>setTimeout(resolve,10));
+    check(requests.length,'未请求最新历史');
+    return requests.shift();
+  };
+  window.fetch=(path,options)=>{
+    if(path==='/history?conv='+conv+'&before=701'){
+      return Promise.resolve(new Response(JSON.stringify({turns:[{id:700,user:'更早的问题',assistant:'更早的回复'}]})));
+    }
+    if(path!=='/history?conv='+conv) return originalFetch(path,options);
+    return new Promise((resolve,reject)=>{
+      options.signal?.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+      requests.push((turns,status=200)=>resolve(new Response(JSON.stringify({turns,has_more:false}),{status})));
+    });
+  };
+  try{
+    await openConv(draft);
+    delete S.histCache[conv]; delete S.histPaging[conv];
+    await idbSet('hist:'+conv,[old,pending]); // 覆盖刷新后仅磁盘有历史的切回。
+    handleEvent({type:'done',conv,turn_id:702,text:latest.assistant});
+    const opened=openConv(conv);
+    const first=await nextRequest();
+    check(displayed().includes(old.assistant) && !displayed().includes(pending.draft),'同步前应显示旧回复，不应复活旧草稿');
+    check(status.dataset.state==='loading' && !status.hidden && getComputedStyle(status).display==='flex','旧回复下方缺少加载反馈');
+    check($('#wrap').nextElementSibling===status && !$('#convLoading').classList.contains('on'),'加载提示应位于消息尾部，不覆盖缓存');
+    await reloadHistory(true);
+    check(!requests.length,'打开中的重载应该延后，不能并行落入旧快照');
+    handleEvent({type:'done',conv,turn_id:702,text:latest.assistant});
+    first([old,pending]);
+    const refreshed=await nextRequest();
+    check(!status.hidden && !displayed().includes(pending.draft),'终态撞上旧请求时不要闪回草稿');
+    refreshed([old,latest]);
+    await opened;
+    check(displayed().includes(latest.assistant) && status.hidden,'更新成功后应补齐最新回复并收起提示');
+    (await nextRequest())([old,latest]);
+    const until=performance.now()+4000;
+    while(S.historyRefreshPending?.[conv] && performance.now()<until) await new Promise(resolve=>setTimeout(resolve,10));
+    check(!S.historyRefreshPending?.[conv],'延后的刷新应正常完成');
+
+    const failed=openConv(conv);
+    (await nextRequest())(null,500);
+    await failed;
+    check(displayed().includes(latest.assistant) && status.dataset.state==='error','失败时应保留内容并退出加载状态');
+
+    const abandoned=openConv(conv);
+    await nextRequest();
+    await openConv(draft);
+    await abandoned;
+    check(status.hidden && !displayed().includes(latest.assistant),'切走后旧请求不得污染新会话');
+
+    histCacheSet(conv,[old,pending]);
+    S.histPaging[conv]={loading:false,hasMore:true};
+    const failedSnapshot=openConv(conv);
+    (await nextRequest())(null,500);
+    await failedSnapshot;
+    await loadEarlierHistory();
+    check(displayed().includes('更早的回复') && !displayed().includes(pending.draft),'上翻旧历史不能复活草稿');
+
+    histCacheSet(conv,[pending]);
+    const failedWithoutMessages=openConv(conv);
+    (await nextRequest())(null,500);
+    await failedWithoutMessages;
+    check(!status.hidden && status.dataset.state==='unavailable','没有可用缓存时也要提示加载失败');
+  }finally{ window.fetch=originalFetch; }
+}
+
 (async()=>{
   const [origin,token]=process.argv.slice(2);
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})});
@@ -109,7 +186,8 @@ const assert=require('node:assert/strict');
       assert.equal(await page.evaluate(()=>S.historyRefreshPending?.['agent-feed']),undefined);
       await page.unroute('**/history?conv=agent-feed');
     }
+    await page.evaluate(cachedHistoryScenario);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({ok:true,scenarios:9}));
+    console.log(JSON.stringify({ok:true,scenarios:10}));
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

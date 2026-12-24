@@ -933,8 +933,12 @@ function handleEvent(e){
      /^(?:(?:mcp__vococo__|mcp_vococo[-_]web_))?prepare_repository$/.test(e.name)){
     refreshGitQuiet(e.conv);
   }
-  // 会话有新回合 → 历史已变,作废其缓存(含磁盘),下次打开会重新拉取
-  if(e.type==="done"||e.type==="message"){ delete S.histCache[e.conv]; idbDel("hist:"+e.conv); }
+  // 已落库的普通回复保留旧快照供切回时先显示；命令消息可能清空历史，仍立即作废。
+  if(e.type==="done" && e.turn_id!=null){
+    if(e.conv===S.histLoading && S.histAbort) S.histAbort.historyChanged=true;
+  }else if(e.type==="done" || e.type==="message"){
+    delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
+  }
   // 维护每会话"进行中"缓冲:无论前台/后台都记录,切回该会话时可完整重建流式气泡
   if(STREAMY.indexOf(e.type)>=0){ bufPush(e.conv, e); markLive();
     if(e.type==="start" && !("elapsed" in e)){
@@ -1212,7 +1216,7 @@ function maybeReplayStream(conv){
       const e=buf[i]; if(e.type==="user" && !e.from_outbox) continue;
       applyStreamEvent(e);
     }
-    scrollDown(true);  // 接回来的内容跟在刚渲染完的历史后面,补一次滚到底
+    scrollDown();  // 仍在看底部才跟随；别把已向上翻历史的用户拉回去。
   }else{
     S.stream=null;
     for(const e of buf){
