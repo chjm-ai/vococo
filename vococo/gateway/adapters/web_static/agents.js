@@ -171,7 +171,7 @@ function agentUnread(a, pinnedOnly=false){
   for(const c of items.values()){
     const snapshot=busy.get(c.conv), kind=c.task_id || c.conv?.startsWith("task:") ? "tasks" : "conversations";
     const change=S.sidebarReviews?.get(c.conv), since=S.sidebarPages[kind]?.startedAt ?? 0;
-    const local=change && change.at>since;
+    const local=change && (change.awaitingRead || change.at>since);
     const running=agentItemBusy(c) || (snapshot && agentSnapshotBusy(snapshot));
     // 旧搜索/更多页不代表本次全局快照。没有后续事件时直接使用服务端计数。
     if(!local && !running && !snapshot) continue;
