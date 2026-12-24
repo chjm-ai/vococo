@@ -950,6 +950,7 @@ def cancel(task_id: str) -> bool:
         if t is not None:
             scope = _foreground_scopes.get(t)
             if scope is not None:
+                session_store.mark_outbox_cancelled(row["session_key"])
                 scope.cancel()
             else:
                 t.cancel()
@@ -993,16 +994,24 @@ async def heal_after_restart() -> None:
             else:
                 print(f"[task_runner] 研究 {task_id} 对账失败:{error}", flush=True)
         protected.add(task_id)
+    # 网页追问借用任务执行槽，但不属于原后台派单。按聊天库终态释放，重发由网页队列负责。
+    for row in tasks.list_running():
+        if row["id"] in protected:
+            continue
+        if result := session_store.web_task_result(row):
+            status, text = result
+            clean, summary = _split_summary_tag(text)
+            tasks.finish(row["id"], status, clean, summary or _summarize(clean))
     terminal_ids.extend(row["id"] for row in tasks.mark_orphans_failed(exclude_ids=protected))
-    # 通知会让出事件循环；必须先清空旧队列，避免此时派发普通任务又拉起旧研究。
-    for task_id in terminal_ids:
-        await task_events.emit_terminal(task_id)
-    task_events.recover_agy_results()
-    delegation.wake()  # 包括上次已终态但回执尚未确认的任务。
+    # 通知会让出事件循环；先清理旧执行，不能把通知期间新开始的网页重发判为中断。
     from . import dispatch as dispatching
 
     if dispatching.enabled():
         dispatching.recover()
+    for task_id in terminal_ids:
+        await task_events.emit_terminal(task_id)
+    task_events.recover_agy_results()
+    delegation.wake()  # 包括上次已终态但回执尚未确认的任务。
     _maybe_start_next()
 
 
