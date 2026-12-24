@@ -346,6 +346,35 @@ def test_global_hook_and_mcp_are_not_inherited(tmp_path, monkeypatch):
     assert not agy_trial.cli_config_is_clean()
 
 
+@pytest.mark.parametrize("name", ["plugins", "rules", "skills", "agents", "workflows"])
+def test_global_empty_extension_directory_is_safe(tmp_path, monkeypatch, name):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    directory = tmp_path / ".gemini/config" / name
+    directory.mkdir(parents=True)
+    assert agy_trial.cli_config_is_clean()
+    (directory / ".entry").touch()
+    assert not agy_trial.cli_config_is_clean()
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling_symlink"])
+def test_global_plugin_path_with_unexpected_type_is_blocked(tmp_path, monkeypatch, kind):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    plugins = tmp_path / ".gemini/config/plugins"
+    plugins.parent.mkdir(parents=True)
+    if kind == "file":
+        plugins.touch()
+    else:
+        target = tmp_path / "target"
+        if kind == "symlink":
+            target.mkdir()
+        plugins.symlink_to(target)
+    assert not agy_trial.cli_config_is_clean()
+
+
 @pytest.mark.anyio
 @pytest.mark.skipif(os.environ.get("RUN_REAL_AGY_TRIAL") != "1", reason="需本机登录 agy")
 @pytest.mark.parametrize("model", list(agy_trial.CHOICES))
