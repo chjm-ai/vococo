@@ -1987,7 +1987,7 @@ function renderTurns(turns, conv, opts={}){
   // 只有这次渲染真的产生了 DOM 变化(新轮/删轮/切会话)才强制滚底;静态会话被
   // reviveSSE(切标签页回来/网络恢复/窗口聚焦)重新拉一次历史但内容没变时,不该
   // 打断用户正在向上翻看历史的滚动位置(2026-08-18 修复:曾经无条件 scrollDown(true))。
-  if(changed && !preserveScroll) scrollDown(true);
+  if(changed && !preserveScroll) scrollDown(true, opts.smoothScroll);
   if(preserveScroll && oldAnchor && oldAnchor.isConnected){
     // 向顶部插入更早轮次后,把原来第一轮的位置顶回来,避免加载历史时画面跳动。
     const delta=oldAnchor.getBoundingClientRect().top-oldAnchorTop;
@@ -2314,7 +2314,12 @@ async function openConv(conv, silentGroup, inCall=false){
       histCacheSet(conv, turns);
       idbSetHist(conv, turns);  // 落盘,下次刷新页面这个会话也能秒开
       // renderTurns 内部按轮 diff,没变的轮直接跳过——不用再在这里整包比对一次
-      renderTurns(turns, conv, {checklist:d.checklist, preserveScroll:showingCached && !followMessageBottom});
+      const lastCachedId=cachedTurns?.at(-1)?.id;
+      const appendedReply=lastCachedId!=null && turns.some(turn=>!turn.pending && turn.id>lastCachedId);
+      renderTurns(turns, conv, {
+        checklist:d.checklist, preserveScroll:showingCached && !followMessageBottom,
+        smoothScroll:appendedReply && !scrollForce,  // 缓存还没完成初次定位时不要从会话顶部起滚。
+      });
     }catch(e){
       // 被新一轮打开中止(切走了)→ 骨架屏/流式门控归新一轮管,别在这里动
       if(!owns()) return;

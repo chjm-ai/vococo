@@ -74,6 +74,49 @@ async function cachedHistoryScenario(){
     (await nextRequest())(null,500);
     await failedWithoutMessages;
     check(!status.hidden && status.dataset.state==='unavailable','没有可用缓存时也要提示加载失败');
+
+    const tallOld={...old,assistant:'旧段落\n\n'.repeat(50)};
+    const tallLatest={...latest,assistant:'新段落\n\n'.repeat(35)};
+    const frame=()=>new Promise(requestAnimationFrame);
+    const paint=async()=>{await frame(); await frame();};
+    const messages=$('#messages'), distance=()=>messages.scrollHeight-messages.clientHeight-messages.scrollTop;
+    const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+    for(const mode of ['append','reading','unchanged']){
+      histCacheSet(conv,[tallOld]);
+      const opened=openConv(conv), respond=await nextRequest();
+      await paint();
+      check(distance()<=1,'先定位到缓存末尾');
+      if(mode==='reading'){ messages.scrollTop=300; await paint(); }
+      const previous=messages.scrollTop;
+      respond(mode==='unchanged'?[tallOld]:[tallOld,tallLatest]);
+      await opened;
+      if(mode==='append') scrollDown(true);  // 同帧流式重放也会请求跟随底部。
+      await frame();
+      if(mode==='append' && !reduced){
+        check(messageScrollFrame && distance()>1,'补齐消息后应有可见的滚动过程');
+        const until=performance.now()+2000;
+        while(messageScrollFrame && performance.now()<until) await frame();
+      }else{
+        check(!messageScrollFrame,'阅读旧消息、无新增或减少动效时不应播放动画');
+      }
+      if(mode==='reading') check(Math.abs(messages.scrollTop-previous)<=1,'阅读位置不应被拉回底部');
+      else check(distance()<=1,'跟随模式应落在最新消息底部');
+    }
+    if(!reduced){
+      messages.scrollTop-=20;
+      lastMessageScrollTop=messages.scrollTop;
+      scrollDown(true,true);
+      await frame();
+      check(messageScrollFrame,'小幅上翻前应存在滚动动画');
+      lastMessageScrollTop=messages.scrollTop;
+      messages.scrollTop-=10;
+      trackMessageScroll();
+      check(!messageScrollFrame && !followMessageBottom,'不足 80 像素的主动上翻也应终止动画');
+    }
+    scrollDown(true,true);
+    await openConv(draft);
+    await frame();
+    check(!messageScrollFrame,'换会话后不能启动上一会话排队的滚动动画');
   }finally{ window.fetch=originalFetch; }
 }
 

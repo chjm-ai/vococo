@@ -373,9 +373,16 @@ async function loadAuthedImg(im, url, thumb){
   const o = await fetchCachedBlobUrl(full);
   if(o) im.src=o;
 }
-let scrollPending=false, scrollForce=false;
+let scrollPending=0, scrollForce=false, scrollSmooth=false, messageScrollFrame=0;
 let followMessageBottom=true, lastMessageScrollTop=0;
+function stopMessageScroll(){
+  if(messageScrollFrame) cancelAnimationFrame(messageScrollFrame);
+  messageScrollFrame=0;
+  if(scrollPending) cancelAnimationFrame(scrollPending);
+  scrollPending=0; scrollForce=false; scrollSmooth=false;
+}
 function resetMessageScroll(){
+  stopMessageScroll();
   followMessageBottom=true;
   lastMessageScrollTop=$("#messages").scrollTop;
   messageLayoutObserver.observe($("#wrap"));
@@ -387,7 +394,9 @@ function trackMessageScroll(){
   const movedUp=m.scrollTop<lastMessageScrollTop;
   // 键盘收起后，视口变高可能把阅读位置挤到新底部，不代表用户回到了最新消息。
   const clamped=movedUp && lastMessageScrollTop>maxTop && dist<=1;
-  if(!clamped && movedUp && dist>=80) followMessageBottom=false;
+  if(!clamped && movedUp && (dist>=80 || messageScrollFrame || scrollSmooth)){
+    followMessageBottom=false; stopMessageScroll();
+  }
   else if(!clamped && m.scrollTop!==lastMessageScrollTop && dist<80) followMessageBottom=true;
   lastMessageScrollTop=m.scrollTop;
   return movedUp && !clamped;
@@ -395,22 +404,47 @@ function trackMessageScroll(){
 const messageLayoutObserver=new ResizeObserver(()=>{
   if(followMessageBottom && _wrapConv===S.conv) scrollDown();
 });
-function scrollDown(force){
-  scrollForce=scrollForce || !!force;
+function animateMessageBottom(m){
+  const from=m.scrollTop, bottom=()=>m.scrollHeight-m.clientHeight;
+  if(bottom()-from<1 || matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+  const started=performance.now();
+  function step(now){
+    messageScrollFrame=0;
+    if(!followMessageBottom || _chatAnchor?.conv===S.conv) return;
+    const t=Math.min(1,(now-started)/220);
+    m.scrollTop=from+(bottom()-from)*(1-(1-t)**3);
+    lastMessageScrollTop=m.scrollTop;
+    if(t<1) messageScrollFrame=requestAnimationFrame(step);
+    else updateScrollBtn();
+  }
+  messageScrollFrame=requestAnimationFrame(step);
+  return true;
+}
+function scrollDown(force, smooth=false){
+  if(messageScrollFrame) return;  // 尺寸变化和流式跟滚不能把动画提前跳到终点。
+  if(force){
+    scrollForce=true;
+    scrollSmooth=scrollSmooth || smooth;  // 同帧的流式重放不能覆盖已排队的动画。
+  }
   if(scrollPending) return;
-  scrollPending=true;
   const m=$("#messages");
-  requestAnimationFrame(()=>{
-    const force=scrollForce;
-    scrollPending=false; scrollForce=false;
-    if(_chatAnchor?.conv===S.conv) return;
+  scrollPending=requestAnimationFrame(()=>{
+    const force=scrollForce, smooth=scrollSmooth;
+    scrollPending=0; scrollForce=false; scrollSmooth=false;
+    if(_chatAnchor?.conv===S.conv || (smooth && !followMessageBottom)) return;
     if(force) followMessageBottom=true;
     if(followMessageBottom){
+      if(smooth && animateMessageBottom(m)) return;
       m.scrollTop=m.scrollHeight;
       lastMessageScrollTop=m.scrollTop;
     }
     updateScrollBtn();
   });
+}
+for(const event of ["wheel","touchstart"]){
+  $("#messages").addEventListener(event,()=>{
+    if(messageScrollFrame || scrollSmooth){ stopMessageScroll(); followMessageBottom=false; }
+  },{passive:true});
 }
 function updateScrollBtn(){
   const btn=$("#scrollDownBtn"); if(!btn) return;
@@ -420,6 +454,7 @@ function updateScrollBtn(){
 }
 // 点↓按钮:平滑滚到底(流式跟滚仍用瞬时,否则追不上不断增长的内容)
 function scrollDownSmooth(){
+  stopMessageScroll();
   _chatAnchor=null;
   const m=$("#messages");
   m.scrollTo({top:m.scrollHeight, behavior:"smooth"});
