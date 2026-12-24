@@ -137,32 +137,36 @@ def read_page(query, *, voice, cron_keys, live, metadata):
             if more else None}
     if not with_summary:
         return page
-    # 跨页计数独立于当前 filter/scope；只传计数和正在工作的少量键，不传全量未读列表。
+    # 跨页计数独立于当前 filter/scope；只传计数和工作中的键，不传全量未读列表。
+    # 「稍后处理」单独统计，供 Agent 可见性使用，不改变原有角标和展开列表。
     summary = {}
-    for aid, unread, children, busy_count in db.execute(
-        f"SELECT aid,sum(pending AND NOT archived AND NOT busy),sum(NOT main AND {visible_filter}),sum(busy) "
-        "FROM sidebar WHERE NOT pinned OR main GROUP BY aid", params,
+    for aid, unread, children, busy_count, pinned_unread in db.execute(
+        f"SELECT aid,sum(pending AND NOT archived AND NOT busy AND (NOT pinned OR main)),"
+        f"sum(NOT main AND NOT pinned AND {visible_filter}),sum(busy AND (NOT pinned OR main)),"
+        "sum(pending AND NOT archived AND NOT busy AND pinned AND NOT main) "
+        "FROM sidebar GROUP BY aid", params,
     ):
-        summary[aid] = {"unread": unread, "children": children, "working_count": busy_count, "working": []}
+        summary[aid] = {"unread": unread, "children": children, "working_count": busy_count, "working": [],
+                        "pinned_unread": pinned_unread}
     for key, aid, archived, pending, busy in db.execute(
         "SELECT key,aid,archived,pending,busy FROM sidebar WHERE main"
     ):
         summary[aid]["main"] = {"conv": "main" if key == config.SESSION_KEY else config.conversation_id_for_key(key),
                                 "archived": bool(archived), "pending_review": bool(pending),
                                 "badge_unread": bool(pending and not archived and not busy)}
-    for key, aid, status, tid, updated, archived, pending in db.execute(
-        "SELECT key,aid,task_status,task_id,task_updated_at,archived,pending FROM sidebar "
-        "WHERE busy AND (NOT pinned OR main) ORDER BY ts DESC,key DESC"
+    for key, aid, status, tid, updated, archived, pending, pinned in db.execute(
+        "SELECT key,aid,task_status,task_id,task_updated_at,archived,pending,pinned AND NOT main FROM sidebar "
+        "WHERE busy ORDER BY ts DESC,key DESC"
     ):
         item = {"conv": "main" if key == config.SESSION_KEY else config.conversation_id_for_key(key),
-                "archived": bool(archived), "pending_review": bool(pending)}
+                "archived": bool(archived), "pending_review": bool(pending), "pinned": bool(pinned)}
         if status:
             item.update(task_status=status, task_id=tid, task_updated_at=updated)
         if len(summary[aid]["working"]) < PAGE_SIZE:
             summary[aid]["working"].append(item)
         else:
             # 超过展示上限也要能逐个核销终态，只传判定工作状态所需的身份/版本。
-            summary[aid].setdefault("working_extra", []).append([item["conv"], tid, updated, status, archived, pending])
+            summary[aid].setdefault("working_extra", []).append([item["conv"], tid, updated, status, archived, pending, pinned])
     # 各分组只校验通用第一页之后的窄投影。同条数的换位、归属/标题变化也会使游标链失效。
     tails = {}
     if more and scope == "all" and not cursor:

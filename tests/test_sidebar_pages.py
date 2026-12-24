@@ -116,6 +116,7 @@ async def test_filtered_pages_and_global_agent_state(sidebar):
         page1 = await page("/conversations", filter="archived", scope="agent", agent_id=a["id"])
         assert [r["key"] for r in page1["conversations"]] == ["session:archived"]
         assert page1["agent_summary"][a["id"]]["unread"] == 2
+        assert page1["agent_summary"][a["id"]]["pinned_unread"] == 1
         assert page1["agent_summary"][a["id"]]["children"] == 1
         assert not page1["has_more"]
         pinned = await page("/conversations", scope="pinned")
@@ -128,6 +129,11 @@ async def test_filtered_pages_and_global_agent_state(sidebar):
         v = await page("/voice/sidebar", filter="archived")
         assert [r["task_id"] for r in v["agent_summary"][a["id"]]["working"]] == [p["id"]]
         assert v["agent_summary"][a["id"]]["unread"] == 0
+        populate(p["session_key"], pinned=True, unread=False)
+        v = await page("/voice/sidebar", filter="archived")
+        summary = v["agent_summary"][a["id"]]
+        assert summary["working_count"] == 0
+        assert [(r["task_id"], r["pinned"]) for r in summary["working"]] == [(p["id"], True)]
         for bad in [{"cursor": "null"}, {"cursor": "bad"}, {"limit": "101"}, {"limit": "0"}]:
             assert (await client.get("/voice/sidebar", params=bad)).status == 400
 

@@ -431,8 +431,8 @@ function setSidebarHead(kind,d,startedAt=0){
   if(!d.totals){ pages[kind]=null; return d[kind]; }
   for(const s of Object.values(d.agent_summary||{})){
     if(s.working_extra){
-      for(const [conv,task_id,task_updated_at,task_status,archived,pending_review] of s.working_extra){
-        s.working.push({conv,task_id,task_updated_at,task_status,archived,pending_review});
+      for(const [conv,task_id,task_updated_at,task_status,archived,pending_review,pinned] of s.working_extra){
+        s.working.push({conv,task_id,task_updated_at,task_status,archived,pending_review,pinned});
       }
       delete s.working_extra;
     }
@@ -849,6 +849,11 @@ function renderSideTabs(box){
   box.append(bar);
 }
 function sideTabEmpty(text){ const e=el("div","tabempty"); e.textContent=text; return e; }
+$("#agentShowAll").onchange=e=>{
+  S.agentShowAll=e.target.checked;
+  try{ localStorage.setItem("vococo_agent_show_all", S.agentShowAll?"1":"0"); }catch(e){}
+  renderConvs();
+};
 // 「置顶」Tab:扁平列表(不再是可折叠分组,Tab 本身就是入口),默认 20 条,点「更多」每次 +20
 function renderPinnedTab(box, inCall){
   const pc=pinnedConvs(inCall);
@@ -971,6 +976,8 @@ function renderConvs(){
   top.append(buildLibraryRow());
   // 列表区:Tab 栏固定(#sideTabs),只有分组内容(#convBody)滚动;首次渲染会清掉骨架行
   const tabs=$("#sideTabs"); tabs.innerHTML=""; renderSideTabs(tabs);
+  $("#agentAllFilter").hidden=S.sideTab!=="agents";
+  $("#agentShowAll").checked=S.agentShowAll;
   $("#recentMainFilter").hidden=S.sideTab!=="recent";
   $("#recentShowMain").checked=S.recentShowMain;
   const box=$("#convBody"); box.innerHTML="";
