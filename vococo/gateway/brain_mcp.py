@@ -1,4 +1,4 @@
-"""对外 MCP 薄前端：OAuth 由独立成熟代理处理，执行只交给原 gateway。"""
+"""对外 MCP 前端：认证由独立 OAuth 代理处理，任务和历史通过本机桥。"""
 from __future__ import annotations
 
 import argparse
@@ -25,7 +25,8 @@ from starlette.routing import Router
 from starlette.types import Receive, Scope, Send
 
 from .. import config
-from . import mcp_events
+from . import mcp_events, obsidian_mcp
+from .obsidian_vault import ObsidianVault
 
 _LOG = logging.getLogger("vococo.brain_mcp")
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -77,6 +78,11 @@ class UpstreamAuth:
                 return await response(scope, receive, send)
             if is_static:
                 scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+            context = obsidian_mcp.OAUTH_REQUEST.set(not is_static)
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                obsidian_mcp.OAUTH_REQUEST.reset(context)
         await self.app(scope, receive, send)
 
 
@@ -220,11 +226,19 @@ def _register_history(server: FastMCP, call) -> None:
                            "turn_id": turn_id, "offset": offset, "length": length})
 
 
-def tool_server(call) -> FastMCP:
-    server = FastMCP("vococo-brain")
+def tool_server(call, server_type=FastMCP) -> FastMCP:
+    server = server_type("vococo-brain")
     _register_tasks(server, call)
     _register_history(server, call)
     return server
+
+
+class HTTPToolServer(FastMCP):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if obsidian_mcp.OAUTH_REQUEST.get():
+            return tools
+        return [tool for tool in tools if not tool.name.startswith("obsidian_")]
 
 
 def create_server(port: int = 8852, bridge_port: int = 8848) -> FastMCP:
@@ -235,7 +249,16 @@ def create_server(port: int = 8852, bridge_port: int = 8848) -> FastMCP:
     async def call(operation, data):
         return await _call(bridge_port, bridge, operation, data)
 
-    server = tool_server(call)
+    server = tool_server(call, HTTPToolServer)
+    vault_root = os.environ.get("VOCOCO_MCP_OBSIDIAN_ROOT", "")
+    vault_state = os.environ.get("VOCOCO_MCP_OBSIDIAN_STATE", "")
+    if vault_root or vault_state:
+        try:
+            vault = ObsidianVault(vault_root, vault_state, config.AI_BRAIN_DIR)
+        except ValueError as exc:
+            _LOG.error("Obsidian 工具未启用：%s", exc)
+        else:
+            obsidian_mcp.register(server, vault)
     server._vococo_port = port
     return server
 
@@ -391,8 +414,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8852)
     parser.add_argument("--bridge-port", type=int, default=8848)
     args = parser.parse_args()
-    server = create_server(args.port, args.bridge_port)
     _configure_logging()
+    server = create_server(args.port, args.bridge_port)
     uvicorn.run(create_app(server), host="127.0.0.1", port=args.port, access_log=False)
 
 
