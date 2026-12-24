@@ -381,32 +381,38 @@ function nextSidebarRevision(){ return S.sidebarRevision=(S.sidebarRevision||0)+
 function sidebarListRow(conv){
   return S.convs.find(c=>c.conv===conv) || S.voiceSidebar?.tasks?.find(c=>c.conv===conv) || S.cronJobs?.find(c=>c.conv===conv);
 }
+function sidebarSummaryMain(conv){
+  const summaries=S.sidebarPages?.conversations?.head.agent_summary;
+  return Object.values(summaries||{}).find(s=>s.main?.conv===conv)?.main;
+}
 function setSidebarReview(conv,value){
-  const row=findConv(conv), changes=S.sidebarReviews||=new Map();
-  const before=!!row?.pending_review;
+  const changes=S.sidebarReviews||=new Map();
   const change={at:nextSidebarRevision(),value};
   changes.set(conv,change);
   S.pendingReview[conv]=value;
-  if(row){
+  for(const row of [findConv(conv),sidebarSummaryMain(conv)]){
+    if(!row) continue;
     // 搜索结果没有快照计数字段；保留第一次点击前的基线供即时扣减。
-    row.sidebarPending ??= before;
-    row.badge_unread ??= before && !row.archived;
+    row.sidebarPending ??= !!row.pending_review;
+    row.badge_unread ??= row.sidebarPending && !row.archived;
     row.pending_review=value;
   }
   return change;
 }
 function markOpenedSidebarRead(conv){
-  // 先用打开前的行扣掉未读，页外搜索命中再按实际来源校准，不把它塞进可见分页。
-  const row=findConv(conv), outside=!!row && !sidebarListRow(conv);
+  // 主会话可只存在于 Agent 摘要；连续打开时按服务端快照判断是否仍需校准。
+  const row=findConv(conv), main=sidebarSummaryMain(conv);
+  const refresh=!!(main?.sidebarPending ?? main?.pending_review) || (!!row && !sidebarListRow(conv));
   const change=setSidebarReview(conv,false);
-  change.awaitingRead=!!row?.job_id;
+  change.awaitingRead=!!(row?.job_id || main);
+  const finish=r=>{
+    // 写成功前发出的快照可能还带旧角标，即使在写成功后才返回也不能覆盖。
+    if(r?.ok && change.awaitingRead) change.at=nextSidebarRevision();
+    change.awaitingRead=false;
+    if(refresh) return refreshEventSidebar(row||main);
+  };
   api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv})})
-    .then(r=>{
-      // 写成功前发出的定时快照可能还带旧角标，即使在写成功后才返回也不能覆盖。
-      if(r.ok && change.awaitingRead) change.at=nextSidebarRevision();
-      change.awaitingRead=false;
-      if(outside) return refreshEventSidebar(row);
-    }).catch(()=>{}).finally(()=>{ change.awaitingRead=false; });
+    .then(finish,()=>finish()).catch(()=>{});
 }
 function applySidebarReviews(rows,startedAt){
   for(const row of rows){
@@ -430,9 +436,10 @@ function setSidebarHead(kind,d,startedAt=0){
   const old=pages[kind];
   if(!d.totals){ pages[kind]=null; return d[kind]; }
   for(const s of Object.values(d.agent_summary||{})){
+    if(s.main) applySidebarReviews([s.main],startedAt);
     if(s.working_extra){
-      for(const [conv,task_id,task_updated_at,task_status,archived,pending_review] of s.working_extra){
-        s.working.push({conv,task_id,task_updated_at,task_status,archived,pending_review});
+      for(const [conv,task_id,task_updated_at,task_status,archived,pending_review,pinned] of s.working_extra){
+        s.working.push({conv,task_id,task_updated_at,task_status,archived,pending_review,pinned});
       }
       delete s.working_extra;
     }
@@ -849,6 +856,11 @@ function renderSideTabs(box){
   box.append(bar);
 }
 function sideTabEmpty(text){ const e=el("div","tabempty"); e.textContent=text; return e; }
+$("#agentShowAll").onchange=e=>{
+  S.agentShowAll=e.target.checked;
+  try{ localStorage.setItem("vococo_agent_show_all", S.agentShowAll?"1":"0"); }catch(e){}
+  renderConvs();
+};
 // 「置顶」Tab:扁平列表(不再是可折叠分组,Tab 本身就是入口),默认 20 条,点「更多」每次 +20
 function renderPinnedTab(box, inCall){
   const pc=pinnedConvs(inCall);
@@ -971,6 +983,8 @@ function renderConvs(){
   top.append(buildLibraryRow());
   // 列表区:Tab 栏固定(#sideTabs),只有分组内容(#convBody)滚动;首次渲染会清掉骨架行
   const tabs=$("#sideTabs"); tabs.innerHTML=""; renderSideTabs(tabs);
+  $("#agentAllFilter").hidden=S.sideTab!=="agents";
+  $("#agentShowAll").checked=S.agentShowAll;
   $("#recentMainFilter").hidden=S.sideTab!=="recent";
   $("#recentShowMain").checked=S.recentShowMain;
   const box=$("#convBody"); box.innerHTML="";

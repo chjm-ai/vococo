@@ -476,18 +476,23 @@ def test_recent_rows_carry_agent_avatar():
     assert "function convAgentAvatar" in STATIC_AGENTS.read_text(encoding="utf-8")
 
 
-def test_recent_main_filter_is_persistent_and_only_visible_in_recent_tab():
+@pytest.mark.parametrize(("tab", "label", "field", "key"), [
+    ("recent", "recentMainFilter", "recentShowMain", "vococo_recent_show_main"),
+    ("agents", "agentAllFilter", "agentShowAll", "vococo_agent_show_all"),
+])
+def test_sidebar_filter_is_persistent_and_only_visible_on_own_tab(tab, label, field, key):
     core = STATIC_APP_CORE.read_text(encoding="utf-8")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     html = STATIC_INDEX.read_text(encoding="utf-8")
     styles = STATIC_STYLES.read_text(encoding="utf-8")
 
-    assert 'recentShowMain: localStorage.getItem("vococo_recent_show_main")==="1"' in core
-    assert 'id="recentMainFilter" class="recent-main-filter" hidden' in html
-    assert 'id="recentShowMain" type="checkbox"' in html
-    assert '.recent-main-filter[hidden]{display:none}' in styles
-    assert '$("#recentMainFilter").hidden=S.sideTab!=="recent";' in sidebar
-    assert '$("#recentShowMain").checked=S.recentShowMain;' in sidebar
+    assert f'{field}: localStorage.getItem("{key}")==="1"' in core
+    assert f'id="{label}" class="side-tab-filter" hidden' in html
+    assert f'id="{field}" type="checkbox"' in html
+    assert '.side-tab-filter[hidden]{display:none}' in styles
+    assert f'$("#{label}").hidden=S.sideTab!=="{tab}";' in sidebar
+    assert f'$("#{field}").checked=S.{field};' in sidebar
+    assert f'localStorage.setItem("{key}", S.{field}?"1":"0")' in sidebar
 
 
 def test_recent_main_filter_uses_ids_before_pagination_and_toggle_restores_rows():
@@ -657,16 +662,35 @@ const S={agents:[a,b],convs:[{conv:'session:1',agent_id:'a'}, {conv:'pabc:legacy
   {conv:'other',agent_id:'missing',project_hash:null},{conv:'local-draft'}],live:{},pendingReview:{},
   homeConvs:[{conv:'session:1',agent_id:'general'},{conv:'draft',project_hash:'abc'}]};
 const isChatConversation=()=>false, isChildTask=()=>false, el=()=>({}), openAgentModal=()=>{};
-function renderAgentGroup(box, agent){
+const sideTabEmpty=text=>({textContent:text});
+function renderAgentGroup(box, agent, inCall, cached, working, unread){
   assert.deepEqual(agentConvs(agent).map(c=>c.conv), agent===a ? ['session:1','pabc:legacy','local-draft'] : ['other']);
-  assert.equal(agentWorking(agent),agent===a && !!S.live['local-draft']);
-  assert.equal(agentUnread(agent),agent===a && S.pendingReview['local-draft'] ? 1 : 0);
+  box.append([agent.id,working,unread]);
+}
+function draw(){
+  const rows=[];
+  renderAgentsTab({append:row=>rows.push(row),get childElementCount(){return rows.length;}},false);
+  assert.equal(rows.pop().onclick,openAgentModal);
+  return rows;
 }
 let scans=0; S.convs.find=function(fn){scans++;return Array.prototype.find.call(this,fn);};
 S.live['local-draft']=[{type:'user'}]; assert.equal(sidebarConvLive('local-draft'),false);
-S.live['local-draft'].push({type:'start'}); renderAgentsTab({append(){}},false);
-delete S.live['local-draft']; S.pendingReview['local-draft']=true; renderAgentsTab({append(){}},false);
+S.live['local-draft'].push({type:'start'}); assert.deepEqual(draw(),[['a',true,0]]);
+delete S.live['local-draft']; S.pendingReview['local-draft']=true; assert.deepEqual(draw(),[['a',false,1]]);
 assert.ok(scans<=8); // 每次绘制每个 Agent 只有工作中、未读各一次查主会话，不逐行回查。
+delete S.pendingReview['local-draft'];
+assert.deepEqual(draw(),[{textContent:'暂无活跃或未读会话'}]);
+S.agentShowAll=true;
+assert.deepEqual(draw(),[['a',false,0],['general',false,0]]);
+S.agentShowAll=false;
+const summary={unread:0,pinned_unread:1,working:[]};
+S.sidebarPages={conversations:{head:{agent_summary:{a:summary}}}};
+assert.deepEqual(draw(),[['a',false,0]],'页外稍后会话的未读只影响 Agent 可见性');
+summary.pinned_unread=0;
+summary.working.push({conv:'off-page',pinned:true,snapshotAt:1});
+assert.deepEqual(draw(),[['a',false,0]],'页外稍后会话的活跃只影响 Agent 可见性');
+S.sidebarEnds=new Map([['off-page',2]]);
+assert.deepEqual(draw(),[{textContent:'暂无活跃或未读会话'}]);
 assert.throws(()=>withConvLookupIndex(()=>{throw Error('模拟绘制异常');}));
 S.convs=[]; assert.equal(findConv('session:1').agent_id,'general');
 S.convs=[{conv:'active'}]; S.homeConvs[Symbol.iterator]=()=>{throw Error('命中活跃列表不应扫描全部历史');};
@@ -911,16 +935,15 @@ def test_agent_row_state_covers_main_children_and_tasks():
     js = STATIC_AGENTS.read_text(encoding="utf-8")
     items = js[js.index("function agentTasks(") : js.index("function agentWorking(")]
     assert "a.main_conv" in items and "agentOwnsConv(a, c.conv)" in items
-    assert "S.voiceSidebar" in items and "agentTasks(a)" in items
+    assert "S.voiceSidebar" in items and "agentTasks(a, pinnedOnly)" in items
     assert "t.agent_id===a.id" in items   # 后台任务按 agent_id 归属,无主才归总助理
 
     busy = js[js.index("const agentItemBusy=") : js.index("function agentWorking(")]
     assert "sidebarConvLive(c.conv)" in busy and '"running"' in busy
     working = js[js.index("function agentWorking(") : js.index("function agentUnread(")]
-    assert "agentOwnItems(a)" in working and "agentItemBusy" in working
-    assert "!t.pinned" in items   # 置顶语音任务不在展开列表里,也不能算进数字
+    assert "agentOwnItems(a, pinnedOnly)" in working and "agentItemBusy" in working
     unread = js[js.index("function agentUnread(") : js.index("function agentKey(")]
-    assert "agentOwnItems(a)" in unread and ".length" in unread
+    assert "agentOwnItems(a, pinnedOnly)" in unread and ".length" in unread
     assert "!agentItemBusy(c)" in unread   # 还在跑的那行显示闪点,不算未读
     assert "pending_review" in unread and "S.pendingReview[c.conv]" in unread
     assert "!c.archived" in unread   # 归档的不算,否则数字对不上列表

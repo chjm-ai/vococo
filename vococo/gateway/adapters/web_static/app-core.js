@@ -24,6 +24,7 @@ const S = {
   // 侧栏 Tab 记住上次选择;已下架的「项目」落到 Agent
   sideTab: ({projects:"agents"})[localStorage.getItem("vococo_sidetab")] || localStorage.getItem("vococo_sidetab") || "agents",
   recentShowMain: localStorage.getItem("vococo_recent_show_main")==="1",
+  agentShowAll: localStorage.getItem("vococo_agent_show_all")==="1",
   tabShown: {pinned: 20, recent: 20},  // 「置顶」「最近」两个 Tab 各自已展示的条数,点「更多」每次 +20
   tabLastFetch: {},     // 侧栏 Tab 各自上次发起刷新请求的时间戳(ms),点击 Tab 时按此节流(见 sidebar.js refreshSideTabIfStale)
   browseDir: "",        // 目录浏览器当前所在目录

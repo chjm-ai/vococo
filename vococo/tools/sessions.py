@@ -23,12 +23,14 @@ def native_delivery_error(key: str, model: str = "", *, allow_agy_native: bool =
     job_model = model_for_session(key)
     chosen = (model or session_store.get_chosen_model(key)) if job_model is None else job_model
     effective = chosen or settings_store.get_web_default_model() or config.MODEL
-    if agy_trial.is_native_model(effective) and allow_agy_native and effective == session_store.get_chosen_model(key):
-        if not agy_trial.accepts_session(key):
-            return "Antigravity 原生只支持续接网页聊天，不支持后台或定时任务会话。"
-        if not agy_trial.enabled():
-            return "本机 Antigravity CLI 不可用，指令未执行。"
-        return ""
+    if agy_trial.is_native_model(effective):
+        if allow_agy_native and effective == session_store.get_chosen_model(key):
+            if not agy_trial.accepts_session(key):
+                return "Antigravity 原生只支持续接网页聊天，不支持后台或定时任务会话。"
+            if not agy_trial.enabled():
+                return "本机 Antigravity CLI 不可用，指令未执行。"
+            return ""
+        return "目标使用 Antigravity 原生，不能自动投递。请在目标会话网页手动发送，或先在网页确认切换模型。"
     if agy_trial.is_trial_model(effective):
         channel = "Antigravity"
     elif codex_native.is_native_model(effective):
@@ -50,6 +52,8 @@ def delivery_access(key: str, access: dict, model: str = "", *, allow_agy_native
         bound = agy_trial.continuation_binding(key)
         if not bound:
             raise ValueError("目标还没有可恢复的 Antigravity 原生会话，请先在目标网页运行一轮。")
+        if not agy_trial.continuation_workspace(bound):
+            raise ValueError("目标 Antigravity 原生工作目录不可用，请先在目标网页运行一轮或确认归档清理情况。")
         return {**access, "mode": permissions.STANDARD, "cross_session_delivery": True, "dual_full": False,
                 "agy_continuation": {"model": chosen, "segment": bound.get("segment"), "id": bound["id"]}}
     return access

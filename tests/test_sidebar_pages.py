@@ -116,6 +116,7 @@ async def test_filtered_pages_and_global_agent_state(sidebar):
         page1 = await page("/conversations", filter="archived", scope="agent", agent_id=a["id"])
         assert [r["key"] for r in page1["conversations"]] == ["session:archived"]
         assert page1["agent_summary"][a["id"]]["unread"] == 2
+        assert page1["agent_summary"][a["id"]]["pinned_unread"] == 1
         assert page1["agent_summary"][a["id"]]["children"] == 1
         assert not page1["has_more"]
         pinned = await page("/conversations", scope="pinned")
@@ -128,6 +129,11 @@ async def test_filtered_pages_and_global_agent_state(sidebar):
         v = await page("/voice/sidebar", filter="archived")
         assert [r["task_id"] for r in v["agent_summary"][a["id"]]["working"]] == [p["id"]]
         assert v["agent_summary"][a["id"]]["unread"] == 0
+        populate(p["session_key"], pinned=True, unread=False)
+        v = await page("/voice/sidebar", filter="archived")
+        summary = v["agent_summary"][a["id"]]
+        assert summary["working_count"] == 0
+        assert [(r["task_id"], r["pinned"]) for r in summary["working"]] == [(p["id"], True)]
         for bad in [{"cursor": "null"}, {"cursor": "bad"}, {"limit": "101"}, {"limit": "0"}]:
             assert (await client.get("/voice/sidebar", params=bad)).status == 400
 
@@ -203,6 +209,7 @@ def _run_sidebar_state(case):
     source = sidebar[sidebar.index("function sidebarPageUrl("):sidebar.index("// 用一份 /conversations")]
     source += sidebar[sidebar.index("function reconcileTaskSignals("):sidebar.index("// ── 定时任务:侧边栏固定分组")]
     source += js[js.index("function agentTasks("):js.index("function agentKey(")]
+    source += js[js.index("function buildAgentMainRow("):js.index("function openAgentModal(")]
     html = (static / "index.html").read_text()
     source += html[html.index("async function openSearchResult("):html.index("function renderSearchResults(")]
     assert "if(!isDraftConv(conv)) markOpenedSidebarRead(conv);" in html
@@ -212,7 +219,8 @@ const S={convFilter:'active',convs:[],voiceSidebar:{tasks:[]},pendingReview:{},l
 const isChatConversation=()=>false, isChildTask=()=>false, sidebarAgentById=()=>a, sidebarConvLive=c=>!!S.live[c]?.started;
 const findConv=conv=>sidebarListRow(conv) || S.searchConvs?.find(c=>c.conv===conv);
 const agentOwnsConv=(a,c)=>c!=='agent-main', patchAgentTitles=()=>{}, scheduleConvsRender=()=>{};
-let reads=[], reply; const api=url=>{reads.push(url);return new Promise(r=>reply=d=>r({ok:true,json:async()=>d}));};
+const fmtTime=()=>'', el=(_tag,cls)=>({cls,dataset:{},children:[],append(n){this.children.push(n);}});
+let reads=[], reply; const api=url=>{reads.push(url);return new Promise(r=>reply=(d,ok=true)=>r({ok,json:async()=>d}));};
 const base={filter:'active',next_cursor:'[3,"x"]',conversations:[{conv:'x',pinned:true}],totals:{pinned:1},agent_summary:{a:{unread:3,children:50,working:[]}}};
 const wait=()=>new Promise(setImmediate), openConv=markOpenedSidebarRead;
 (async()=>{
@@ -261,6 +269,44 @@ def test_search_open_outside_page_respects_local_revision():
  S.convs=setSidebarHead('conversations',snapshot(),S.sidebarRevision);assert.equal(agentUnread(a),1,'新快照不能被旧的本地 false 压住');
  const onPage=snapshot();onPage.conversations=[{conv:'c21',agent_id:'a',pending_review:true,badge_unread:true}];
  S.convs=setSidebarHead('conversations',onPage,S.sidebarRevision);assert.equal(S.pendingReview.c21,true);assert.equal(agentUnread(a),1);
+''')
+
+
+def test_open_off_page_agent_main_clears_dot_and_badge():
+    _run_sidebar_state(r'''
+ const snapshot=(pending,at=S.sidebarRevision)=>{
+   const d=structuredClone(base);
+   d.agent_summary.a={unread:Number(pending),children:21,working:[],
+     main:{conv:a.main_conv,pending_review:pending,badge_unread:pending}};
+   S.convs=setSidebarHead('conversations',d,at);
+ };
+ const hasDot=()=>buildAgentMainRow(a,false).children[0].children.some(n=>n.cls==='reviewdot');
+ const refreshes=[]; globalThis.refreshEventSidebar=row=>refreshes.push(row.conv);
+ snapshot(true);
+ assert.equal(findConv(a.main_conv),undefined);
+ assert.equal(hasDot(),true); assert.equal(agentUnread(a),1);
+ buildAgentMainRow(a,false).onclick();
+ assert.equal(reads.at(-1),'/conv/read');
+ assert.equal(hasDot(),false); assert.equal(agentUnread(a),0);
+ const inflight=S.sidebarRevision;
+ snapshot(true,inflight);
+ assert.equal(hasDot(),false); assert.equal(agentUnread(a),0);
+ reply({}); await wait();
+ assert.deepEqual(refreshes,[a.main_conv]);
+ snapshot(true,inflight);
+ assert.equal(hasDot(),false); assert.equal(agentUnread(a),0);
+ snapshot(false);
+ assert.equal(hasDot(),false); assert.equal(agentUnread(a),0);
+ snapshot(true); // 更新的未读消息不能被旧的已读确认压住。
+ assert.equal(hasDot(),true); assert.equal(agentUnread(a),1);
+ buildAgentMainRow(a,false).onclick(); const first=reply;
+ buildAgentMainRow(a,false).onclick();
+ first({},false); await wait(); snapshot(true);
+ assert.equal(hasDot(),false); assert.equal(agentUnread(a),0);
+ reply({},false); await wait();
+ assert.deepEqual(refreshes,[a.main_conv,a.main_conv,a.main_conv],'重复打开时最后失败的请求也要校准');
+ snapshot(true);
+ assert.equal(hasDot(),true); assert.equal(agentUnread(a),1);
 ''')
 
 

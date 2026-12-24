@@ -250,6 +250,14 @@ def prepare_turn_attachments(
     return user_text, prompt_files
 
 
+def supports_web_resend(task: dict | None) -> bool:
+    """独立派单结束后的网页追问属于人工轮；定时、子任务和专用执行仍由各自流程处理。"""
+    return task is None or (
+        task.get("origin") in {"chat", "voice"} and task.get("kind") == "chat"
+        and task.get("relation") == "independent" and not task.get("execution_profile")
+    )
+
+
 async def converse(
     session_key: str,
     user_text: str,
@@ -284,6 +292,14 @@ async def converse(
             return None
         if resend_of is None:
             session_store.set_conv_archived(session_key, False)
+        else:
+            # 等待队列名额或会话锁期间可能已有新回复。先校验再重开任务，落库时仍要复核。
+            task = tasks.get(task_id) if task_id else None
+            if (not manual_web or source_access or not model or not supports_web_resend(task)
+                    or (before_turn is not None and not before_turn())
+                    or not session_store.can_resend_outbox(session_key, outbox_id, resend_of, user_text,
+                                                           sdk_route_fingerprint(model), task=task)):
+                return None
         async with task_runner.foreground_execution(task_id, interrupt=interrupt):
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
@@ -406,11 +422,14 @@ async def _converse(
     if before_turn is not None and not before_turn():
         return None
     # 原始入队请求在会话库登记时即绑定实际供应商；附件仍只保留在发送队列中等待交付。
-    restart_route = sdk_route_fingerprint(model) if regular_web and model and outbox_id is not None and not task else None
+    restart_route = None
+    if regular_web and model and outbox_id is not None and supports_web_resend(task):
+        restart_route = sdk_route_fingerprint(model)
     turn_id = session_store.start_turn(session_key, stored_user, source_access=source_access,
                                        replay_excluded=replay_excluded, retry_model=retry_model,
                                        restart_route=restart_route, free_file_replay=free_file_replay,
-                                       outbox_id=outbox_id, resend_of=resend_of)
+                                       outbox_id=outbox_id, resend_of=resend_of,
+                                       outbox_task_run=session_store.web_task_run(task) if restart_route else None)
     if not turn_id:
         return None
     free_stamp = session_store.live_turn_stamp(session_key, turn_id) if free_path else None
@@ -540,17 +559,20 @@ async def _converse(
                 async for ev in events:
                     await shared.observe(ev)
         else:
+            context = []
+            if task and not compact:
+                from ..core.task_runner import continuation_context
+
+                if original := continuation_context(task, session_key, user_text):
+                    context.append(original)
             if resend_of is not None:
-                execution_options["task_context"] = (
+                context.append(
                     "这是服务重启后自动重发的原消息和附件，请按原任务继续工作。"
                     "上轮可能已执行写入、发布、外发或付费；先核对已有结果，"
                     "不能确认尚未执行时不要重复提交，请用户确认该步骤。"
                 )
-            elif task and not compact:
-                from ..core.task_runner import continuation_context
-
-                if original := continuation_context(task, session_key, user_text):
-                    execution_options["task_context"] = original
+            if context:
+                execution_options["task_context"] = "\n\n".join(context)
             if restart_route:
                 execution_options["expected_route"] = restart_route
 

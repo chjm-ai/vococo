@@ -297,9 +297,11 @@ async def test_web_history_continuation_inherits_source_restrictions(dispatch_en
     session_store.bind_session(target, agent_id="123456abcd")
     session_store.append(target, "旧问题", "已有结果")
     if to_native:
+        workspace = dispatch_env / "workspaces" / "agy-handoff" / "session-development-target"
+        workspace.mkdir(parents=True)
         session_store.set_chosen_model(target, MODEL, handoff="fresh")
         turn = session_store.start_turn(target, "选定原生模型")
-        bound = {"id": "aabbccdd-1111-4444-8888-111122223333", "acp": True,
+        bound = {"id": "aabbccdd-1111-4444-8888-111122223333", "cwd": str(workspace), "acp": True,
                  "segment": session_store.engine_context(target).get("segment")}
         assert session_store.save_agy_native_session(target, MODEL, turn, bound, previous=None)
         session_store.finish_turn(turn, "原生已就绪")

@@ -126,22 +126,22 @@ function agentConvs(a){
 // 2026-09-30 主人定案:未读不用动效——动的东西扫一眼分不清哪行有未读,静态数字才一目了然。
 // 后台任务(语音/会话里派发的)归属:后端记了 agent_id 就挂到那个 Agent 下,无主的归总助理;
 // agent_id 指向已不存在的 Agent 也算无主,别让任务凭空消失
-function agentTasks(a){
-  return ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned
+function agentTasks(a, pinnedOnly=false){
+  return ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !!t.pinned===pinnedOnly
     && ((t.agent_id && sidebarAgentById(t.agent_id)) ? t.agent_id===a.id : a.id==="general"));
 }
 function agentMainItem(a){
   return S.convs.find(c=>c.conv===a.main_conv) || S.sidebarPages?.conversations?.head.agent_summary[a.id]?.main || {conv:a.main_conv};
 }
-function agentOwnItems(a){
-  const main=agentMainItem(a);
-  const tasks=agentTasks(a);
-  const rows=[main, ...S.convs.filter(c=>!isChatConversation(c) && !c.pinned && !isChildTask(c) && agentOwnsConv(a, c.conv)), ...tasks];
+function agentOwnItems(a, pinnedOnly=false){
+  const matches=c=>!!c.pinned===pinnedOnly && !isChatConversation(c) && !isChildTask(c) && agentOwnsConv(a, c.conv);
+  const rows=[...S.convs.filter(matches), ...agentTasks(a, pinnedOnly)];
+  if(!pinnedOnly) rows.unshift(agentMainItem(a));
   // 搜索行只参与状态，不混进展开列表；正式页已存在的行永远优先。
   if(!S.searchConvs?.length) return rows;
   const known=new Set(rows.map(c=>c.conv));
   for(const c of S.searchConvs){
-    if(known.has(c.conv) || c.job_id || c.pinned || isChatConversation(c) || isChildTask(c) || findConv(c.conv)!==c || !agentOwnsConv(a, c.conv)) continue;
+    if(known.has(c.conv) || c.job_id || !matches(c) || findConv(c.conv)!==c) continue;
     rows.push({...c,task_status:undefined});  // 页外缓存的旧 running 不是开工证据。
   }
   return rows;
@@ -156,20 +156,22 @@ function agentSnapshotBusy(c){
   if(S.live[c.conv]?.avatarFinished) return false;
   return sidebarConvLive(c.conv) || (S.sidebarEnds?.get(c.conv) ?? -1)<=(c.snapshotAt ?? 0);
 }
-function agentWorking(a){
-  return agentOwnItems(a).some(agentItemBusy) || agentSummaries(a).some(s=>s.working.some(agentSnapshotBusy));
+function agentWorking(a, pinnedOnly=false){
+  return agentOwnItems(a, pinnedOnly).some(agentItemBusy)
+    || agentSummaries(a).some(s=>s.working.some(c=>!!c.pinned===pinnedOnly && agentSnapshotBusy(c)));
 }
 // 未分页的旧客户端快照照旧；新协议只用已加载行修正快照之后的开工、完成和已读变化。
-function agentUnread(a){
-  const rows=agentOwnItems(a);
+function agentUnread(a, pinnedOnly=false){
+  const rows=agentOwnItems(a, pinnedOnly);
   if(!S.sidebarPages) return rows.filter(c=>!c.archived && !agentItemBusy(c) && (c.pending_review || S.pendingReview[c.conv])).length;
-  const snapshots=agentSummaries(a), busy=new Map(snapshots.flatMap(s=>s.working).map(c=>[c.conv,c]));
-  let unread=snapshots.reduce((n,s)=>n+s.unread,0);
+  const snapshots=agentSummaries(a);
+  const busy=new Map(snapshots.flatMap(s=>s.working).filter(c=>!!c.pinned===pinnedOnly).map(c=>[c.conv,c]));
+  let unread=snapshots.reduce((n,s)=>n+((pinnedOnly ? s.pinned_unread : s.unread) ?? 0),0);
   const items=new Map(busy); for(const c of rows) items.set(c.conv,c);
   for(const c of items.values()){
     const snapshot=busy.get(c.conv), kind=c.task_id || c.conv?.startsWith("task:") ? "tasks" : "conversations";
     const change=S.sidebarReviews?.get(c.conv), since=S.sidebarPages[kind]?.startedAt ?? 0;
-    const local=change && change.at>since;
+    const local=change && (change.awaitingRead || change.at>since);
     const running=agentItemBusy(c) || (snapshot && agentSnapshotBusy(snapshot));
     // 旧搜索/更多页不代表本次全局快照。没有后续事件时直接使用服务端计数。
     if(!local && !running && !snapshot) continue;
@@ -187,11 +189,20 @@ function renderAgentsTab(box, inCall){
   const agents=sidebarAgents();
   if(!agents.length){ box.append(sideTabEmpty("加载中…")); return; }
   const cached=!S.agents.length;
-  withConvLookupIndex(()=>{ for(const a of agents) renderAgentGroup(box, a, inCall, cached); });
+  withConvLookupIndex(()=>{
+    for(const a of agents){
+      const working=agentWorking(a), unread=agentUnread(a);
+      // 「稍后处理」仍独立展示，但有活跃或未读时不隐藏所属 Agent。
+      if(S.agentShowAll || working || unread || agentWorking(a, true) || agentUnread(a, true)){
+        renderAgentGroup(box, a, inCall, cached, working, unread);
+      }
+    }
+  });
+  if(!box.childElementCount) box.append(sideTabEmpty("暂无活跃或未读会话"));
   if(cached) return;  // 旧身份没有用于创建会话的实时归属。
   const add=el("div","projgrp projadd"); add.textContent="＋ 新建 Agent…"; add.onclick=openAgentModal; box.append(add);
 }
-function renderAgentGroup(box, a, inCall, cached=false){
+function renderAgentGroup(box, a, inCall, cached, working, unread){
   const convs=agentConvs(a);
   // 后台任务按 agent_id 归属(见 agentTasks),无主的归总助理,和会话按最后活跃时间混排
   const tasks=agentTasks(a).filter(t=>S.convFilter==="archived" ? t.archived : S.convFilter==="active" ? !t.archived : true);
@@ -201,7 +212,6 @@ function renderAgentGroup(box, a, inCall, cached=false){
   const k=agentKey(a), open=hasChildren && S.expanded.has(k);
   // 展开时高亮落在下面的「主会话」行上,Agent 行只在收起时代它高亮
   const h=el("div","projgrp agrow"+(!inCall && !open && S.conv===a.main_conv?" active":""));
-  const working=agentWorking(a), unread=agentUnread(a);
   const waiting=!working && [...sidebarPendingSends.values()].some(send=>send.agentId===a.id);
   if(working || waiting) h.dataset.state=working ? "working" : "sending";
   const tips=[working?"AI 正在工作中":waiting?"发送消息":"", unread?unread+" 个会话有未读结果":""].filter(Boolean);

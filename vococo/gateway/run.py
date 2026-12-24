@@ -335,8 +335,10 @@ class GatewayRunner:
                     or clarify.has_pending(key) or task_runner.session_busy(key)):
                 await adapter.send(inc.chat_id, "重新生成未执行：原轮、模型或会话状态已变化。原记录保留。")
                 return
-        if inc.restart_retry and (job_model is not None or bg_tasks.task_for_session(key) is not None
-                                  or session_store.get_chat_engine(key) != "sdk" or core.is_command(inc.text)):
+        if inc.restart_retry and (
+            job_model is not None or not core.supports_web_resend(bg_tasks.task_for_session(key))
+            or session_store.get_chat_engine(key) != "sdk" or core.is_command(inc.text)
+        ):
             return "当前会话不是普通网页任务，未重发。"
         compact_flag = False  # /compact 命令:不短路,走下方 converse 的压缩轮
         if core.is_command(inc.text):

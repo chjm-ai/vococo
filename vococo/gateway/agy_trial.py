@@ -840,6 +840,22 @@ def continuation_binding(key: str) -> dict | None:
     return None
 
 
+def continuation_workspace(bound: dict) -> str | None:
+    """只读预检可恢复的原生工作目录；不创建目录，细则由执行前 _native_workspace 复核。"""
+    from .. import config
+
+    try:
+        handoff = config.AGENT_WORKSPACES_DIR.resolve() / "agy-handoff"
+        native = config.AGENT_WORKSPACES_DIR.resolve() / "agy-native"
+        cwd = Path(str(bound.get("cwd") or ""))
+        if (not cwd.is_absolute() or cwd.is_symlink() or not _valid_native_id(bound.get("id"))
+                or cwd.resolve().parent not in (native, handoff) or not cwd.is_dir()):
+            return None
+        return str(cwd)
+    except (OSError, ValueError):
+        return None
+
+
 def _native_workspace(bound):
     from .. import config
 

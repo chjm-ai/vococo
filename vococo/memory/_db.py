@@ -193,7 +193,7 @@ def conn() -> sqlite3.Connection:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_file_replay TEXT")
         if "free_attachment_result" not in turn_cols:
             _DB.execute("ALTER TABLE turns ADD COLUMN free_attachment_result TEXT")
-        for col in ("restart_route", "restart_receipts"):
+        for col in ("restart_route", "restart_receipts", "outbox_task_run"):
             if col not in turn_cols:
                 _DB.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
         if "outbox_id" not in turn_cols:

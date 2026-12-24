@@ -988,6 +988,40 @@ def fake_web(monkeypatch):
     return calls
 
 
+NATIVE_MODEL = "agy-native:gemini-helium"
+NATIVE_ID = "6233d187-b410-4526-8e56-38f711a8e1ad"
+
+
+def native_history_session(root, key, *, agent_id="123456abcd", archived=False, bound=True):
+    session_store.bind_session(key, agent_id=agent_id)
+    session_store.set_chosen_model(key, NATIVE_MODEL, handoff="fresh")
+    tid = session_store.start_turn(key, "原问题")
+    workspace = root / "workspaces" / "agy-handoff" / f"session-{key.rsplit(':', 1)[-1]}"
+    if bound:
+        workspace.mkdir(parents=True, exist_ok=True)
+        record = {"id": NATIVE_ID, "cwd": str(workspace), "agent_id": agent_id, "acp": True,
+                  "segment": session_store.engine_context(key).get("segment")}
+        assert session_store.save_agy_native_session(key, NATIVE_MODEL, tid, record, previous=None)
+    session_store.finish_turn(tid, "原回答")
+    session_store.set_conv_archived(key, archived)
+    return key, workspace
+
+
+def fake_web_access(monkeypatch):
+    from vococo.gateway import web_bridge
+
+    from vococo.tools import sessions
+
+    calls = []
+
+    def deliver(key, text, **kw):
+        calls.append((key, text, kw.get("source_access")))
+
+    monkeypatch.setattr(web_bridge, "_inject_key_fn", deliver)
+    sessions._queued.clear()
+    return calls
+
+
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("session_prefix", ["web", "session"])
 async def test_continue_history_session_in_place_once(client, monkeypatch, archived, session_prefix):
@@ -1011,6 +1045,159 @@ async def test_continue_history_session_in_place_once(client, monkeypatch, archi
     await post(client, "continue_task", {**payload, "idempotency_key": "hist-session-02",
                                          "instruction": "再发一次"}, 409)
     assert len(delivery) == 1
+
+
+@pytest.mark.parametrize("archived", [False, True])
+async def test_continue_history_session_agy_native_uses_original_model(client, bridge_db, monkeypatch, archived):
+    from vococo.gateway import agy_trial, clarify
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    key, _ = native_history_session(bridge_db, f"session:native-archived-{int(archived)}", archived=archived)
+    delivery = fake_web_access(monkeypatch)
+    payload = {"id": key, "agent_id": "123456abcd", "instruction": "继续核对原结论",
+               "idempotency_key": f"native-cont-{int(archived)}-01"}
+    result = await post(client, "continue_task", payload)
+    assert (result["id"], result["agent_id"], result["model"], result["status"], result["continuation"]) == (
+        key, "123456abcd", NATIVE_MODEL, "queued", "accepted")
+    assert delivery and delivery[0][0] == key and delivery[0][1].endswith(payload["instruction"])
+    access = delivery[0][2]
+    assert access["mode"] == "standard" and access["remote_brain"] is True
+    assert access["cross_session_delivery"] is True and access["dual_full"] is False
+    assert access["capabilities"] == {"skills": [], "mcp": []}
+    assert set(brain.DENIED) <= set(access["denied"]) and "WebFetch" in access["denied"]
+    assert access["agy_continuation"] == {
+        "model": NATIVE_MODEL,
+        "segment": session_store.engine_context(key)["segment"],
+        "id": NATIVE_ID,
+    }
+    assert session_store.get_chosen_model(key) == NATIVE_MODEL
+    assert session_store.session_binding(key)["agent_id"] == "123456abcd"
+    # 同键重放不再投递；不同指令被拒
+    assert (await post(client, "continue_task", payload))["continuation"] == "accepted"
+    assert len(delivery) == 1
+    await post(client, "continue_task", {**payload, "instruction": "换一个任务"}, 409)
+    # 忙时拒绝新指令，不叠加、不打断
+    monkeypatch.setattr(clarify, "_active_sessions", {key})
+    await post(client, "continue_task", {**payload, "idempotency_key": f"native-busy-{int(archived)}-01"}, 409)
+    assert len(delivery) == 1
+    # 路由阶段不改变归档状态，真正执行时由网关解除
+    assert bool(session_store._conn().execute(
+        "SELECT archived FROM session_meta WHERE session_key=?", (key,)).fetchone()[0]) is archived
+
+
+@pytest.mark.parametrize("archived", [False, True])
+async def test_continue_history_session_agy_native_requires_binding(client, bridge_db, monkeypatch, archived):
+    from vococo.gateway import agy_trial
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    key, _ = native_history_session(bridge_db, f"session:native-unbound-{int(archived)}",
+                                    archived=archived, bound=False)
+    delivery = fake_web_access(monkeypatch)
+    refused = await post(client, "continue_task", {
+        "id": key, "agent_id": "123456abcd", "instruction": "继续",
+        "idempotency_key": f"native-unbound-{int(archived)}-01"}, 409)
+    assert refused["error"].startswith("目标还没有可恢复") and delivery == []
+    assert session_store.get_chosen_model(key) == NATIVE_MODEL
+    archived_now = session_store._conn().execute(
+        "SELECT archived FROM session_meta WHERE session_key=?", (key,)).fetchone()[0]
+    assert bool(archived_now) is archived
+
+
+@pytest.mark.parametrize("archived", [False, True])
+async def test_continue_history_session_agy_native_requires_workspace(client, bridge_db, monkeypatch, archived):
+    from vococo.gateway import agy_trial
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    key, workspace = native_history_session(bridge_db, f"session:native-no-ws-{int(archived)}", archived=archived)
+    workspace.rmdir()
+    delivery = fake_web_access(monkeypatch)
+    refused = await post(client, "continue_task", {
+        "id": key, "agent_id": "123456abcd", "instruction": "继续",
+        "idempotency_key": f"native-no-ws-{int(archived)}-01"}, 409)
+    assert "原生工作目录不可用" in refused["error"] and delivery == []
+    assert session_store.get_chosen_model(key) == NATIVE_MODEL
+
+
+async def test_continue_history_session_agy_native_rejects_model_switch(client, bridge_db, monkeypatch):
+    from vococo.gateway import agy_trial
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    register_gpt_models()
+    key, _ = native_history_session(bridge_db, "session:native-switch")
+    delivery = fake_web_access(monkeypatch)
+    refused = await post(client, "continue_task", {
+        "id": key, "agent_id": "123456abcd", "instruction": "换模型继续",
+        "idempotency_key": "native-switch-01", "model": "gpt-6.2-sol"}, 409)
+    assert "原生通道" in refused["error"] and delivery == []
+    assert session_store.get_chosen_model(key) == NATIVE_MODEL
+    bad = await post(client, "continue_task", {
+        "id": key, "agent_id": "123456abcd", "instruction": "换模型继续",
+        "idempotency_key": "native-switch-02", "model": NATIVE_MODEL}, 400)
+    assert bad["error"] and session_store.get_chosen_model(key) == NATIVE_MODEL
+
+
+async def test_continue_history_session_agy_native_respects_agent_ownership(client, bridge_db, monkeypatch):
+    from vococo.gateway import agy_trial
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    key, _ = native_history_session(bridge_db, "session:native-other-agent", agent_id="abcdef1234")
+    delivery = fake_web_access(monkeypatch)
+    payload = {"id": key, "instruction": "继续", "idempotency_key": "native-owner-01"}
+    await post(client, "continue_task", payload, 404)
+    assert delivery == []
+    result = await post(client, "continue_task", {**payload, "agent_id": "abcdef1234",
+                                                   "idempotency_key": "native-owner-02"})
+    assert result["agent_id"] == "abcdef1234" and len(delivery) == 1
+
+
+async def test_continue_history_session_agy_native_runs_bound_acp_and_unarchives(client, bridge_db, monkeypatch):
+    from vococo.gateway import agy_acp, agy_handoff, agy_trial, web_bridge
+    from vococo.gateway.adapters.web import WebAdapter
+    from vococo.gateway.run import GatewayRunner
+    from vococo.tools import sessions
+
+    monkeypatch.setattr(agy_trial, "enabled", lambda: True)
+    key, workspace = native_history_session(bridge_db, "session:native-run", archived=True)
+    spec = {"models": {NATIVE_MODEL: {"base": "gemini-helium", "efforts": ["high"],
+                                       "default_effort": "high"}}}
+
+    async def native_spec():
+        return spec
+
+    monkeypatch.setattr(agy_trial, "native_spec", native_spec)
+    monkeypatch.setattr(agy_handoff, "prepare_into",
+                        lambda path, target, **kw: {"agent_id": "123456abcd", "global_agent_id": "123456abcd"})
+    seen = {}
+
+    async def acp(cwd, timeout, model, prompt, **options):
+        seen.update(cwd=str(cwd), model=model, session_id=options.get("session_id"),
+                    scoped=options.get("scoped"), prompt=prompt)
+        yield "session", NATIVE_ID
+        yield "delta", "原生续接完成"
+        yield "done", None
+
+    monkeypatch.setattr(agy_acp, "stream_turn", acp)
+    adapter = WebAdapter()
+    monkeypatch.setattr(adapter, "_emit", lambda event: None)
+    runner = GatewayRunner([adapter])
+    monkeypatch.setattr(web_bridge, "_inject_key_fn", adapter.inject_by_key)
+    monkeypatch.setattr(web_bridge, "_busy_fn", runner.session_busy)
+    monkeypatch.setattr(sessions, "_queued", {})
+    payload = {"id": key, "agent_id": "123456abcd", "instruction": "继续核对原结论",
+               "idempotency_key": "native-run-01"}
+    result = await post(client, "continue_task", payload)
+    assert result["continuation"] == "accepted"
+    incoming = adapter._inbox.get_nowait()
+    assert incoming.session_key == key and incoming.source_access["agy_continuation"]["id"] == NATIVE_ID
+    await runner._dispatch(adapter, incoming)
+    assert seen["session_id"] == NATIVE_ID and seen["model"] == "gemini-helium"
+    assert seen["cwd"] == str(workspace) and seen["scoped"] is True
+    assert "受控跨会话续接" in seen["prompt"] and payload["instruction"] in seen["prompt"]
+    assert session_store.load_recent(key)[-1].assistant == "原生续接完成"
+    assert session_store.get_chosen_model(key) == NATIVE_MODEL
+    assert session_store.session_binding(key)["agent_id"] == "123456abcd"
+    assert not session_store._conn().execute(
+        "SELECT archived FROM session_meta WHERE session_key=?", (key,)).fetchone()[0]
 
 
 async def test_history_continuation_replay_returns_gateway_refusal(client, monkeypatch):

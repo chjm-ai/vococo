@@ -797,26 +797,57 @@ _RESTART_ARMED = 3
 _RESTART_PENDING = 4
 
 
+def can_resend_outbox(session_key: str, outbox_id: int | None, original: int,
+                      text: str, route: str, *, task: dict | None) -> bool:
+    if not _resend_matches(session_key, outbox_id, original, text, route):
+        return False
+    return _conn().execute(
+        "SELECT 1 FROM turns WHERE id=? AND session_key=? AND outbox_task_run IS ?",
+        (original, session_key, web_task_run(task)),
+    ).fetchone() is not None
+
+
+def _resend_matches(session_key: str, outbox_id: int | None, original: int,
+                    text: str, route: str | None) -> bool:
+    return (outbox_id is not None and route is not None and route != ""
+            and outbox_restart_state(session_key, outbox_id) == ("interrupted", original)
+            and _outbox_retry_matches(_conn(), session_key, original, text, route))
+
+
+def web_task_run(task: dict | None) -> str | None:
+    return f"{task['id']}:{task['run_version']}" if task else None
+
+
+def web_task_result(task: dict) -> tuple[str, str] | None:
+    """只用同一执行版本的人工轮收尾，不能拿旧回复替后来的后台执行结账。"""
+    row = _conn().execute(
+        "SELECT assistant_text,failed,outbox_cancelled FROM turns WHERE session_key=? AND outbox_task_run=? "
+        "AND outbox_id IS NOT NULL AND restart_route IS NOT NULL AND in_progress=0 ORDER BY id DESC LIMIT 1",
+        (task["session_key"], web_task_run(task)),
+    ).fetchone()
+    if not row:
+        return None
+    text, failed, cancelled = row
+    return ("cancelled" if cancelled else "failed" if failed else "done"), text
+
+
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,
                replay_excluded: bool = False, retry_model: str | None = None,
                restart_route: str | None = None, free_file_replay: str | None = None,
-               outbox_id: int | None = None, resend_of: int | None = None) -> int:
+               outbox_id: int | None = None, resend_of: int | None = None,
+               outbox_task_run: str | None = None) -> int:
     """先原子登记来源和尝试次数，再允许这一轮进入模型。"""
     c = _conn()
     with c:
-        if resend_of is not None and (
-            outbox_id is None or not restart_route
-            or outbox_restart_state(session_key, outbox_id) != ("interrupted", resend_of)
-            or not _outbox_retry_matches(c, session_key, resend_of, user_text, restart_route)
-        ):
+        if resend_of is not None and not _resend_matches(session_key, outbox_id, resend_of, user_text, restart_route):
             return 0
         cur = c.execute(
             "INSERT OR IGNORE INTO turns(session_key,ts,user_text,assistant_text,source_access,in_progress,"
-            "replay_excluded,retry_model,restart_route,free_file_replay,outbox_id,outbox_attempt) "
-            "VALUES (?,?,?,'',?,1,?,?,?,?,?,?)",
+            "replay_excluded,retry_model,restart_route,free_file_replay,outbox_id,outbox_attempt,outbox_task_run) "
+            "VALUES (?,?,?,'',?,1,?,?,?,?,?,?,?)",
             (session_key, time.time(), user_text, json.dumps(source_access) if source_access else None,
              int(replay_excluded), retry_model, restart_route, free_file_replay, outbox_id,
-             int(resend_of is not None)),
+             int(resend_of is not None), outbox_task_run),
         )
     return int(cur.lastrowid) if cur.rowcount == 1 else 0
 

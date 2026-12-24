@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from vococo import config
+from vococo.core import task_runner, tasks
 from vococo.gateway import core as gateway_core
 from vococo.gateway.adapters.base import Incoming
 from vococo.gateway.adapters.web import WebAdapter
@@ -75,10 +76,22 @@ async def test_explicit_restart_verification_is_separate(resume_env, monkeypatch
     assert session_store.load_history(other)[0]["id"] == turn
 
 
-def _run_process(directory, phase):
+@pytest.fixture
+def dispatched_chat(resume_env, monkeypatch):
+    monkeypatch.setattr(tasks, "_DB", None)
+    access = {"denied": ["Bash"]}
+    task = tasks.create("独立会话", "只核对文件，不要发布", origin="chat", source_access=access)
+    assert tasks.set_status(task["id"], "running")
+    assert tasks.finish(task["id"], "done", "已核对", "已核对")
+    turn = session_store.start_turn(task["session_key"], task["prompt"], source_access=access)
+    assert session_store.finish_turn(turn, "已核对", session_key=task["session_key"])
+    return task
+
+
+def _run_process(directory, phase, conv="main"):
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root)}
-    result = subprocess.run([sys.executable, __file__, str(directory), phase], cwd=root,
+    result = subprocess.run([sys.executable, __file__, str(directory), phase, conv], cwd=root,
                             env=env, capture_output=True, text=True, timeout=20)
     expected = _CUT if phase in ("first", "interrupt", "terminal", "cancel") else 0
     assert result.returncode == expected, result.stdout + result.stderr
@@ -99,6 +112,103 @@ def test_real_process_loss_resends_original_text_and_attachments_once(resume_env
     assert (history[-1]["assistant"] == "文件校验字：BLUE-42") == (second == "complete")
 
 
+@pytest.mark.parametrize("second", ["complete", "interrupt"])
+def test_web_followup_in_dispatched_chat_recovers_once(dispatched_chat, isolated, second):
+    key = dispatched_chat["session_key"]
+    for phase in ("first", second, "verify"):
+        _run_process(isolated, phase, key)
+    calls = [json.loads(line) for line in (isolated / "model.jsonl").read_text().splitlines()]
+    assert len(calls) == 2
+    for call in calls:
+        assert (call["text"], call["image"], call["file"]) == (_TEXT, _IMAGE, _FILE.decode())
+        assert dispatched_chat["prompt"] in call["recovery"]
+    assert "不要重复提交" in calls[1]["recovery"]
+    prior, original, retry = session_store.load_history(key)
+    assert prior["assistant"] == "已核对" and original["events"][-1]["type"] == "interrupted"
+    assert (retry["assistant"] == "文件校验字：BLUE-42") == (second == "complete")
+    assert tasks.get(dispatched_chat["id"])["status"] == ("done" if second == "complete" else "failed")
+
+
+@pytest.mark.parametrize("phase,status", [("terminal", "done"), ("cancel", "cancelled")])
+def test_dispatched_web_terminal_before_sdk_cleanup(dispatched_chat, isolated, phase, status):
+    key = dispatched_chat["session_key"]
+    _run_process(isolated, phase, key)
+    _run_process(isolated, "verify", key)
+    result = tasks.get(dispatched_chat["id"])
+    assert result["status"] == status
+    assert result["result_full"] == session_store.load_history(key)[-1]["assistant"]
+
+
+@pytest.mark.anyio
+async def test_restart_cleanup_precedes_work_started_during_notifications(dispatched_chat, monkeypatch):
+    from vococo.core import dispatch
+
+    monkeypatch.setenv("VOCOCO_TASK_DISPATCH_V2", "1")
+    monkeypatch.setattr(dispatch, "wake", lambda: None)
+    key = dispatched_chat["session_key"]
+    orphan = tasks.create("旧任务", "测试", origin="chat")
+
+    async def notify(task_id):
+        assert task_id == orphan["id"]
+        dispatch.begin(key, session_store.latest_user_turn_id(key))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(task_runner.task_events, "emit_terminal", notify)
+    await task_runner.heal_after_restart()
+    assert dispatch.current(key)["state"] == "active"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["new_message", "new_task_run"])
+async def test_stale_resend_does_not_reopen_completed_task(dispatched_chat, change):
+    key = dispatched_chat["session_key"]
+    session_store.set_chosen_model(key, _MODEL)
+    adapter = WebAdapter()
+    adapter._outbox.add(key, "request", "fingerprint", Incoming("web", key, _TEXT), _ROUTE)
+    item = adapter._outbox.head(key)["id"]
+    assert adapter._outbox.claim(item)
+    task_id = dispatched_chat["id"]
+    session_store.start_turn(key, _TEXT, restart_route=gateway_core.sdk_route_fingerprint(_MODEL), outbox_id=item,
+                             outbox_task_run=session_store.web_task_run(tasks.get(task_id)))
+    session_store.recover_interrupted_turns()
+    assert adapter._outbox.recover() == 1
+    await adapter._pump_outbox()
+    inc = adapter._inbox.get_nowait()
+    assert inc.restart_retry
+    if change == "new_message":
+        session_store.append(key, "新指令", "新的结果")
+    else:
+        assert tasks.set_status(task_id, "running")
+        assert tasks.finish(task_id, "done", "新的结果", "已完成")
+    previous = tasks.get(task_id)
+    await GatewayRunner([adapter])._dispatch(adapter, inc)
+    assert tasks.get(dispatched_chat["id"]) == previous
+
+
+@pytest.mark.parametrize("change,allowed", [
+    ({"origin": "voice"}, True), ({"origin": "cron"}, False), ({"relation": "child"}, False),
+    ({"execution_profile": "review"}, False), ({"kind": "research"}, False),
+])
+def test_web_resend_only_extends_to_independent_chats(dispatched_chat, change, allowed):
+    assert gateway_core.supports_web_resend({**dispatched_chat, **change}) is allowed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("manual,access", [(False, None), (True, {"cross_session_delivery": True})])
+async def test_automatic_instruction_in_dispatched_chat_is_not_armed(dispatched_chat, monkeypatch, manual, access):
+    key = dispatched_chat["session_key"]
+    calls = []
+
+    async def stream(*args, **kwargs):
+        calls.append(kwargs.get("expected_route"))
+        yield gateway_core.Done(gateway_core.AgentReply("已执行", [], None, False))
+
+    monkeypatch.setattr(gateway_core, "stream_turn", stream)
+    await gateway_core.converse(key, _TEXT, _MODEL, WebAdapter().make_sink(key), manual_web=manual,
+                                source_access=access, outbox_id=1)
+    assert calls == [None]
+
+
 @pytest.mark.parametrize("phase,answer", [("terminal", "模型先给终态"), ("cancel", "(上一条回复已被取消)")])
 def test_forced_exit_does_not_resend_terminal_result_or_confirmed_cancel(resume_env, isolated, phase, answer):
     _run_process(isolated, phase)
@@ -117,22 +227,31 @@ def _worker_config(directory: Path) -> None:
         setattr(config, attr, config.DATA_DIR / getattr(config, attr).name)
 
 
-async def _worker(directory: Path, phase: str) -> None:
+async def _worker(directory: Path, phase: str, conv: str) -> None:
     _worker_config(directory)
     adapter = WebAdapter()
     runner = GatewayRunner([adapter])
-    key = config.resolve_session_key("web", "main")
+    key = config.resolve_session_key("web", conv)
     if phase in ("first", "terminal", "cancel"):
         session_store.set_chosen_model(key, _MODEL)
-        message = Incoming("web", "main", _TEXT,
+        message = Incoming("web", conv, _TEXT,
                            images=[gateway_core.ImageAttachment(_IMAGE, "image/png")],
                            files=[gateway_core.FileAttachment(_FILE, "text/plain", "input.txt")])
         adapter._outbox.add(key, "request", "fingerprint", message, _ROUTE)
 
     async def no_listener():
-        pass
+        # 模拟网页启动的任务回收；人工追问不能冒充原派单的失败回执。
+        notifications = []
+
+        async def record_terminal(task_id):
+            notifications.append(task_id)
+
+        task_runner.task_events.register_terminal_handler(record_terminal)
+        await task_runner.heal_after_restart()
+        assert not notifications
 
     async def fake_model(history, text, *, images, files, **kwargs):
+        assert session_store.active_source_access(key) == {}
         assert kwargs.get("tool_guard") is None  # 重发走原模型执行，不是隔离核对请求。
         assert base64.b64decode(images[0].data)[:8] == b"\x89PNG\r\n\x1a\n"
         with (directory / "model.jsonl").open("a", encoding="utf-8") as log:
@@ -141,7 +260,10 @@ async def _worker(directory: Path, phase: str) -> None:
         if phase == "terminal":
             kwargs["on_terminal"]("模型先给终态", False)
         if phase == "cancel":
-            assert runner.cancel_turn(key)
+            if task := tasks.task_for_session(key):
+                assert task_runner.cancel(task["id"])
+            else:
+                assert runner.cancel_turn(key)
         if phase in ("first", "interrupt", "terminal", "cancel"):
             # 模型已经收到原件，但 SDK 收尾并未执行；模拟正式重启的进程硬退出。
             os._exit(_CUT)
@@ -153,6 +275,7 @@ async def _worker(directory: Path, phase: str) -> None:
     if phase == "verify":
         assert adapter._outbox.recover() == 0
         assert not adapter._outbox.ready_keys()
+        await no_listener()
     else:
         async with aclosing(adapter.receive()) as inbox:
             inc = await asyncio.wait_for(anext(inbox), 3)
@@ -283,4 +406,4 @@ async def test_resent_turn_does_not_take_old_approval_or_full_access(resume_env,
 
 
 if __name__ == "__main__":
-    asyncio.run(_worker(Path(sys.argv[1]), sys.argv[2]))
+    asyncio.run(_worker(Path(sys.argv[1]), sys.argv[2], sys.argv[3]))

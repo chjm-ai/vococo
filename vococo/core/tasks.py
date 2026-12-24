@@ -486,6 +486,10 @@ def active_for_agent(agent_id: str, job_ids: list[str]) -> list[dict]:
     return result
 
 
+def list_running() -> list[dict]:
+    return [_row(row) for row in _conn().execute("SELECT * FROM tasks WHERE status='running'")]
+
+
 def list_queued() -> list[dict]:
     rows = _conn().execute(
         "SELECT * FROM tasks WHERE status='queued' ORDER BY created_at ASC"
