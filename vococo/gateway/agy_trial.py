@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import signal
+import stat
 import uuid
 from contextlib import AsyncExitStack, aclosing, suppress
 from datetime import datetime
@@ -691,14 +692,24 @@ def cli_binary() -> Path:
     return Path.home() / ".local/bin/agy"
 
 
+def _extension_dir_is_empty(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return True
+    # CLI 可能创建空目录，但异常路径或有内容的目录仍应触发防护。
+    return stat.S_ISDIR(mode) and next(path.iterdir(), None) is None
+
+
 def cli_config_is_clean() -> bool:
     # 临时 cwd 避开项目配置；保留登录 HOME 时，发现全局扩展就不运行。
     root = Path.home() / ".gemini"
     shared = root / "config"
     try:
-        paths = [shared / name for name in ("hooks.json", "plugins", "rules", "skills", "agents", "workflows")]
-        paths.extend(root / name for name in ("GEMINI.md", "AGENTS.md"))
+        paths = (shared / "hooks.json", root / "GEMINI.md", root / "AGENTS.md")
         if any(os.path.lexists(path) for path in paths):
+            return False
+        if not all(_extension_dir_is_empty(shared / name) for name in ("plugins", "rules", "skills", "agents", "workflows")):
             return False
         mcp = shared / "mcp_config.json"
         if not os.path.lexists(mcp):
