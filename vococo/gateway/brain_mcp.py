@@ -149,12 +149,13 @@ def _register_tasks(server: FastMCP, call) -> None:
         "②任意可读 Agent 名下空闲的历史会话 key（web:/task:/session: 原样传，或列表里的裸 conv ID；"
         "跨 Agent 须带该会话所属 agent_id，省略按 Vococo 开发校验归属）。"
         "目标正在生成、待答问题、排队或执行中会拒绝，不会打断；支持归档会话，执行后自动取消归档；不支持的会话类型拒绝。"
-        "保留目标 Agent 与上下文，但本轮沿用远端标准权限和禁用工具，不授予目标额外技能或外部 MCP。"
+        "保留目标 Agent、模型与上下文，但本轮沿用远端标准权限和禁用工具，不授予目标额外技能或外部 MCP。"
+        "Antigravity 原生（agy-native:）会话仅在已有可恢复原生绑定时按原模型受控续接，不能经 MCP 切模型；"
+        "旧 Antigravity 试用（agy-trial:）可用 model 切到普通模型后继续；Codex 原生仍只支持网页手动发送。"
         "历史会话结果用 vococo_read_session 查询，通知沿用网页入口，不产生新任务或任务终态回调。"
         "只表示已入队，不代表执行完成。同一次续接必须使用同一个 idempotency_key，"
         "遇到状态不确定先查会话历史，不要换键重复发送。关系不明确或多个候选时先询问用户。"
-        "model 可选：给历史会话目标切换模型（Antigravity 通道受限制时用它能改回可用模型）；"
-        "续接已派发任务不允许换模型，会被拒绝。"))
+        "model 可选：给历史会话目标显式切换模型；已派发任务和 Antigravity 原生会话不允许换模型，会被拒绝。"))
     async def vococo_continue_task(
         id: Annotated[str, Field(min_length=1, max_length=512)],
         instruction: Annotated[str, Field(min_length=1, max_length=60000)],

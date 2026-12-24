@@ -552,7 +552,9 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
         native_skills = _web_dispatch_skills.get() if web_source and current.startswith("agy-native:") else ()
         access["capabilities"] = {"skills": list(native_skills), "mcp": []}
         try:
-            access = sessions.delivery_access(session_key, access, model, allow_agy_native=bool(web_source))
+            # 外部 MCP 与网页派发共用受控原生续接：仅原模型、原 ACP 会话和原工作区，
+            # 权限固定标准档，不授予来源技能/外部 MCP，也不允许经续接切换模型。
+            access = sessions.delivery_access(session_key, access, model, allow_agy_native=True)
         except ValueError as exc:
             _reject(409, str(exc))
         _claim_history_delivery(conn, session_key, agent_id, key, digest, instruction, text)
