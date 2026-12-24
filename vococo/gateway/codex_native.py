@@ -235,7 +235,7 @@ async def _events(client, tools, model):
 
 
 def _inputs(key, turn_id, text, earlier, *, images=None, turn_files=()):
-    from ..core.attachment_policy import prepare_images
+    from ..core.attachment_policy import prepare_model_images
     from ..core.engine_replay import Replay, _safe_text
 
     floor = session_store.engine_context(key).get("floor", 0)
@@ -255,11 +255,12 @@ def _inputs(key, turn_id, text, earlier, *, images=None, turn_files=()):
     refs = _current_files(turn_files, paths) if can_read else (
         "\n当前 Agent 禁止读取本机附件原件。" if turn_files else ""
     )
-    previews, notes = prepare_images(list(images or ()))
+    previews, notes = prepare_model_images(list(images or ()), allow_local_fallback=False)
     inputs.append(_text_input(_current_prompt(key, _safe_text(text)) + refs + ("\n" + _safe_text(notes) if notes else "")))
     for image in previews:
         inputs.append({"type": "image", "url": f"data:{image.media_type};base64,{image.data}"})
-    if sum(len(str(item.get("url") or item.get("text") or "").encode()) for item in inputs) > 64 * 1024 * 1024:
+    if sum(len((item.get("text") or "").encode()) + len(item.get("url") or "")
+           for item in inputs) > config.CHAT_REQUEST_MAX_BYTES:
         raise CodexError("会话历史或附件超出单次交接上限；未裁剪重发。")
     return inputs, paths
 

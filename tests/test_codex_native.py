@@ -175,7 +175,7 @@ async def test_codex_images_are_not_gated_by_agy_cli(native_web, isolated, monke
     monkeypatch.setattr(config, "IMAGES_DIR", isolated / "images")
     monkeypatch.setattr(codex_native, "_context", lambda _: {})
     image = io.BytesIO()
-    Image.new("RGB", (16, 16), "red").save(image, format="PNG")
+    Image.new("RGB", (2048, 32), "red").save(image, format="PNG")
     payload = base64.b64encode(image.getvalue()).decode()
     async with TestClient(TestServer(app), headers={"X-Auth-Token": TOKEN}) as client:
         assert (await client.post("/model", json={"conv": CONV, "model": MODEL})).status == 200
@@ -189,7 +189,9 @@ async def test_codex_images_are_not_gated_by_agy_cli(native_web, isolated, monke
     session_store.finish_turn(earlier, "收到图片", session_key=CONV)
     current = session_store.start_turn(CONV, "本轮")
     inputs, paths = codex_native._inputs(CONV, current, "本轮", True, images=incoming.images)
-    assert [item["type"] for item in inputs].count("image") == 2
+    urls = [item["url"] for item in inputs if item["type"] == "image"]
+    assert len(urls) == 2
+    assert urls[-1] == f"data:image/png;base64,{payload}"
     assert paths and all(path.parent == config.IMAGES_DIR for path in paths)
 
 

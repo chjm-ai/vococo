@@ -1618,11 +1618,11 @@ class WebAdapter:
         file_rows = {item["id"]: self._pending_files[item["id"]] for item in body.get("files") or []}
         audio_rows = {item["id"]: self._pending_audio[item["id"]] for item in body.get("audios") or []}
         raw_images = body.get("images") or []
-        image_types = ("image/png", "image/jpeg", "image/webp", "image/gif")
-        if (not isinstance(raw_images, list) or len(raw_images) > attachment_policy.MAX_IMAGES
+        if (not isinstance(raw_images, list)
                 or any(not isinstance(item, dict) or not isinstance(item.get("data"), str) or not item["data"]
-                       or item.get("media_type", "image/jpeg") not in image_types for item in raw_images)):
-            return web.json_response({"error": "图片格式或数量不正确。"}, status=400)
+                       or item.get("media_type", "image/jpeg") not in attachment_policy.IMAGE_TYPES.values()
+                       for item in raw_images)):
+            return web.json_response({"error": "图片格式不正确。"}, status=400)
         images = [ImageAttachment(item["data"], item.get("media_type", "image/jpeg")) for item in raw_images]
         if len(audio_rows) > 4 or sum(len(row[0]) for row in audio_rows.values()) > config.AUDIO_MAX_BYTES:
             return web.json_response({"error": "自研每条消息最多 4 段音频，合计不能超过音频上传上限。"}, status=400)
@@ -1711,13 +1711,12 @@ class WebAdapter:
             return web.json_response({"error": "作品引用读取失败，请重试"}, status=500)
         images.extend(ref_images)
         if native_images and images:
-            from ...core.attachment_policy import prepare_images
             from ..agy_acp import image_input_available
 
             try:
-                await asyncio.to_thread(prepare_images, images)
-            except ValueError:
-                return web.json_response({"error": "图片无效、过大或数量超限，消息未发送。"}, status=400)
+                await asyncio.to_thread(attachment_policy.prepare_model_images, images, allow_local_fallback=False)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
             if native_images != "codex" and not await image_input_available():
                 return web.json_response({"error": "当前 Antigravity 图片能力不可用，消息未发送；可稍后重试或切换模型。"}, status=409)
         if ref_links:
@@ -4792,7 +4791,7 @@ class WebAdapter:
         app = web.Application(
             # 图片走 JSON+base64(32MB 够用);音频/视频走独立的 multipart 上传端点,
             # 上限对齐两者里更大的那个(各 100MB),外加 multipart 边界等开销留一点余量
-            client_max_size=max(config.AUDIO_MAX_BYTES, config.VIDEO_MAX_BYTES)
+            client_max_size=max(config.CHAT_REQUEST_MAX_BYTES, config.AUDIO_MAX_BYTES, config.VIDEO_MAX_BYTES)
             + 8 * 1024 * 1024,
             middlewares=[_security_mw],  # 跨源写拦截 + 安全响应头(2-9)
         )

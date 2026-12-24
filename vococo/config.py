@@ -158,6 +158,8 @@ FILE_MAX_BYTES: int = 32 * 1024 * 1024
 # 单个视频附件大小上限:跟音频齐平(同样走 multipart 落盘,不进模型请求体,
 # 真正的约束是 aiohttp 的 client_max_size 和磁盘,不是模型窗口)
 VIDEO_MAX_BYTES: int = 100 * 1024 * 1024
+# 聊天 JSON 请求体的传输保护，包含 Base64 开销；不是每张图的模型上限。
+CHAT_REQUEST_MAX_BYTES: int = 100 * 1024 * 1024
 # 会议录音转写(voice/stt.py):附件时长 ≥ 40 分钟按会议处理——paraformer-v2 异步
 # 文件转写 + 说话人分离(diarization),个人短录音仍走 qwen3-asr-flash。paraformer
 # 只接受公网可下载 URL,临时文件放 PUBLISHED_DIR 走 /pub 路由,随机名+转写完即删。

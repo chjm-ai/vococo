@@ -952,11 +952,9 @@ def _native_attachment_prompt(images, files):
     from ..tools.danger import redact_secrets
 
     try:
-        previews, notes = attachment_policy.prepare_images(list(images or ()))
+        previews, notes = attachment_policy.prepare_model_images(list(images or ()), allow_local_fallback=False)
     except ValueError:
         raise UpstreamError("agy_image_invalid") from None
-    if images and len(previews) != len(images):
-        raise UpstreamError("agy_image_invalid")
     blocks = [{"type": "image", "mimeType": image.media_type, "data": image.data} for image in previews]
     remaining = attachment_policy.text_limit(len(blocks))
     parts = [notes] if notes else []

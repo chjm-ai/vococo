@@ -394,7 +394,7 @@ async function send(text, display, opts){
     if(r && !r.ok && !recovered){
       let data={};
       try{ data=await r.json(); }catch(e){}
-      const error=new Error(data.error||("HTTP "+r.status));
+      const error=new Error(data.error||(r.status===413 ? "本次上传超过单条消息的传输上限，请分批发送附件。" : "HTTP "+r.status));
       error.httpStatus=r.status; error.code=data.code;
       throw error;
     }
@@ -801,7 +801,7 @@ document.querySelectorAll("#empty .sug[data-s]").forEach(b=>{ b.onclick=()=>send
 
 // ── 图片 ────────────────────────────────────────────────────────────────
 // 原图 base64 并入待发送队列，前端压缩只用于缩略图，不覆盖原件。
-// 模型视觉预览由服务端统一生成，避免前端上传前就丢掉高清细节和透明通道。
+// 缩略图只用于界面显示；发送字段始终保留原图。
 const IMG_MAX_EDGE=1568, IMG_KEEP_BYTES=300*1024;
 function addImageFile(f){
   if(!f || !(f.type||"").startsWith("image/")) return;

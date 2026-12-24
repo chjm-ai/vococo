@@ -8,7 +8,7 @@ import re
 from dataclasses import replace
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 
 from .. import config
 
@@ -18,6 +18,10 @@ IMAGE_UNITS = 3_000
 MAX_IMAGES = 8
 MAX_IMAGE_EDGE = 1568
 MAX_IMAGE_BYTES = 1024 * 1024
+IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
+_MAX_DECODE_PIXELS = 40_000_000  # 只限制需要本机解码的转换，不限制原图直传。
+_IMAGE_ERRORS = (ValueError, OSError, EOFError, IndexError, SyntaxError, binascii.Error,
+                 Image.DecompressionBombError)
 _DATA_URL = re.compile(r"data:[^,\s<>\"']*;base64,[A-Za-z0-9+/=\r\n]+", re.IGNORECASE)
 _TOOL_EXTENSIONS = {".html", ".htm", ".xhtml", ".svg", ".pdf", ".doc", ".docx",
                     ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".gz", ".7z", ".rar"}
@@ -38,7 +42,7 @@ def text_limit(image_count: int = 0, total_units: int = TOTAL_UNITS) -> int:
 
 
 def incoming_units(images: list, files: list, *, window: int) -> int:
-    image_cost = min(len(images), MAX_IMAGES) * IMAGE_UNITS
+    image_cost = len(images) * IMAGE_UNITS
     text_cost = min(TEXT_BYTES, sum(len(file.data) for file in files))
     return min(TOTAL_UNITS, window // 5, image_cost + text_cost)
 
@@ -76,57 +80,96 @@ def file_text(file, remaining: int) -> str:
     return text
 
 
-def _image_preview(image, *, strip_metadata: bool = False):
+def _image_preview(image):
     if len(image.data) > 16 * 1024 * 1024:
         raise ValueError("图片编码过大")
     raw = base64.b64decode(image.data, validate=True)
-    # 自研只打开已接入的位图解码器；不能由请求填写的 MIME 决定实际格式。
-    formats = ("PNG", "JPEG", "WEBP", "GIF") if strip_metadata else None
-    with Image.open(io.BytesIO(raw), formats=formats) as source:
-        if strip_metadata and Image.MIME.get(source.format) != image.media_type:
-            raise ValueError("图片声明与实际格式不符")
-        if source.width * source.height > 40_000_000:
+    with Image.open(io.BytesIO(raw)) as source:
+        if source.width * source.height > _MAX_DECODE_PIXELS:
             raise ValueError("图片像素过多")
-        animated = getattr(source, "is_animated", False)
-        mime = Image.MIME.get(source.format)
-        if (not strip_metadata and not animated and source.format in {"PNG", "JPEG", "WEBP"}
+        if (not getattr(source, "is_animated", False) and source.format in {"PNG", "JPEG", "WEBP"}
                 and max(source.size) <= MAX_IMAGE_EDGE and len(raw) <= MAX_IMAGE_BYTES
-                and image.media_type == mime and not source.getexif().get(274)):
-            return image, False
+                and image.media_type == Image.MIME.get(source.format) and not source.getexif().get(274)):
+            return image, ""
         oriented = ImageOps.exif_transpose(source).convert("RGBA")
         background = Image.new("RGBA", oriented.size, "white")
         preview = Image.alpha_composite(background, oriented).convert("RGB")
         preview.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
-        if strip_metadata and source.format == "PNG" and len(raw) <= MAX_IMAGE_BYTES:
-            output = io.BytesIO()
-            preview.save(output, format="PNG")
-            if output.tell() <= MAX_IMAGE_BYTES:
-                return replace(image, data=base64.b64encode(output.getvalue()).decode(), media_type="image/png"), True
         for quality in (85, 65, 45):
             output = io.BytesIO()
             preview.save(output, format="JPEG", quality=quality)
             if output.tell() <= MAX_IMAGE_BYTES:
-                return replace(image, data=base64.b64encode(output.getvalue()).decode(),
-                               media_type="image/jpeg"), True
+                return _encoded_image(image, output, "image/jpeg"), "已缩放或转换为静态预览"
     raise ValueError("图片预览仍过大")
 
 
-def prepare_images(images: list, *, total_units: int = TOTAL_UNITS, strip_metadata: bool = False) -> tuple[list, str]:
-    previews, notes = [], []
-    limit = min(MAX_IMAGES, max(0, total_units // IMAGE_UNITS))
+def _encoded_image(image, output, mime):
+    return replace(image, data=base64.b64encode(output.getbuffer()).decode(), media_type=mime)
+
+
+def _static_image(image, source):
+    if source.width * source.height > _MAX_DECODE_PIXELS:
+        raise ValueError("图片超过本机安全解码范围")
+    fmt = source.format if source.format in {"JPEG", "WEBP"} else "PNG"
+    clean = ImageOps.exif_transpose(source)
+    if fmt == "JPEG":
+        clean = clean.convert("RGB")
+    elif clean.mode in {"P", "PA"} or "transparency" in clean.info:
+        clean = clean.convert("RGBA")
+    elif clean.mode not in {"1", "L", "LA", "I;16", "RGB", "RGBA"}:
+        clean = clean.convert("RGB")
+    clean.info.clear()
+    output = io.BytesIO()
+    options = {"quality": 95} if fmt in {"JPEG", "WEBP"} else {}
+    clean.save(output, format=fmt, **options)
+    return _encoded_image(image, output, IMAGE_TYPES[fmt])
+
+
+def _model_image(image, *, strip_metadata: bool):
+    raw = base64.b64decode(image.data, validate=True)
+    formats = list(IMAGE_TYPES) if strip_metadata else None
+    with Image.open(io.BytesIO(raw), formats=formats) as source:
+        mime = IMAGE_TYPES.get(source.format)
+        if (strip_metadata or mime) and mime != image.media_type:
+            raise ValueError("图片声明与实际格式不符")
+        animated = getattr(source, "is_animated", False)
+        private_metadata = any(key in source.info for key in ("exif", "xmp", "comment", "photoshop"))
+        if strip_metadata or private_metadata or animated or not mime:
+            note = "动图或多帧图片仅发送首帧" if animated else ""
+            return _static_image(image, source), note
+        source.verify()
+        return image, ""
+
+
+def _prepare_images(images, convert, *, limit=None, wire_limit=None, allow_local_fallback=True) -> tuple[list, str]:
+    prepared, notes = [], []
+    wire_bytes = 0
     for index, image in enumerate(images, 1):
         try:
-            if len(previews) >= limit:
-                raise ValueError("超过本轮图片总预算")
-            preview, changed = _image_preview(image, strip_metadata=strip_metadata)
-        except (ValueError, OSError, EOFError, IndexError, SyntaxError, binascii.Error,
-                Image.DecompressionBombError, UnidentifiedImageError):
-            if not image.local_path:
-                raise ValueError(f"图片 {index} 无法安全直传且无本机路径，请重新上传") from None
+            if limit is not None and len(prepared) >= limit:
+                raise ValueError("超过本轮预览预算")
+            item, note = convert(image)
+        except _IMAGE_ERRORS:
+            if not allow_local_fallback or not image.local_path:
+                raise ValueError(f"图片 {index} 无法安全读取或格式不支持，请重新上传") from None
             notes.append(f"[图片 {index} 未直传，尚未查看；请按需处理本机文件：{image.local_path}]")
             continue
-        previews.append(replace(preview, source_index=index))
-        if changed:
-            notes.append(f"[图片 {index} 为缩放/格式转换的静态首帧预览；原件：{image.local_path or '无本机路径'}，"
-                         "小字或动画内容需另行核查。]")
-    return previews, "\n".join(notes)
+        wire_bytes += len(item.data)
+        if wire_limit is not None and wire_bytes > wire_limit:
+            raise ValueError("本轮图片的总传输体积超限，请拆分后再发送。")
+        prepared.append(replace(item, source_index=index))
+        if note:
+            notes.append(f"[图片 {index} {note}；原件：{image.local_path or '无本机路径'}。]")
+    return prepared, "\n".join(notes)
+
+
+def prepare_images(images: list, *, total_units: int = TOTAL_UNITS) -> tuple[list, str]:
+    """仅用于非视觉模型的图片转文字旁路。"""
+    return _prepare_images(images, _image_preview, limit=min(MAX_IMAGES, max(0, total_units // IMAGE_UNITS)))
+
+
+def prepare_model_images(images: list, *, strip_metadata: bool = False,
+                         allow_local_fallback: bool = True) -> tuple[list, str]:
+    """模型直传不套用缩略图预算；上游按自己的图片和请求上限接收。"""
+    return _prepare_images(images, lambda image: _model_image(image, strip_metadata=strip_metadata),
+                           wire_limit=config.CHAT_REQUEST_MAX_BYTES, allow_local_fallback=allow_local_fallback)

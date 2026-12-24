@@ -341,6 +341,8 @@ def describe_llm_error(
     label = upstream_label(model)
     if preserving_history and (api_error_status == 413 or engine_replay.payload_limit(detail)):
         return f"⚠️ 完整历史或附件超过 {label}的单次输入上限；没有删减历史并重试。"
+    if api_error_status == 413:
+        return f"⚠️ 请求超过 {label}的单次大小上限；请分批发送附件或减小单个文件后再试。"
     if api_error_status == 429:
         return f"⚠️ {label}触发限流(429),不是咱们服务器的问题,稍等片刻再试"
     if api_error_status == 529:
@@ -651,7 +653,7 @@ def _build_prompt(
         return _compose_prompt(history, user_text)
     if replay_blocks:
         user_text = "[当前真实用户请求]\n" + user_text
-    images, image_notes = attachment_policy.prepare_images(images, total_units=attachment_units)
+    images, image_notes = attachment_policy.prepare_model_images(images)
     if image_notes:
         user_text += "\n\n" + image_notes
     text = _compose_prompt(history, user_text)
@@ -1072,7 +1074,7 @@ async def stream_turn(
         provider_env = {**provider_env, "CLAUDE_CODE_EXTRA_BODY": extra_body}
     # 图片旁路:第三方非视觉模型(如 DeepSeek)不收 image block,硬传直接报错 →
     # 先用 qwen-vl 把受限预览转成文字附件，完整结果落盘后按共用预算喂主模型
-    # (见 core/vision.py)。支持视觉的模型直传受限图片预览;转换失败抛错,由 converse
+    # (见 core/vision.py)。支持视觉的模型直接接收原图；转换失败抛错，由 converse
     # 的错误回复兜底,绝不把图硬塞给不支持视觉的模型。懒加载:vision 依赖本模块
     # 的 ImageAttachment,顶部 import 会循环引用。
     attachment_units = min(attachment_policy.TOTAL_UNITS, turn_window // 5)
@@ -1421,10 +1423,11 @@ async def stream_turn(
                     # 旧 SDK 会话冻结了 system prompt；冷续接时补一次规则，不清历史、不改快照。
                     if not isolated and (use_resume or warm) and not checklist_guided:
                         query_text = f"<system-reminder>\n{CHECKLIST_GUIDANCE}\n</system-reminder>\n{query_text}"
-                    await client.query(
-                        _build_prompt(prompt_history, query_text, images or [], files or [],
-                                      attachment_units=attachment_units, replay_blocks=replay_blocks)
+                    prompt = await asyncio.to_thread(
+                        _build_prompt, prompt_history, query_text, images or [], files or [],
+                        attachment_units=attachment_units, replay_blocks=replay_blocks,
                     )
+                    await client.query(prompt)
                     client._vococo_checklist_guided = True
                 pending_subagents: set[str] = set()  # Agent/Task 调用 id,未拿到结果 = 子代理还在跑
                 active_tasks: set[str] = set()  # 后台任务 task_id,未见终态 = 还在跑

@@ -118,6 +118,8 @@ async def events(client, route: ChatRoute, messages: list[dict], tools: list[dic
     reported = None
     async with client.stream("POST", route.url, json=payload,
                              headers={"Authorization": f"Bearer {route.api_key}"}) as response:
+        if response.status_code == 413:
+            raise ProviderError("请求超过模型接口的单次大小上限；请分批发送附件或减小单个文件后再试。")
         if response.status_code != 200:
             raise ProviderError(f"模型接口返回 HTTP {response.status_code}。")
         async for line in response.aiter_lines():

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import io
+import random
 
 import pytest
 from PIL import Image
@@ -77,6 +78,32 @@ def test_excess_images_are_explicit_path_references():
     assert "未直传" in notes
 
 
+def test_model_input_converts_bmp_at_full_size_and_strips_jpeg_exif():
+    size = (2000, 32)
+    results = []
+    for fmt, mime in (("BMP", "image/bmp"), ("JPEG", "image/jpeg")):
+        buf = io.BytesIO()
+        exif = Image.Exif()
+        exif[270] = "local-only"
+        Image.new("RGB", size).save(buf, fmt, exif=exif)
+        original = agent.ImageAttachment(base64.b64encode(buf.getvalue()).decode(), mime)
+        results.append(original)
+    pictures, _ = policy.prepare_model_images(results, allow_local_fallback=False)
+    assert [item.media_type for item in pictures] == ["image/png", "image/jpeg"]
+    for item in pictures:
+        with Image.open(io.BytesIO(base64.b64decode(item.data))) as decoded:
+            assert decoded.size == size
+            assert not decoded.getexif()
+
+
+def test_model_input_rejects_batch_exceeding_wire_budget(monkeypatch):
+    picture = image(path="/tmp/original.png")
+    monkeypatch.setattr(policy.config, "CHAT_REQUEST_MAX_BYTES", len(picture.data))
+    assert len(policy.prepare_model_images([picture])[0]) == 1
+    with pytest.raises(ValueError, match="总传输体积超限"):
+        policy.prepare_model_images([picture, picture])
+
+
 def test_invalid_image_is_not_forwarded_as_vision():
     previews, notes = policy.prepare_images([agent.ImageAttachment("invalid", "image/png", "/tmp/bad.png")])
     assert not previews
@@ -93,9 +120,25 @@ def test_picture_decoder_frame_error_becomes_invalid_input(monkeypatch):
     def broken_frame(*_, **__):
         raise IndexError("missing frame data")
 
-    monkeypatch.setattr(policy, "_image_preview", broken_frame)
+    monkeypatch.setattr(policy, "_static_image", broken_frame)
     with pytest.raises(ValueError, match="重新上传"):
-        policy.prepare_images([image(path="")], strip_metadata=True)
+        policy.prepare_model_images([image(path="")], strip_metadata=True)
+
+
+@pytest.mark.anyio
+async def test_model_input_preserves_large_original_and_more_than_eight_images():
+    size = (2200, 2000)
+    buffer = io.BytesIO()
+    Image.frombytes("RGB", size, random.Random(1).randbytes(3 * size[0] * size[1])).save(buffer, "PNG")
+    raw = buffer.getvalue()
+    data = base64.b64encode(raw).decode()
+    assert len(data) > 16 * 1024 * 1024  # 旧预览连源图都不接受。
+    original = agent.ImageAttachment(data, "image/png")
+    images = [original, *[image() for _ in range(8)]]
+    message = await anext(agent._build_prompt([], "分析附件", images, [], attachment_units=3_000))
+    sources = [block["source"] for block in message["message"]["content"] if block["type"] == "image"]
+    assert len(sources) == 9
+    assert sources[0]["data"] == data
 
 
 @pytest.mark.anyio

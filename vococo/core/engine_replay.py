@@ -37,7 +37,8 @@ _PRIVATE_FILENAME = re.compile(
     r"|\.(?:pem|p12|pfx|key)$|(?:^|[._-])(?:credentials?|secrets?)(?:[._-]|$))"
 )
 _CREDENTIAL_URL = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@?#]+@")
-_IMAGE_WIRE_BYTES = 64 * 1024 * 1024  # 不让同轮累积的原图编码拖垮常驻进程；超限整轮拒绝。
+# 至少能回放一轮 Web 接收的原图；累计超限仍整轮拒绝，不静默丢历史。
+_IMAGE_WIRE_BYTES = config.CHAT_REQUEST_MAX_BYTES
 
 
 class ReplayLimitError(ValueError):
@@ -186,8 +187,8 @@ class _Attachment:
             try:
                 raw = _read_original(self.path, image_budget // 4 * 3)
                 with Image.open(io.BytesIO(raw)) as image:
-                    if Image.MIME.get(image.format) != self.mime or image.width * image.height > 40_000_000:
-                        raise ValueError("图片格式或尺寸无效")
+                    if Image.MIME.get(image.format) != self.mime:
+                        raise ValueError("图片格式无效")
                     image.verify()
             except ReplayLimitError:
                 raise
