@@ -1,0 +1,167 @@
+"""绑定账号可用的飞书表格命令；不执行任意 CLI 或读取参数指定的本机文件。"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from .lark_images import MAX_BYTES, image_snapshot
+
+_BASE = "base-token table-id"
+_ATTACHMENT = f"{_BASE} record-id field-id"
+_SHEET = "spreadsheet-token url"
+_TAB = f"{_SHEET} sheet-id sheet-name"
+_TABLE = {
+    "base.field-list": (_BASE, "", ""),
+    "base.table-list": ("base-token", "", ""),
+    "base.record-list": (_BASE, "field-id view-id filter-json sort-json offset limit", ""),
+    "base.record-get": (f"{_BASE} record-id", "", ""),
+    "base.record-batch-update": (_BASE, "json", "write"),
+    "base.record-batch-create": (_BASE, "json", "write"),
+    "base.record-upload-attachment": (_ATTACHMENT, "", "upload"),
+    "base.record-remove-attachment": (_ATTACHMENT, "file-token", "remove"),
+    "sheets.workbook-info": ("", _SHEET, ""),
+    "sheets.sheet-info": ("", _TAB, ""),
+    "sheets.cells-get": ("range", f"{_TAB} include max-chars skip-hidden", ""),
+    "sheets.csv-get": ("", f"{_TAB} range max-chars skip-hidden include-row-prefix", ""),
+    "sheets.workbook-create": ("title", "folder-token values sheets styles", "write"),
+    "sheets.cells-set": ("", f"{_TAB} range cells writes allow-overwrite copy-to-range", "write"),
+    "sheets.cells-set-image": ("range", f"{_TAB} name", "upload"),
+    "sheets.styles-put": ("styles", _SHEET, "write"),
+    "sheets.sheet-create": ("title", f"{_SHEET} row-count col-count index", "write"),
+    "sheets.dim-insert": ("position count", f"{_TAB} inherit-style", "write"),
+}
+COMMANDS = tuple(_TABLE)
+_JSON = {"json", "cells", "writes", "styles", "filter-json", "sort-json", "values", "sheets"}
+_LIST = {"file-token", "field-id"}
+_BOOL = {"skip-hidden", "allow-overwrite", "include-row-prefix"}
+_INT = {"offset", "limit", "max-chars", "row-count", "col-count", "index", "count"}
+
+
+@dataclass(frozen=True)
+class TableCommand:
+    argv: tuple[str, ...]
+    write: bool
+    approval_always: bool = False
+    attachment: bytes | None = None
+
+
+def _validate_url(value: str) -> None:
+    url = urlsplit(value)
+    host = url.hostname or ""
+    trusted = any(host == d or host.endswith("." + d) for d in ("feishu.cn", "larksuite.com"))
+    if url.scheme != "https" or not trusted or url.username or url.password or url.port:
+        raise ValueError("只接受飞书 HTTPS 表格链接。")
+    if not re.fullmatch(r"/(sheets|wiki)/[A-Za-z0-9]+/?", url.path):
+        raise ValueError("飞书表格链接格式不正确。")
+
+
+def _option_values(name: str, value) -> list[str]:
+    if name in _JSON:
+        if not isinstance(value, (dict, list)):
+            raise ValueError(f"{name} 须为 JSON 对象或数组，不能传文件路径。")
+        return [json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)]
+    if name in _BOOL and type(value) is bool:
+        return [str(value).lower()]
+    if name in _INT and type(value) is int and -1 <= value <= 500_000:
+        return [str(value)]
+    if name in _BOOL | _INT:
+        raise ValueError(f"{name} 类型或数值不正确。")
+    values = value if name in _LIST and isinstance(value, list) else [value]
+    if not values or len(values) > 20:
+        raise ValueError(f"{name} 最多提供 20 项。")
+    if any(not isinstance(v, str) or not v.strip() or len(v) > 2_000 or "\0" in v or v.startswith("@")
+           for v in values):
+        raise ValueError(f"{name} 只接受普通文本或标识，不接受文件。")
+    if name == "url":
+        _validate_url(values[0])
+    return values
+
+
+def is_read(command) -> bool:
+    return isinstance(command, str) and command in _TABLE and _TABLE[command][2] == ""
+
+
+def _cells(value) -> bool:
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(row, list) and row and all(isinstance(cell, dict) for cell in row) for row in value)
+
+
+def _check_cell_write(options: dict) -> None:
+    sheets = options.keys() & {"sheet-name", "sheet-id"}
+    if len(sheets) > 1:
+        raise ValueError("sheet-id 和 sheet-name 只能指定一个。")
+    if "writes" not in options:
+        if not sheets or not options.get("range") or not _cells(options.get("cells")):
+            raise ValueError("单范围写入必须指定工作表、range 和二维 cells 数组。")
+        return
+    if options.keys() & {"range", "cells", "copy-to-range"}:
+        raise ValueError("多范围 writes 不可与 range、cells 或 copy-to-range 一起使用。")
+    writes = options["writes"]
+    if not isinstance(writes, list) or not 1 <= len(writes) <= 100 or not all(
+        isinstance(r, dict) and isinstance(r.get("range"), str) and r["range"].strip() and _cells(r.get("cells"))
+        and (sum(isinstance(r.get(k), str) and bool(r[k].strip()) for k in ("sheet_id", "sheet_name")) == 1
+             or (not (r.keys() & {"sheet_id", "sheet_name"}) and bool(sheets))) for r in writes
+    ):
+        raise ValueError("writes 必须包含明确工作表、range 和二维 cells 数组。")
+
+
+def _lookup(args: dict) -> tuple[str, dict, str]:
+    command, options = args.get("table_command"), args.get("table_options")
+    if set(args) - {"operation", "profile", "table_command", "table_options", "image_path"}:
+        raise ValueError("表格工具收到不支持的字段。")
+    if not isinstance(command, str) or command not in _TABLE or not isinstance(options, dict):
+        raise ValueError("请指定受支持的 table_command 和 table_options 对象。")
+    required, optional, mode = _TABLE[command]
+    need, allowed = set(required.split()), set((required + " " + optional).split())
+    if not need <= options.keys() or options.keys() - allowed:
+        raise ValueError(f"{command} 参数不匹配：必填 {required or '无'}；可选 {optional or '无'}。")
+    if (command.startswith("sheets.") and command != "sheets.workbook-create"
+            and len(options.keys() & {"spreadsheet-token", "url"}) != 1):
+        raise ValueError("请明确指定 spreadsheet-token 或 url。")
+    if (mode == "upload") != ("image_path" in args):
+        raise ValueError("只有表格图片上传操作需要 image_path。")
+    if mode == "remove" and "file-token" not in options:
+        raise ValueError("请明确指定要移除的 file-token。")
+    if mode in {"upload", "remove"} and isinstance(options.get("field-id"), list):
+        raise ValueError("附件操作必须指定一个 field-id。")
+    if command == "sheets.cells-set":
+        _check_cell_write(options)
+    elif command in {"sheets.cells-get", "sheets.csv-get", "sheets.cells-set-image", "sheets.dim-insert", "sheets.sheet-info"}:
+        if len(options.keys() & {"sheet-id", "sheet-name"}) != 1:
+            raise ValueError("必须明确指定一个工作表。")
+    if command.startswith("base.record-batch-"):
+        payload = options.get("json")
+        field, kind = ("update_records", dict) if command.endswith("-update") else ("create_records", list)
+        records = payload.get(field) if isinstance(payload, dict) else None
+        if not isinstance(records, kind) or not 1 <= len(records) <= 200:
+            raise ValueError(f"json 必须提供非空的 {field}，每次最多 200 条。")
+    return command, options, mode
+
+
+def command_for(args: dict) -> TableCommand:
+    command, options, mode = _lookup(args)
+    domain, name = command.split(".")
+    argv = [domain, "+" + name, "--as", "user", "--format=json"]
+    for key, value in sorted(options.items()):
+        argv.extend(f"--{key}={v}" for v in _option_values(key, value))
+    if sum(len(v.encode()) for v in argv) > 100_000:
+        raise ValueError("表格参数太大，请分批提交。")
+    if mode == "upload":
+        argv.append("--file=./image.png" if domain == "base" else "--image=./image.png")
+    if mode == "remove":
+        argv.append("--yes")  # 最终执行前必须经过不可免的移除审批。
+    return TableCommand(tuple(argv), bool(mode), mode == "remove")
+
+
+async def attachment_for(args: dict) -> bytes | None:
+    if "image_path" not in args:
+        return None
+    path = args["image_path"]
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("image_path 必须是已授权的本地图片路径。")
+    data = await image_snapshot(path)
+    if len(data) > MAX_BYTES:
+        raise ValueError("表格图片不能超过 20 MiB。")
+    return data

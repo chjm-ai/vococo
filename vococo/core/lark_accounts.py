@@ -10,8 +10,6 @@ import tempfile
 
 _PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _IDENTITY = re.compile(r"[a-f0-9]{64}")
-# 当前 CLI 不能把身份校验与写入原子执行；首批只迁移只读 Agent。
-MANAGED_WRITE_ENABLED = False
 
 
 def _profile_ok(value) -> bool:
@@ -101,8 +99,6 @@ def inventory() -> dict[str, dict]:
 
 def prepare_update(rows, current=(), versions=None) -> list[dict]:
     rows = _normalize(rows, stored=False)
-    if not MANAGED_WRITE_ENABLED and any(row["access"] == "write" for row in rows):
-        raise ValueError("飞书账号绑定目前只开放只读；需要写入的 Agent 暂保留旧流程。")
     previous = {row["profile"]: row for row in current or []}
     versions = versions if isinstance(versions, dict) else {}
     return [_prepare_binding(row, previous.get(row["profile"]), versions.get(row["profile"])) for row in rows]
@@ -161,7 +157,7 @@ def select(rows: list[dict] | None, profile: str | None, *, write: bool) -> dict
     account = next((row for row in rows if row["profile"] == profile), None)
     if not account:
         raise ValueError("该飞书账号未绑定到当前 Agent；不能换用其他账号。")
-    if write and (account["access"] != "write" or not MANAGED_WRITE_ENABLED):
+    if write and account["access"] != "write":
         raise ValueError("当前飞书账号对这个 Agent 是只读，不能写入。")
     return account
 

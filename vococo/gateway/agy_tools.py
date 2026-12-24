@@ -430,7 +430,7 @@ def _publishes_handoff_context(source: str, cwd: str | None, *, directory: bool)
 
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
     from ..tools import danger
-    from ..tools.lark_documents import READ_OPERATIONS
+    from ..tools.lark_documents import is_read_request
     from .agy_trial import VOCOCO_MCP_READ, VOCOCO_MCP_WRITE, _APPROVAL_SECRET, _AUTH_HEADER, _approve_vococo_tool
     from .settings_store import vococo_enabled
     from referencing import Registry
@@ -464,7 +464,7 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         if not _brain_available(binding, name):
             return _result("后台进度会自动回传，或该工具已被禁用，本次未执行。", error=True)
         read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ)
-                                  or (name == "lark_document" and args.get("operation") in READ_OPERATIONS))
+                                  or (name == "lark_document" and is_read_request(args)))
         if not read_only:
             fingerprint = _fingerprint(name, args)
             if fingerprint in binding.writes:

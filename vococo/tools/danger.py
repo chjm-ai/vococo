@@ -1564,7 +1564,7 @@ def _category(reason: str) -> str:
     """把审批原因归一成稳定类别键(供「本次会话都允许」按类记忆)。"""
     if reason.startswith("写工作目录外的文件"):
         return "write_outside_cwd"
-    if reason in {"写入飞书文档", "飞书原生 CLI 操作(可能读取、发送或修改数据)"}:
+    if reason in {"写入飞书文档", "写入飞书表格", "飞书原生 CLI 操作(可能读取、发送或修改数据)"}:
         return "lark_data"
     return reason
 
@@ -1845,6 +1845,7 @@ async def _approve(
     receipt: ApprovalReceipt | None = None,
     lark_scoped: bool = False,
     force_prompt: bool = False,
+    once_only: bool = False,
 ) -> bool:
     """审批底座:有交互通道 → 弹「允许一次 / 本次会话都允许 / [永远允许] / 拒绝」并阻塞等。
 
@@ -1874,6 +1875,9 @@ async def _approve(
         resent = session_store.active_outbox_resend(key)
     except Exception:
         return done("remote_check_error", False)
+    if once_only:
+        return await _approve_continuation(reason, detail, tool, operation_key, done,
+                                           heading="此操作需要单次确认")
     if resent:
         # 不消费旧轮迟到的单次许可/会话批量许可；只能批准这次真实的工具请求。
         return await _approve_continuation(reason, detail, tool, operation_key, done,
@@ -2124,7 +2128,7 @@ async def _ask_approval(
 
 async def require_approval(
     reason: str, detail: str, *, restrict_noninteractive: bool = True, immutable_tool: str = "",
-    receipt: ApprovalReceipt | None = None, force_prompt: bool = False,
+    receipt: ApprovalReceipt | None = None, force_prompt: bool = False, once_only: bool = False,
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
@@ -2134,7 +2138,7 @@ async def require_approval(
     # 只有调用方能保证详情包含完整、不可变的待执行参数时，才允许补批复用。
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
-                          operation_key=operation_key, receipt=receipt, force_prompt=force_prompt,
+                          operation_key=operation_key, receipt=receipt, force_prompt=force_prompt, once_only=once_only,
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 

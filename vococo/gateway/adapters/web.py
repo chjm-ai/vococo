@@ -4545,7 +4545,7 @@ class WebAdapter:
         return web.json_response({"profiles": [
             {**{key: row[key] for key in ("profile", "label", "available")}, "version": row["identity"]}
             for row in accounts.values()
-        ], "changed": changed, "write_enabled": lark_accounts.MANAGED_WRITE_ENABLED},
+        ], "changed": changed, "write_enabled": True},
                                  headers={"Cache-Control": "no-store"})
 
     @_authed

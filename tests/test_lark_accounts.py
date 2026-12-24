@@ -40,7 +40,6 @@ def setup_lark(isolated, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
     monkeypatch.setattr(config, "AGENT_WORKSPACES_DIR", isolated / "agents-workspaces")
     monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", True)
-    monkeypatch.setattr(lark_accounts, "MANAGED_WRITE_ENABLED", True)
     agent = agents.create("测试 Agent")
     token = danger.set_task_session(agents.main_session_key(agent))
     try:
@@ -91,7 +90,7 @@ async def test_agent_settings_preview_and_concurrent_change(setup_lark, monkeypa
 @pytest.mark.anyio
 async def test_managed_document_uses_selected_account_without_fallback(setup_lark, monkeypatch):
     agent, _, calls = setup_lark
-    approve = AsyncMock()
+    approve = AsyncMock(return_value=True)
     monkeypatch.setattr(danger, "require_approval", approve)
     args = {"operation": "fetch", "doc": "valid"}
     assert "没有绑定" in (await lark_documents.execute(args))["content"][0]["text"]
@@ -108,7 +107,8 @@ async def test_managed_document_uses_selected_account_without_fallback(setup_lar
     assert [a[:4] for a in argv] == [["--profile", "yue", "docs", "+fetch"],
                                      ["--profile", "other", "docs", "+fetch"],
                                      ["--profile", "yue", "docs", "+update"]]
-    approve.assert_not_awaited()
+    approve.assert_awaited_once()
+    assert approve.call_args.args[0] == "写入飞书文档" and "账号 yue" in approve.call_args.args[1]
 
 
 @pytest.mark.anyio
@@ -166,11 +166,8 @@ async def test_binding_does_not_override_bash_guard_or_cross_session_limits(setu
 
 
 @pytest.mark.anyio
-async def test_pilot_withholds_result_after_profile_changes(setup_lark, monkeypatch):
+async def test_withholds_result_after_profile_changes(setup_lark, monkeypatch):
     agent, profiles, _ = setup_lark
-    monkeypatch.setattr(lark_accounts, "MANAGED_WRITE_ENABLED", False)
-    with pytest.raises(ValueError, match="只开放只读"):
-        change(agent, [binding("yue", "write")])
     change(agent, [binding("yue")])
 
     async def cli(*args):
@@ -210,6 +207,88 @@ async def test_cli_uses_general_binding_and_rechecks_old_bash_approval(setup_lar
     result = await danger.pretool_guard_hook({"tool_name": "Bash", "tool_input": {
         "command": "lark-cli docs +update"}}, "", None)
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def table_call(command, options, **extra):
+    return {"operation": "table", "table_command": command, "table_options": options, **extra}
+
+
+@pytest.mark.anyio
+async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    target = {"base-token": "baseA", "table-id": "tblA"}
+    args = table_call("base.record-batch-update", {**target, "json": {"update_records": {"recA": {"状态": "完成"}}}})
+    change(agent, [binding("yue")])
+    assert "只读" in (await lark_documents.execute(args))["content"][0]["text"]
+    approve.assert_not_awaited()
+    change(agent, [binding("yue", "write")])
+    assert "未批准" in (await lark_documents.execute(args))["content"][0]["text"]
+    assert not calls.exists()
+    approve.return_value = True
+    assert not (await lark_documents.execute(args))["isError"]
+    sent = json.loads(calls.read_text())
+    assert sent[:7] == ["--profile", "yue", "base", "+record-batch-update", "--as", "user", "--format=json"]
+    assert "--table-id=tblA" in sent
+    assert "账号 yue" in approve.call_args.args[1]
+
+
+@pytest.mark.anyio
+async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue", "write")])
+    approve = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    target = {"base-token": "baseA", "table-id": "tblA"}
+    assert not (await lark_documents.execute(table_call("base.record-list", target)))["isError"]
+    approve.assert_not_awaited()
+    removal = table_call("base.record-remove-attachment", {
+        **target, "record-id": "recA", "field-id": "fldA", "file-token": ["tokenA", "tokenB"]})
+    assert not (await lark_documents.execute(removal))["isError"]
+    sent = json.loads(calls.read_text().splitlines()[-1])
+    assert {"--file-token=tokenA", "--file-token=tokenB", "--yes"} <= set(sent)
+    assert approve.call_args.args[0] == "移除飞书表格附件"
+    assert approve.call_args.kwargs["once_only"] is True
+
+
+@pytest.mark.parametrize("bad", [
+    {"profile": "unbound"}, {"as": "bot"}, {"json": "@./secrets.json"}, {"output": "../dump"},
+])
+def test_table_does_not_allow_profile_identity_or_file_flags(bad):
+    from vococo.tools import lark_tables
+
+    with pytest.raises(ValueError):
+        lark_tables.command_for(table_call("base.record-batch-update", {
+            "base-token": "baseA", "table-id": "tblA", "json": {}, **bad}))
+
+
+def test_table_read_classification_and_rejects_invalid_writes():
+    from vococo.tools import lark_tables
+
+    assert lark_documents.is_read_request(table_call("sheets.cells-get", {}))
+    assert not lark_documents.is_read_request(table_call("sheets.cells-set", {}))
+    target = {"spreadsheet-token": "s1", "sheet-id": "tab1"}
+    for options in (target, {**target, "range": "A1", "cells": {}},
+                    {**target, "writes": [{"range": "A1", "cells": []}]}):
+        with pytest.raises(ValueError):
+            lark_tables.command_for(table_call("sheets.cells-set", options))
+    with pytest.raises(ValueError):
+        lark_tables.command_for(table_call("base.record-upload-attachment", {
+            "base-token": "baseA", "table-id": "tblA", "record-id": "recA", "field-id": ["F1", "F2"],
+        }, image_path="/workspace/image.png"))
+
+
+@pytest.mark.anyio
+async def test_attachment_removal_ignores_session_approval(setup_lark, monkeypatch):
+    single = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, "_approve_continuation", single)
+    danger._mark_session_approved(danger.current_session_key(), "移除飞书表格附件")
+    try:
+        assert not await danger.require_approval("移除飞书表格附件", "fixture", once_only=True)
+    finally:
+        danger.clear_session_approvals(danger.current_session_key())
+    single.assert_awaited_once()
 
 
 @pytest.mark.parametrize("data", [None, {"profile": "yue"}, [binding("--other")],

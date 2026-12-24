@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from claude_agent_sdk import tool
 
 from ..core import lark_accounts
-from . import danger
+from . import danger, lark_tables
 
 _lock = asyncio.Lock()
 _LIMIT = 4 * 1024 * 1024
@@ -27,6 +27,13 @@ _SEARCH = {"query", "page_size", "page_token"}
 READ_OPERATIONS = frozenset({"fetch", "search"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
+
+
+def is_read_request(args: dict) -> bool:
+    operation = args.get("operation")
+    if operation == "table":
+        return lark_tables.is_read(args.get("table_command"))
+    return isinstance(operation, str) and operation in READ_OPERATIONS
 
 
 def document_ref(value: str) -> str:
@@ -210,7 +217,8 @@ async def _invoke(binary: str, argv: list[str], content: str, directory: str) ->
         await process.wait()
 
 
-async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None) -> dict:
+async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None,
+                  write: bool = False) -> dict:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli")
@@ -218,10 +226,7 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
     async with _lock:
         if account is not None:
             await asyncio.to_thread(lark_accounts.verify, account, binary)
-            key = lark_accounts.session_key()
-            current = lark_accounts.select(lark_accounts.for_session(key), account["profile"],
-                                           write=argv[1] not in ("+fetch", "+search"))
-            if current != account:
+            if _managed_account(account["profile"], write=write) != account:
                 raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
             argv = ["--profile", account["profile"], *argv]
         elif lark_accounts.for_session(lark_accounts.session_key()) is not None:
@@ -234,10 +239,14 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
                 target.chmod(0o600)
             result = await _invoke(binary, argv, content, directory)
         if account is not None:
-            # CLI 不支持把 whoami 与业务请求原子执行；发现同名 profile 在读取期间变动，丢弃正文。
-            await asyncio.to_thread(lark_accounts.verify, account, binary)
-            if _managed_account(account["profile"], write=False) != account:
-                raise ValueError("飞书绑定在读取期间已变化，未返回读取结果。")
+            try:
+                await asyncio.to_thread(lark_accounts.verify, account, binary)
+                if _managed_account(account["profile"], write=write) != account:
+                    raise ValueError("飞书绑定在执行期间已变化。")
+            except (ValueError, OSError, TimeoutError) as exc:
+                if write:
+                    raise ValueError("飞书身份复核失败，写入结果未确认；请先核对目标，不要换号或重试写入。") from exc
+                raise
         return result
 
 
@@ -277,7 +286,37 @@ def _managed_account(profile: str | None, *, write: bool) -> dict | None:
     return account
 
 
+async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
+                     account: dict, *, write: bool, remove: bool = False) -> dict:
+    operation = args.get("table_command") or args.get("operation", "fetch")
+    if write:
+        reason = ("移除飞书表格附件" if remove else
+                  "写入飞书表格" if "table_command" in args else "写入飞书文档")
+        details = {k: v for k, v in args.items() if k != "image_path"}
+        if image is not None:
+            details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
+        detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False)
+        if not await danger.require_approval(reason, detail, once_only=remove):
+            raise ValueError("未批准，未写入飞书。")
+    result = await run_cli(argv, content, image, account=account, write=write)
+    danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
+                  "lark_binding" if result.get("ok") else "lark_binding_failed")
+    return result
+
+
+async def _execute_table(args: dict) -> dict:
+    command = lark_tables.command_for(args)
+    account = _managed_account(args.get("profile"), write=command.write)
+    if account is None:
+        raise ValueError("表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
+    image = await lark_tables.attachment_for(args)
+    return await _run_bound(args, list(command.argv), "", image, account,
+                            write=command.write, remove=command.approval_always)
+
+
 async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict:
+    if args.get("operation") == "table":
+        return await _execute_table(args)
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
     operation = args.get("operation", "fetch")
     write = operation not in READ_OPERATIONS
@@ -286,10 +325,7 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
         raise ValueError("当前来源未获准使用飞书文档搜索，未执行。")
     image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
     if account is not None:
-        result = await run_cli(argv, content, image, account=account)
-        danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
-                      "lark_binding" if result.get("ok") else "lark_binding_failed")
-        return result
+        return await _run_bound(args, argv, content, image, account, write=write)
     if write:
         details = dict(args)
         if image is not None:
@@ -323,7 +359,10 @@ lark_document = tool(
     "lark_document",
     "飞书文档便捷工具（不代表飞书完整能力）。查文档用 search（query），读正文用 fetch（doc）。"
     "Agent 启用账号绑定后，本工具仅使用绑定账号；多账号时通过 profile 指定，目标不明确就问用户，"
-    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定只授权本工具的文档操作。"
+    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定仍走原有审批。"
+    "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
+    "例如 base.record-batch-update 传 base-token、table-id、json 对象；sheets.cells-set 传 url 或 spreadsheet-token、"
+    "sheet-name 或 sheet-id、range、cells 数组。上传图片传 image_path，由系统授权并快照，不传 --file 或 --image 参数。"
     "旧 Agent 未迁移到绑定规则时，仍走现有 CLI 及审批规则。"
     "content 是直接提供的 Markdown；update 默认追加，支持 str_replace（空字符串删除匹配文字）、"
     "block_insert_after（需 block_id）。局部编辑不要 overwrite，覆盖会丢失资源和评论。"
@@ -333,8 +372,10 @@ lark_document = tool(
     "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
     "附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
-        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image"]},
+        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "table"]},
         "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
+        "table_command": {"type": "string", "enum": list(lark_tables.COMMANDS)},
+        "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},
         **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE)
                                                       - {"max_depth", "page_size", "revision_id", "width", "height"})},
         **{key: {"type": "integer"} for key in ("max_depth", "page_size", "revision_id", "width", "height")},
