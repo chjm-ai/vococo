@@ -1,7 +1,11 @@
 """飞书绑定通过真实设置 API 和受控 CLI 子进程验证，不连接真实飞书。"""
+import asyncio
 import json
 import os
+import socket
+import subprocess
 import sys
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,7 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import lark_accounts
+from vococo.core import lark_accounts, lark_channel
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.memory import agents, session_store
 from vococo.tools import danger, lark_documents
@@ -24,7 +28,7 @@ def setup_lark(isolated, tmp_path, monkeypatch):
     calls = tmp_path / "calls.jsonl"
     binary = tmp_path / "lark-cli"
     binary.write_text(f"#!{sys.executable}\n"
-                      "import json,sys\nfrom pathlib import Path\n"
+                      "import json,os,sys,time\nfrom pathlib import Path\n"
                       "args=sys.argv[1:]\n"
                       f"profiles=json.loads(Path({str(profiles)!r}).read_text())\n"
                       "if args == ['profile','list']:\n"
@@ -34,6 +38,9 @@ def setup_lark(isolated, tmp_path, monkeypatch):
                       "    print(json.dumps({'profile': args[1], 'available': bool(row), 'appId': row['appId'], "
                       "'onBehalfOf':{'openId':row['openId']}} if row else {}))\n"
                       "else:\n"
+                      "    if '--query=fixture-delay' in args:\n"
+                      f"        Path({str(tmp_path / 'cli.pid')!r}).write_text(str(os.getpid()))\n"
+                      "        time.sleep(30)\n"
                       f"    with Path({str(calls)!r}).open('a') as f: f.write(json.dumps(args)+'\\n')\n"
                       "    print(json.dumps({'ok': args[1] != 'other', 'data': {'profile': args[1]}}))\n")
     binary.chmod(0o700)
@@ -42,9 +49,17 @@ def setup_lark(isolated, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", True)
     agent = agents.create("测试 Agent")
     token = danger.set_task_session(agents.main_session_key(agent))
+    gateway_end, worker_end = socket.socketpair()
+    with worker_end:
+        worker = subprocess.Popen([sys.executable, "-m", "vococo.tools.lark_worker", "--fd", str(worker_end.fileno())],
+                                  pass_fds=(worker_end.fileno(),))
+    monkeypatch.setenv(lark_channel.ENV_FD, str(gateway_end.detach()))
+    lark_channel.connect_from_env()
     try:
-        yield agent, profiles, calls
+        yield agent, profiles, calls, worker
     finally:
+        lark_channel._disconnect()
+        worker.wait(timeout=5)
         danger.reset_task_session(token)
 
 
@@ -60,7 +75,7 @@ def change(agent, requested):
 
 @pytest.mark.anyio
 async def test_agent_settings_preview_and_concurrent_change(setup_lark, monkeypatch):
-    agent, profiles, _ = setup_lark
+    agent, profiles, _, _ = setup_lark
     monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
     adapter = WebAdapter()
     app = web.Application()
@@ -89,7 +104,7 @@ async def test_agent_settings_preview_and_concurrent_change(setup_lark, monkeypa
 
 @pytest.mark.anyio
 async def test_managed_document_uses_selected_account_without_fallback(setup_lark, monkeypatch):
-    agent, _, calls = setup_lark
+    agent, _, calls, _ = setup_lark
     approve = AsyncMock()
     monkeypatch.setattr(danger, "require_approval", approve)
     args = {"operation": "fetch", "doc": "valid"}
@@ -112,7 +127,7 @@ async def test_managed_document_uses_selected_account_without_fallback(setup_lar
 
 @pytest.mark.anyio
 async def test_reassigned_profile_fails_closed_and_must_be_rebound(setup_lark):
-    agent, profiles, calls = setup_lark
+    agent, profiles, calls, _ = setup_lark
     change(agent, [binding("yue")])
     users = json.loads(profiles.read_text())
     users[0]["openId"] = "different-account-same-display-name"
@@ -125,7 +140,7 @@ async def test_reassigned_profile_fails_closed_and_must_be_rebound(setup_lark):
 
 
 def test_reassigned_candidate_is_not_bound_after_user_selection(setup_lark):
-    agent, profiles, _ = setup_lark
+    agent, profiles, _, _ = setup_lark
     version = lark_accounts.inventory()["yue"]["identity"]
     users = json.loads(profiles.read_text())
     users[0]["openId"] = "same-label-new-id"
@@ -137,7 +152,7 @@ def test_reassigned_candidate_is_not_bound_after_user_selection(setup_lark):
 
 @pytest.mark.anyio
 async def test_legacy_web_session_cannot_use_default_after_general_migrates(setup_lark):
-    _, _, calls = setup_lark
+    _, _, calls, _ = setup_lark
     assert lark_accounts.for_session("web:old-chat") is None
     agents.update(agents.GENERAL_ID, lark_profiles=[], lark_expected=None)
     assert lark_accounts.for_session("web:old-chat") == []
@@ -152,7 +167,7 @@ async def test_legacy_web_session_cannot_use_default_after_general_migrates(setu
 
 @pytest.mark.anyio
 async def test_binding_does_not_override_bash_guard_or_cross_session_limits(setup_lark, monkeypatch):
-    agent, _, calls = setup_lark
+    agent, _, calls, _ = setup_lark
     change(agent, [binding("yue", "write")])
     monkeypatch.setattr(config, "APPROVAL_GATE", False)
     for command in ("lark-cli --profile other docs +fetch", "lark-cli docs +fetch", "lark-cli profile list"):
@@ -162,6 +177,89 @@ async def test_binding_does_not_override_bash_guard_or_cross_session_limits(setu
     monkeypatch.setattr(session_store, "active_source_access", lambda key: {"cross_session_delivery": True})
     result = await lark_documents.execute({"operation": "fetch", "doc": "valid"})
     assert "不能借用" in result["content"][0]["text"] and not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_cancelled_queued_write_is_not_sent(setup_lark, monkeypatch):
+    agent, _, calls, _ = setup_lark
+    change(agent, [binding("yue", "write")])
+    queued, done = threading.Event(), threading.Event()
+    request = lark_channel.request
+
+    def checked_request(*args, **kwargs):
+        queued.set()
+        try:
+            return request(*args, **kwargs)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(lark_channel, "request", checked_request)
+    with lark_channel._lock:
+        task = asyncio.create_task(lark_documents.execute({"operation": "update", "doc": "valid", "content": "测试"}))
+        assert await asyncio.to_thread(queued.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await asyncio.to_thread(done.wait, 5)
+    assert not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_stopping_worker_cleans_up_active_cli(setup_lark, tmp_path):
+    agent, _, calls, worker = setup_lark
+    change(agent, [binding("yue")])
+    call = asyncio.create_task(lark_documents.execute({"operation": "search", "query": "fixture-delay"}))
+    pidfile = tmp_path / "cli.pid"
+    async with asyncio.timeout(5):
+        while not pidfile.exists() or not pidfile.stat().st_size:
+            await asyncio.sleep(.01)
+    worker.terminate()
+    assert await asyncio.to_thread(worker.wait, 5) == 0
+    assert (await asyncio.wait_for(call, 5))["isError"]
+    status = subprocess.run(["ps", "-p", pidfile.read_text(), "-o", "stat="], capture_output=True, text=True)
+    assert not status.stdout.strip() or status.stdout.strip().startswith("Z")
+    assert not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_worker_uploads_only_snapshot_not_host_path(setup_lark, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    agent, _, calls, _ = setup_lark
+    change(agent, [binding("yue", "write")])
+    image = BytesIO()
+    Image.new("RGB", (2, 2)).save(image, format="PNG")
+    monkeypatch.setattr(lark_documents, "image_snapshot", AsyncMock(return_value=image.getvalue()))
+    result = await lark_documents.execute({"operation": "insert_image", "doc": "valid", "block_id": "0",
+                                           "image_path": "/workspace/original.png"})
+    assert not result["isError"]
+    argv = json.loads(calls.read_text())
+    assert argv[:4] == ["--profile", "yue", "docs", "+update"]
+    assert "/workspace/original.png" not in argv
+
+
+@pytest.mark.anyio
+async def test_managed_account_never_falls_back_to_host_when_channel_closes(setup_lark):
+    agent, _, calls, _ = setup_lark
+    change(agent, [binding("yue")])
+    lark_channel._disconnect()
+    result = await lark_documents.execute({"operation": "fetch", "doc": "valid"})
+    assert result["isError"] and "不会回退" in result["content"][0]["text"]
+    assert not calls.exists()
+
+
+def test_channel_fd_is_not_inherited_and_same_uid_is_rejected(setup_lark):
+    assert lark_channel.ENV_FD not in os.environ
+    fd = lark_channel._socket.fileno()
+    assert not os.get_inheritable(fd)
+    probe = subprocess.run([sys.executable, "-c", "import os,sys;os.fstat(int(sys.argv[1]))", str(fd)],
+                           capture_output=True, check=False)
+    assert probe.returncode and b"Bad file descriptor" in probe.stderr
+    with pytest.raises(ValueError, match="独立的非 root"):
+        lark_channel.verify_service()
+    with pytest.raises(ValueError, match="未连接"):
+        lark_channel.request("inventory")
 
 
 @pytest.mark.parametrize("data", [None, {"profile": "yue"}, [binding("--other")],

@@ -616,6 +616,10 @@ def _raise_fd_limit(target: int = 8192) -> None:
 
 async def run_serve() -> None:
     """组装并启动 gateway(Web + 调度器,按配置挂载)。"""
+    from ..core import lark_channel
+
+    lark_channel.connect_from_env()
+    await asyncio.to_thread(lark_channel.verify_service)
     _raise_fd_limit()
     adapters: list[Adapter] = []
     if config.WEB_ENABLED:

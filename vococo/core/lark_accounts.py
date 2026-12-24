@@ -73,7 +73,7 @@ def _identity(profile: str, binary: str) -> str | None:
     return hashlib.sha256(json.dumps([app, user], ensure_ascii=False).encode()).hexdigest()
 
 
-def inventory() -> dict[str, dict]:
+def _local_inventory() -> dict[str, dict]:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli。")
@@ -97,6 +97,12 @@ def inventory() -> dict[str, dict]:
     return result
 
 
+def inventory() -> dict[str, dict]:
+    from .lark_channel import request
+
+    return request("inventory")
+
+
 def prepare_update(rows, current=(), versions=None) -> list[dict]:
     rows = _normalize(rows, stored=False)
     previous = {row["profile"]: row for row in current or []}
@@ -108,12 +114,13 @@ def _prepare_binding(row: dict, old: dict | None, expected) -> dict:
     # 离线也能撤权或保持已有权限；新增和提权才需要核对所选身份。
     if old and (old["access"] == "write" or row["access"] == "read"):
         return {**row, "identity": old["identity"]}
-    binary = shutil.which("lark-cli")
-    if not binary or not isinstance(expected, str) or not _IDENTITY.fullmatch(expected):
+    from .lark_channel import request
+
+    if not isinstance(expected, str) or not _IDENTITY.fullmatch(expected):
         raise ValueError("请先刷新可用的飞书账号，再绑定或开通写权限。")
     if old and old["identity"] != expected:
         raise ValueError("飞书登录身份已变化，请先解除旧绑定，再绑定新账号。")
-    if _identity(row["profile"], binary) != expected:
+    if request("identity", profile=row["profile"]).get("identity") != expected:
         raise ValueError("飞书账号不可用或身份已变化，请刷新账号后重新确认。")
     return {**row, "identity": expected}
 

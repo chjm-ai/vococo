@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import hashlib
 from html import escape
@@ -13,6 +14,7 @@ import re
 import shutil
 import signal
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 from claude_agent_sdk import tool
@@ -193,46 +195,73 @@ async def _exchange(process, content: str) -> dict:
     return _parse_result(stdout, stderr, process.returncode)
 
 
+async def _stop_cli(process) -> None:
+    # npm 包装器还会派生原生 CLI，取消时必须回收整个自有进程组而非只杀包装器。
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    await process.wait()
+
+
 async def _invoke(binary: str, argv: list[str], content: str, directory: str) -> dict:
-    process = await asyncio.create_subprocess_exec(
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         binary, *argv, cwd=directory, start_new_session=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
+    ))
+    try:
+        process = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        process = await spawn
+        await _stop_cli(process)
+        raise
     try:
         async with asyncio.timeout(120):
             return await _exchange(process, content)
     finally:
-        # npm 包装器还会派生原生 CLI，取消时必须回收整个自有进程组而非只杀包装器。
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await process.wait()
+        await _stop_cli(process)
 
 
-async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None) -> dict:
+async def _run_in_temp(binary: str, argv: list[str], content: str, image: bytes | None) -> dict:
+    # CLI 只看到已授权的不可变快照，不直接读取业务目录或任意宿主路径。
+    with tempfile.TemporaryDirectory(prefix="vococo-lark-") as directory:
+        if image is not None:
+            target = Path(directory) / "image.png"
+            target.write_bytes(image)
+            target.chmod(0o600)
+        return await _invoke(binary, argv, content, directory)
+
+
+async def run_cli(argv: list[str], content: str, image: bytes | None = None) -> dict:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli")
-    # 共享轮换凭据的调用必须串行；凭据仍由官方 CLI 管理，不自造认证流程。
+    # 共享轮换凭据的调用必须串行；仅旧模式仍在宿主调用。
     async with _lock:
-        if account is not None:
-            await asyncio.to_thread(lark_accounts.verify, account, binary)
-            key = danger.repository_session_key()
-            current = lark_accounts.select(lark_accounts.for_session(key), account["profile"],
-                                           write=argv[1] not in ("+fetch", "+search"))
-            if current != account:
-                raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
-            argv = ["--profile", account["profile"], *argv]
-        elif lark_accounts.for_session(danger.repository_session_key()) is not None:
+        if lark_accounts.for_session(danger.repository_session_key()) is not None:
             raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
-        # CLI 只看到已授权的不可变快照，不直接读取业务目录或任意宿主路径。
-        with tempfile.TemporaryDirectory(prefix="vococo-lark-") as directory:
-            if image is not None:
-                target = Path(directory) / "image.png"
-                target.write_bytes(image)
-                target.chmod(0o600)
-            return await _invoke(binary, argv, content, directory)
+        return await _run_in_temp(binary, argv, content, image)
+
+
+async def _run_isolated(args: dict, account: dict, image: bytes | None, write: bool) -> dict:
+    from ..core.lark_channel import request
+
+    cancelled = threading.Event()
+
+    def check_binding():
+        if _managed_account(account["profile"], write=write) != account:
+            raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
+        if cancelled.is_set():
+            raise ValueError("已取消，排队中的飞书操作未发送。")
+
+    document = {k: v for k, v in args.items() if k not in ("profile", "image_path")}
+    encoded = base64.b64encode(image).decode("ascii") if image is not None else None
+    try:
+        return await asyncio.to_thread(request, "document", before_send=check_binding,
+                                       document=document, account=account, image=encoded)
+    except asyncio.CancelledError:
+        cancelled.set()  # to_thread 不会停止已经排队的线程；发送前再查一次。
+        raise
 
 
 def _search_source_allowed() -> bool:
@@ -280,7 +309,7 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
         raise ValueError("当前来源未获准使用飞书文档搜索，未执行。")
     image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
     if account is not None:
-        result = await run_cli(argv, content, image, account=account)
+        result = await _run_isolated(args, account, image, write)
         danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
                       "lark_binding" if result.get("ok") else "lark_binding_failed")
         return result
