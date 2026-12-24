@@ -355,6 +355,9 @@ try{
         <span class="hloadspin" aria-hidden="true"></span><span>加载更早消息…</span>
       </div>
       <div class="wrap" id="wrap"></div>
+      <div id="latestHistoryStatus" role="status" aria-live="polite" hidden>
+        <span class="hloadspin" aria-hidden="true"></span><span></span>
+      </div>
       <div id="convLoading">
         <div class="skel ai"></div>
         <div class="skel me"></div>
@@ -1984,7 +1987,7 @@ function renderTurns(turns, conv, opts={}){
   // 只有这次渲染真的产生了 DOM 变化(新轮/删轮/切会话)才强制滚底;静态会话被
   // reviveSSE(切标签页回来/网络恢复/窗口聚焦)重新拉一次历史但内容没变时,不该
   // 打断用户正在向上翻看历史的滚动位置(2026-08-18 修复:曾经无条件 scrollDown(true))。
-  if(changed && !preserveScroll) scrollDown(true);
+  if(changed && !preserveScroll) scrollDown(true, opts.smoothScroll);
   if(preserveScroll && oldAnchor && oldAnchor.isConnected){
     // 向顶部插入更早轮次后,把原来第一轮的位置顶回来,避免加载历史时画面跳动。
     const delta=oldAnchor.getBoundingClientRect().top-oldAnchorTop;
@@ -2023,7 +2026,8 @@ async function loadEarlierHistory(){
     const merged=mergeHistoryTurns(S.histCache[conv]||current, older);
     histCacheSet(conv, merged);
     idbSetHist(conv, merged);
-    renderTurns(merged, conv, {preserveScroll:true});
+    const isShowingSnapshot=S.histLoading===conv || !$("#latestHistoryStatus").hidden;
+    renderTurns(isShowingSnapshot ? merged.filter(turn=>!turn.pending) : merged, conv, {preserveScroll:true});
   }catch(e){}
   finally{
     state.loading=false;
@@ -2188,8 +2192,29 @@ function snapshotCurrentStream(){
   S.stream=null;
 }
 
+function setLatestHistoryStatus(state){
+  const node=$("#latestHistoryStatus");
+  node.hidden=!state;
+  node.dataset.state=state||"";
+  node.lastElementChild.textContent=({loading:"正在加载最新消息…", error:"未能更新，当前显示缓存",
+    unavailable:"未能加载会话消息"})[state] || "";
+}
+
+async function readOpeningHistory(conv, ctl){
+  // 完成事件若撞上在途请求，旧响应可能还没有最终回复；继续显示缓存，再核对一次。
+  do{
+    ctl.historyChanged=false;
+    const r=await api("/history?conv="+encodeURIComponent(conv),{signal:ctl.signal});
+    if(!r.ok) throw new Error("历史加载失败");
+    const data=await r.json();
+    if(!Array.isArray(data.turns)) throw new Error("历史响应缺少轮次");
+    if(!ctl.historyChanged || ctl.signal.aborted) return data;
+  }while(true);
+}
+
 async function openConv(conv, silentGroup, inCall=false){
   const openSeq=++_convOpenSeq;
+  setLatestHistoryStatus();
   cancelHistoryPrefetch();
   // 在读取磁盘缓存之前取消旧请求,包括切到本地草稿和重复打开同一会话。
   if(S.histAbort) S.histAbort.abort();
@@ -2249,10 +2274,14 @@ async function openConv(conv, silentGroup, inCall=false){
     if(cached) histCacheSet(conv, cached);
   }
   const hasMsgs = c && c.turns > 0;             // 侧栏记录里该会话有历史消息
-  if(cached){
+  // 历史快照中的草稿可能已经收尾，只用已完成的轮次起屏。
+  const cachedTurns=cached?.filter(turn=>!turn.pending);
+  const showingCached=!!cachedTurns?.length;
+  if(showingCached){
     $("#convLoading").classList.remove("on");
     if(!S.histPaging[conv]) S.histPaging[conv]={loading:false,hasMore:cached.length>=40};
-    renderTurns(cached, conv);
+    setLatestHistoryStatus("loading");
+    renderTurns(cachedTurns, conv);
     scrollDown(true);  // 重开同一会话也回到最新消息，不依赖 DOM 是否变化。
   }      // 命中缓存:立即渲染,消除"先闪空屏再出内容"
   // 这两条分支自己清空消息区、不经过 renderTurns,必须顺手把 _wrapConv 记成目标会话。
@@ -2263,7 +2292,7 @@ async function openConv(conv, silentGroup, inCall=false){
   }else{                                        // 新建会话 / 空会话:不闪骨架,清空后交给 updateEmpty 出欢迎屏
     clearWrap(conv); $("#convLoading").classList.remove("on");
   }
-  if(!cached) renderOutgoing(conv);
+  if(!showingCached) renderOutgoing(conv);
   if(S.voiceRec[conv]) renderVoicePending(conv);  // 切回时该会话仍在转写 → 补出占位气泡,不然像是丢了
   if(conv && !isLocal){
     // 拉历史这段网络往返期间,若该会话仍在流式,SSE 事件会先到——handleEvent 里
@@ -2275,20 +2304,27 @@ async function openConv(conv, silentGroup, inCall=false){
     S.histLoading=conv;
     if(S.es?.readyState!==1) S.historyBeforeSSE=conv;
     try{
-      const r=await api("/history?conv="+encodeURIComponent(conv),{signal:ctl.signal}); const d=await r.json();
+      const d=await readOpeningHistory(conv, ctl);
       if(!owns()) return;  // 连点同会话锚点也只接受最新一次
       $("#convLoading").classList.remove("on");
+      setLatestHistoryStatus();
       const state=S.histPaging[conv]||(S.histPaging[conv]={loading:false,hasMore:true});
       const turns=mergeLatestHistory(S.histCache[conv], d.turns);
       if(state.hasMore!==false) state.hasMore=d.has_more===true;
       histCacheSet(conv, turns);
       idbSetHist(conv, turns);  // 落盘,下次刷新页面这个会话也能秒开
       // renderTurns 内部按轮 diff,没变的轮直接跳过——不用再在这里整包比对一次
-      renderTurns(turns, conv, {checklist:d.checklist});
+      const lastCachedId=cachedTurns?.at(-1)?.id;
+      const appendedReply=lastCachedId!=null && turns.some(turn=>!turn.pending && turn.id>lastCachedId);
+      renderTurns(turns, conv, {
+        checklist:d.checklist, preserveScroll:showingCached && !followMessageBottom,
+        smoothScroll:appendedReply && !scrollForce,  // 缓存还没完成初次定位时不要从会话顶部起滚。
+      });
     }catch(e){
       // 被新一轮打开中止(切走了)→ 骨架屏/流式门控归新一轮管,别在这里动
       if(!owns()) return;
       $("#convLoading").classList.remove("on");
+      setLatestHistoryStatus(showingCached ? "error" : "unavailable");
     }
     finally{
       // 归属检查:同会话 A→B→A 时,第一次 A 的 finally 只比 conv 会清掉最新那次请求的
@@ -2324,15 +2360,16 @@ async function openConv(conv, silentGroup, inCall=false){
 async function reloadHistory(force){
   const conv=S.conv;
   if(!conv || isDraftConv(conv)) return;  // 只在非本地会话拉
-  if(S.stream && !force){
+  if(S.histLoading===conv || (S.stream && !force)){
     (S.historyRefreshPending||(S.historyRefreshPending={}))[conv]=true;
-    return;  // 不打断流式输出，收尾后补拉，不能丢掉外部写入的结果。
+    return;  // 打开会话或流式输出未结束时延后补拉，避免旧响应覆盖更新的历史。
   }
-  const fetchT0=Date.now();
+  const openSeq=_convOpenSeq;
   try{
     const r=await api("/history?conv="+encodeURIComponent(conv));
+    if(!r.ok) return;
     const d=await r.json();
-    if(S.conv!==conv) return;  // await 期间切了会话 → 丢弃
+    if(S.conv!==conv || openSeq!==_convOpenSeq || !Array.isArray(d.turns)) return;
     if(S.stream){
       // 气泡还没收到任何服务端内容(无文字、无工具)= 刚建的,服务端可能还没创建
       // pending turn;用此刻拿到的历史(不含该 turn)来判定它"过时"会误杀。
@@ -2367,6 +2404,7 @@ async function reloadHistory(force){
     if(state.hasMore!==false) state.hasMore=d.has_more===true;
     histCacheSet(conv, turns);
     idbSetHist(conv, turns);
+    if(S.histLoading!==conv) setLatestHistoryStatus();
     renderTurns(turns, conv);  // 内部按轮 diff,没变的轮直接跳过
     if(S.historyRefreshPending) delete S.historyRefreshPending[conv];
     return {lastTurnId:d.turns[d.turns.length-1]?.id};  // 已读请求只能覆盖确实展示过的消息。
