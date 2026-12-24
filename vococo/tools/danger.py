@@ -2184,6 +2184,9 @@ async def pretool_guard_hook(input_data, tool_use_id, context, *, native_workspa
     if verdict == "escalate" and config.APPROVAL_GATE:
         try:
             approved = await _ask_approval(tool_name, reason, tool_input, restrict)
+            if approved and tool_name == "Bash":
+                if denial := _managed_lark_guard(tool_input.get("command") or ""):
+                    return denial  # 等待期间可能已切换到 Agent 绑定规则。
         except Exception:
             # 审批过程本身异常(而非模型正常操作)→ fail-closed:疑似危险操作宁可拒绝
             _audit(tool_name, "escalate", reason, _describe(tool_name, tool_input), "error")

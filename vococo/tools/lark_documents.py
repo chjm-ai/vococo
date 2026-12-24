@@ -218,13 +218,13 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
     async with _lock:
         if account is not None:
             await asyncio.to_thread(lark_accounts.verify, account, binary)
-            key = danger.repository_session_key()
+            key = lark_accounts.session_key()
             current = lark_accounts.select(lark_accounts.for_session(key), account["profile"],
                                            write=argv[1] not in ("+fetch", "+search"))
             if current != account:
                 raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
             argv = ["--profile", account["profile"], *argv]
-        elif lark_accounts.for_session(danger.repository_session_key()) is not None:
+        elif lark_accounts.for_session(lark_accounts.session_key()) is not None:
             raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
         # CLI 只看到已授权的不可变快照，不直接读取业务目录或任意宿主路径。
         with tempfile.TemporaryDirectory(prefix="vococo-lark-") as directory:
@@ -232,7 +232,13 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
                 target = Path(directory) / "image.png"
                 target.write_bytes(image)
                 target.chmod(0o600)
-            return await _invoke(binary, argv, content, directory)
+            result = await _invoke(binary, argv, content, directory)
+        if account is not None:
+            # CLI 不支持把 whoami 与业务请求原子执行；发现同名 profile 在读取期间变动，丢弃正文。
+            await asyncio.to_thread(lark_accounts.verify, account, binary)
+            if _managed_account(account["profile"], write=False) != account:
+                raise ValueError("飞书绑定在读取期间已变化，未返回读取结果。")
+        return result
 
 
 def _search_source_allowed() -> bool:
@@ -257,7 +263,7 @@ def _managed_account(profile: str | None, *, write: bool) -> dict | None:
     from ..core import tasks
     from ..memory import session_store
 
-    key = danger.repository_session_key()
+    key = lark_accounts.session_key()
     account = lark_accounts.select(lark_accounts.for_session(key), profile, write=write)
     if account is None:
         return None
@@ -291,7 +297,7 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
         detail = json.dumps(details, ensure_ascii=False, sort_keys=True)
         if not await danger.require_approval("写入飞书文档", detail, immutable_tool="lark_document", receipt=receipt):
             raise ValueError("未批准，未写入飞书。")
-    if lark_accounts.for_session(danger.repository_session_key()) is not None:
+    if lark_accounts.for_session(lark_accounts.session_key()) is not None:
         raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
     return await run_cli(argv, content, image) if image is not None else await run_cli(argv, content)
 

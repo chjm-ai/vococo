@@ -796,17 +796,17 @@ function apLarkRow(account, label, available, change, remove){
 }
 function renderApLark(body, a){
   const box=el("div"); body.append(box);
-  let choices=null, error="", busy=false;
+  let choices=null, error="", busy=false, changed=new Set(), writeEnabled=false;
   const load=async()=>{
     busy=true; error=""; draw();
     try{
       await loadAgents();
       const latest=agentById(a.id);
       if(S.agentListState==="ready" && latest) a.lark_profiles=latest.lark_profiles;
-      const res=await api("/agents/lark-profiles");
+      const res=await api("/agents/lark-profiles?id="+encodeURIComponent(a.id));
       const data=await res.json();
       if(!res.ok) throw new Error(data.error||"无法读取飞书账号");
-      choices=data.profiles;
+      choices=data.profiles; changed=new Set(data.changed||[]); writeEnabled=data.write_enabled===true;
     }catch(e){ error=e.message; }
     finally{ busy=false; draw(); }
   };
@@ -826,8 +826,10 @@ function renderApLark(body, a){
     if(!rows.length) box.append(apEmpty(a.lark_profiles==null?"沿用原飞书权限；绑定账号后切换到新规则。":"未绑定账号"));
     for(const account of rows){
       const candidate=choices?.find(x=>x.profile===account.profile);
-      const label=candidate?.label ? candidate.label+" · "+account.profile : account.profile;
-      box.append(apLarkRow(account,label,candidate?.available,access=>save(rows.map(r=>r===account?{...r,access}:r)),
+      const label=changed.has(account.profile) ? account.profile+" · 不可用，请重新绑定" :
+        (candidate?.label ? candidate.label+" · "+account.profile : account.profile);
+      box.append(apLarkRow(account,label,writeEnabled&&candidate?.available&&!changed.has(account.profile),
+        access=>save(rows.map(r=>r===account?{...r,access}:r)),
         ()=>save(rows.filter(r=>r!==account))));
     }
     const controls=el("div","apacts"); box.append(controls);

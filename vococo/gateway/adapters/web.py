@@ -4530,16 +4530,23 @@ class WebAdapter:
 
     @_authed
     async def _handle_agent_lark_profiles(self, request: web.Request) -> web.Response:
-        from ...core.lark_accounts import inventory
+        from ...core import lark_accounts
+        from ...memory import agents
 
+        agent_id = request.query.get("id")
+        if agent_id is not None and not agents.valid_id(agent_id):
+            return web.json_response({"error": "Agent 不存在"}, status=404)
         try:
-            accounts = await asyncio.to_thread(inventory)
+            accounts = await asyncio.to_thread(lark_accounts.inventory)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=503)
+        bindings = (agents.read_lark_profiles(agent_id) or []) if agent_id else []
+        changed = [r["profile"] for r in bindings if accounts.get(r["profile"], {}).get("identity") != r["identity"]]
         return web.json_response({"profiles": [
             {**{key: row[key] for key in ("profile", "label", "available")}, "version": row["identity"]}
             for row in accounts.values()
-        ]}, headers={"Cache-Control": "no-store"})
+        ], "changed": changed, "write_enabled": lark_accounts.MANAGED_WRITE_ENABLED},
+                                 headers={"Cache-Control": "no-store"})
 
     @_authed
     @_json_body

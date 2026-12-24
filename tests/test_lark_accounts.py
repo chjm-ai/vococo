@@ -40,6 +40,7 @@ def setup_lark(isolated, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
     monkeypatch.setattr(config, "AGENT_WORKSPACES_DIR", isolated / "agents-workspaces")
     monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", True)
+    monkeypatch.setattr(lark_accounts, "MANAGED_WRITE_ENABLED", True)
     agent = agents.create("测试 Agent")
     token = danger.set_task_session(agents.main_session_key(agent))
     try:
@@ -162,6 +163,53 @@ async def test_binding_does_not_override_bash_guard_or_cross_session_limits(setu
     monkeypatch.setattr(session_store, "active_source_access", lambda key: {"cross_session_delivery": True})
     result = await lark_documents.execute({"operation": "fetch", "doc": "valid"})
     assert "不能借用" in result["content"][0]["text"] and not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_pilot_withholds_result_after_profile_changes(setup_lark, monkeypatch):
+    agent, profiles, _ = setup_lark
+    monkeypatch.setattr(lark_accounts, "MANAGED_WRITE_ENABLED", False)
+    with pytest.raises(ValueError, match="只开放只读"):
+        change(agent, [binding("yue", "write")])
+    change(agent, [binding("yue")])
+
+    async def cli(*args):
+        users = json.loads(profiles.read_text())
+        users[0]["openId"] = "different-account"
+        profiles.write_text(json.dumps(users))
+        return {"ok": True, "data": {"content": "不能交付的正文"}}
+
+    monkeypatch.setattr(lark_documents, "_invoke", cli)
+    result = await lark_documents.execute({"operation": "fetch", "doc": "valid"})
+    assert result["isError"] and "不能交付的正文" not in str(result)
+
+
+@pytest.mark.anyio
+async def test_cli_uses_general_binding_and_rechecks_old_bash_approval(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    monkeypatch.setattr(config, "APPROVAL_GATE", True)
+    monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", False)
+    token = danger.set_task_session("")
+    try:
+        change({"id": agents.GENERAL_ID}, [binding("yue")])
+        assert not (await lark_documents.execute({"operation": "fetch", "doc": "valid"}))["isError"]
+        assert json.loads(calls.read_text())[:2] == ["--profile", "yue"]
+    finally:
+        danger.reset_task_session(token)
+
+    # 历史 Agent 起初未开启新绑定，等审批时切到只读，不执行旧命令。
+    meta = agents._read_meta(agent["id"])
+    meta.pop("lark_profiles")
+    agents._write_meta(agent["id"], meta)
+
+    async def approve(*args):
+        change(agent, [binding("yue")])
+        return True
+
+    monkeypatch.setattr(danger, "_ask_approval", approve)
+    result = await danger.pretool_guard_hook({"tool_name": "Bash", "tool_input": {
+        "command": "lark-cli docs +update"}}, "", None)
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 @pytest.mark.parametrize("data", [None, {"profile": "yue"}, [binding("--other")],
