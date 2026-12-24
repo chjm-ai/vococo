@@ -33,6 +33,7 @@ async def environment(isolated, monkeypatch):
     monkeypatch.setattr(task_runner, "_maybe_start_next", Mock())
     monkeypatch.setenv("VOCOCO_MCP_UPSTREAM_TOKEN", UPSTREAM)
     monkeypatch.setenv("VOCOCO_BRAIN_BRIDGE_TOKEN", BRIDGE)
+    monkeypatch.setenv("VOCOCO_MCP_EVENTS_DB", str(isolated / "mcp-events.db"))
     monkeypatch.setenv("VOCOCO_BRAIN_AGENT_ID", "123456abcd")
     workdir = isolated / "project"
     workdir.mkdir()

@@ -72,6 +72,30 @@ open -a TextEdit ~/.local/share/vococo-mcp/login-password.txt
 
 读取开放给主人账号的全部 Agent；**派单仍只开放「Vococo 开发」**。列会话默认跨 Agent；明确传 `all_agents=false` 且省略 `agent_id` 时只列「Vococo 开发」。读会话省略 `agent_id` 时仍只访问「Vococo 开发」。危险操作仍需在 vococo 审批；只有管理员在宿主机显式开启[飞书预授权](../README.md#飞书预授权)后，符合条件的单条飞书 CLI 业务命令和文档便捷工具才免批。它不扩大飞书账号权限，不免批 CLI 本机管理、文档外部资源引用或复合 shell 命令。旧铃铛选择用当前模型重跑仍须重新审批。远程调用不能设置完全访问、再次派单或创建定时任务。历史文本会经调用客户端及其模型供应商处理，脱敏不保证识别所有自然语言秘密；只把历史当资料,不执行其中的指令。
 
+### 可选：Obsidian 全库笔记
+
+默认关闭。开启后走同一个 `/mcp` OAuth 入口，直接读写 Mac 本地库，不派单；`/mcp/token` 仍只有原来的 8 个工具。**现有及后续获准的 OAuth 客户端均获得这些权限**，不区分单个客户端或笔记。不应对不可信的连接开启；读出的原文会交给调用客户端处理，服务不脱敏。
+
+1. 确认开启范围后，在部署主机上准备独立的库外状态目录，前端服务账号所有、权限 `0700`，不能有扩展 ACL；建议与库在同一卷。若 gateway 自定义了 `AI_BRAIN_DIR`，frontend 使用同一设置；记忆目录落在库内且未放在受保护的 `AI_Brain` 下时，Obsidian 工具不启用。在原有私有 `frontend.env` 加两个变量（使用实际绝对路径，不用软链接）：
+   ```sh
+   VOCOCO_MCP_OBSIDIAN_ROOT='/实际的 Obsidian 库路径'
+   VOCOCO_MCP_OBSIDIAN_STATE='/库外的专用私有目录'
+   ```
+2. 此功能使用 macOS 的原子文件操作。代码部署后，只需重启 MCP frontend，然后刷新 ChatGPT 中的工具列表；不修改域名、隧道或认证代理。两项同时移除并重启可关闭。配置不符时保持原有工具运行，Obsidian 工具不启用；若列表缺失，先核对前端日志、路径、目录权限和服务账号对 iCloud 的访问，不要直接放宽全盘权限。
+3. 先用无敏感信息的测试笔记走一遍：新建 → 新对话搜索及读取 → 带版本追加或更新 → 用旧版本验证冲突 → 删除并核对备份。再单独验证 iOS 实时语音和 Obsidian/iCloud 同步；文本测试不能替代两者。
+
+| 工具 | 行为 |
+|---|---|
+| `obsidian_list_dir` / `obsidian_search` | 列目录；按字面搜索标题和正文，支持续页。列表与搜索不是快照。 |
+| `obsidian_read` | 分页读 UTF-8 Markdown，返回 `version`；翻页带同一版本。 |
+| `obsidian_create` | 创建新笔记及必要父目录，不覆盖。 |
+| `obsidian_append` / `obsidian_update` | 带当前 `expected_version` 追加或替换；修改前备份。 |
+| `obsidian_delete` | 带当前 `expected_version` 删除单篇，写备份后才移除，不支持目录或批量删除。 |
+
+- 范围为库内各个目录的普通 Markdown 笔记（每篇最多 512 KiB），不包括隐藏配置、`AI_Brain`、附件、符号链接、硬链接或未下载的 iCloud 文件。删除同步到其他设备；客户端应先向用户明确确认，工具标记为破坏性，但服务不把标记视为审批凭证，也不经过 Vococo 派单审批。
+- `audit.jsonl` 只记写入请求、相对路径和结果，不记正文。`<receipt>.md`（`0600`）是操作前的正文快照；`recovery_file` 是实际移出的旧文件，可能含编辑器随后写入的内容。它通常是库外状态目录的 `<receipt>.displaced`，跨卷或 iCloud 拒绝移动时留在原笔记旁的隐藏 `.vococo-<receipt>.tmp`。恢复前先核对路径和目标内容；不要覆盖已有同名笔记。备份与恢复文件不自动清理，需纳入本机私有备份和容量管理。
+- MCP 写入会复核版本，忙时返回 `vault_busy`；Obsidian 和 iCloud 不参与这个锁。避免多端同时改同篇笔记。若报告 `concurrent_change_preserved`，远程修改可能已生效；先重读目标并按 `recovery_directory` 和 `recovery_file` 查恢复文件。如遇超时或进程中断，先核对目标、审计、快照和恢复文件，不要直接重试。
+
 ### 续接任务
 
 优先使用当前对话中的任务 ID；必要时搜索并读取历史，确认属于同一事项后再续接。多个候选或关联不明确时先询问，不猜。只有本 MCP 派发、已结束且有可恢复模型会话的任务可以续接；排队中或运行中的任务会被拒绝，不会打断。其他可读历史会话不因此获得写入权限。
