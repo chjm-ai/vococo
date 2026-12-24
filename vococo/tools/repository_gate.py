@@ -63,6 +63,20 @@ def _prepared(key: str, target: Path) -> bool:
     return False
 
 
+def _managed_checkout(target: Path) -> bool:
+    from .. import config
+
+    if target.is_relative_to(config.AGENT_WORKSPACES_DIR.resolve() / '.repositories'):
+        return True
+    root = _git_root(target)
+    return bool(root and (root / '.git').is_file() and root.parent.parent.name == 'worktrees'
+                and root.parent.parent.parent.name == 'data')
+
+
+def _wrong_checkout(target: Path) -> str:
+    return f'目标不在本会话已核验的仓库副本内：{target}。不能用审批写旧副本或其他会话的副本。' + _GUIDANCE
+
+
 def _literal(base: Path, value: str) -> Path:
     return (base / os.path.expanduser(value)).resolve()
 
@@ -138,9 +152,37 @@ def _native_publish_entry(target: Path, workspace: str | None) -> bool:
     return len(parts) > 1 and parts[0].startswith('publish-') and target.name == 'index.html'
 
 
+def _git_checkout_reason(words: list[str], base: Path, key: str) -> str | None:
+    """拦截在错误副本里执行的常见 Git 改写，不阻挡普通排查。"""
+    rest = iter(words[1:])
+    scopes = []
+    plain = True
+    command = next(rest, '')
+    while command.startswith('-'):
+        if command == '-C':
+            base = _literal(base, next(rest, '') or '.')
+        elif command in ('--git-dir', '--work-tree'):
+            scopes.append(_literal(base, next(rest, '') or '.'))
+        elif command.startswith(('--git-dir=', '--work-tree=')):
+            scopes.append(_literal(base, command.split('=', 1)[1]))
+        elif command == '-c':
+            next(rest, '')
+            plain = False
+        command = next(rest, '')
+    read = {'status', 'log', 'show', 'diff', 'rev-parse', 'ls-files', 'rev-list', 'merge-base'}
+    if plain and command in read and not any(x.startswith(('--output', '--ext-diff')) for x in rest):
+        return None
+    for target in (base.resolve(), *scopes):
+        if _managed_checkout(target) and not _prepared(key, target):
+            return _wrong_checkout(target)
+    return None
+
+
 def _command_reason(words: list[str], base: Path, key: str, *, native_workspace: str | None = None) -> str | None:
     name = os.path.basename(words[0])
     args = _operands(words)
+    if name == 'git' and (blocked := _git_checkout_reason(words, base, key)):
+        return blocked
     if name == 'git' and 'clone' in args:
         from .. import config
 
@@ -159,6 +201,10 @@ def _command_reason(words: list[str], base: Path, key: str, *, native_workspace:
         return '请通过工作树内的 Edit/Write 修改文件；终端补丁的实际写入路径无法逐项确认。'
     for raw in _shell_targets(words, base):
         target = _literal(base, raw)
+        if _managed_checkout(target):
+            if not _prepared(key, target):
+                return _wrong_checkout(target)
+            continue
         app_html = target.suffix.lower() in ('.html', '.htm') and (
             _application_html(target, {}) or any('<script' in w.lower() for w in words))
         if (_source(Path(raw)) or _source(target) or app_html
@@ -242,6 +288,11 @@ def reason(tool: str, args: dict, cwd: str | None, key: str,
     if not raw:
         return None
     target = _literal(Path(cwd or '/'), raw)
+    if _managed_checkout(target):
+        try:
+            return None if _prepared(key, target) else _wrong_checkout(target)
+        except repos.RepositoryBranchError as exc:
+            return str(exc)
     native_file = bool(native_workspace and tool in ('Write', 'Edit'))
     if native_file and _native_html_delivery(raw, target, cwd, native_workspace):
         return None

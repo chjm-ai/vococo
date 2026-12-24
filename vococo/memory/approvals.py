@@ -35,6 +35,7 @@ DECISIONS = {
     "lark_binding_failed": "Agent 绑定账号调用失败",
     "denied": "你拒绝了",
     "timeout": "等审批超时",
+    "publish_already_pending": "同一发布已有待批卡，未重发",
     "deferred": "免打扰时段,进待批队列",
     "noninteractive_allow": "无人值守,本地操作放行",
     "noninteractive_deny": "无人值守,默认拒绝",

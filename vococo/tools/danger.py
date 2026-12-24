@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -1834,6 +1835,30 @@ async def _approve_continuation(reason: str, detail: str, tool: str, operation_k
     return done("approved_once", True) if answer == _OPT_ONCE else done("timeout" if answer is None else "denied", False)
 
 
+def _existing_publish_approval(ctx, operation_key: str) -> dict | None:
+    from ..gateway import clarify, notice_actions
+    from ..memory import notices, session_store
+
+    if getattr(ctx.adapter, "platform", "") != "web":
+        return None
+    key = ctx.session_key
+    model = session_store.get_chosen_model(key)
+    can_resume = not model.startswith(("codex-native:", "agy-native:", "agy-trial:"))
+    for candidate in notices.pending_operation(key, PUBLISH_REASON, operation_key, since=time.time() - 1800):
+        task, _, restricted = notice_actions._approval_scope(candidate)
+        if task or restricted:
+            continue
+        if (candidate['status'] == 'expired' and can_resume) or clarify.is_waiting(candidate['clarify_id']):
+            return candidate
+    return None
+
+
+def _reject_duplicate_publish(ctx, operation_key: str, done) -> None:
+    if existing := _existing_publish_approval(ctx, operation_key):
+        done("publish_already_pending", False)
+        raise ValueError(f"这份发布快照已在铃铛等待批准（{existing['id']}），请处理原卡；未新建审批，也未发布。")
+
+
 async def _approve(
     reason: str,
     detail: str,
@@ -1871,7 +1896,8 @@ async def _approve(
     try:
         if key and session_store.get_chat_engine(key) == "free":
             return done("chat_tool_approval_unavailable", False)
-        scoped = key and session_store.active_source_access(key).get("cross_session_delivery")
+        access = session_store.active_source_access(key) if key else {}
+        scoped = access.get("cross_session_delivery")
         resent = session_store.active_outbox_resend(key)
     except Exception:
         return done("remote_check_error", False)
@@ -1879,6 +1905,11 @@ async def _approve(
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading="此操作需要单次确认")
     if resent:
+        if reason == PUBLISH_REASON and operation_key and not scoped and not access.get("remote_brain"):
+            from ..gateway import clarify
+
+            if ctx := clarify.current():
+                _reject_duplicate_publish(ctx, operation_key, done)
         # 不消费旧轮迟到的单次许可/会话批量许可；只能批准这次真实的工具请求。
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading="重启重发需要单次确认")
@@ -1938,6 +1969,8 @@ async def _approve(
         return done("approved_once", True)  # 铃铛里事后补批发的一次性许可
     if _is_session_approved(ctx.session_key, cat):
         return done("session", True)  # 本会话已选「都允许」此类操作 → 免批直接放行
+    if reason == PUBLISH_REASON and operation_key:
+        _reject_duplicate_publish(ctx, operation_key, done)
     from ..core import tasks as _tasks
 
     session_opt = _OPT_TASK if _tasks.task_id_from_session_key(ctx.session_key) else _OPT_SESSION
