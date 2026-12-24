@@ -1442,6 +1442,25 @@ def _lark_requires_approval(command: str, depth: int = 0) -> bool:
     return False
 
 
+def _managed_lark_guard(command: str) -> dict | None:
+    view = _strip_inert_text(command)
+    if "lark-cli" not in view:
+        return None
+    if _LARK_LITERAL_COMMAND.fullmatch(view):
+        args = shlex.split(view)[1:]
+        if not any(arg.startswith("--profile") for arg in args) and _lark_discovery(args):
+            return None
+    from ..core.lark_accounts import for_session
+
+    profiles = for_session(repository_session_key())
+    if profiles is None:
+        return None
+    if not profiles:
+        return _deny("当前 Agent 没有绑定飞书账号，不能调用业务 CLI；请在 Agent 设置中绑定。")
+    return _deny("当前 Agent 已启用飞书账号绑定。请用 lark_document 指定绑定账号，"
+                 "不能直接从 Bash 调用飞书业务命令或管理登录。")
+
+
 def _hard_guard(tool_name: str, tool_input: dict, cwd: str | None) -> dict | None:
     """常开正确性防线:正式进程控制等错误操作命中后直接返回 deny。
 
@@ -1465,6 +1484,8 @@ def _hard_guard(tool_name: str, tool_input: dict, cwd: str | None) -> dict | Non
         (tool_input or {}).get("command", "") or ""
     ):
         return _deny_vococo_process_control()
+    if tool_name == "Bash" and (lark_denial := _managed_lark_guard(tool_input.get("command") or "")):
+        return lark_denial
     if _wants_background(tool_name, tool_input):
         return _deny_background(tool_name)
     orphan = _creates_orphan_memory_file(tool_name, tool_input)

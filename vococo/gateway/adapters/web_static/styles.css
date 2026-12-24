@@ -2080,6 +2080,9 @@
   @media(hover:hover){ .apnrow:hover{background:var(--panel2)} }
   .apnrow input{flex-shrink:0;accent-color:var(--accent)}
   .apnrow .aptname,.apnrow .aptsub{display:block}
+  .aplark-row .aptname{flex:1;min-width:0}
+  .aplark-row select,.aplark-row button{flex:none}
+  .aplark-row select:focus-visible{outline:2px solid var(--focus-ring)}
   .apnbar{display:flex;align-items:center;gap:var(--sp-2);padding:0 0 var(--sp-2)}
   .apnsearch{flex:1;min-width:0;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);border:1px solid var(--line2);
     background:var(--panel2);color:var(--text);font-size:var(--fs-sm)}

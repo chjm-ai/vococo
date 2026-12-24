@@ -54,7 +54,7 @@ async def test_search_uses_fixed_read_command_without_general_cli_approval(isola
     run = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(lark.danger, "require_approval", approve)
     monkeypatch.setattr(lark, "run_cli", run)
-    monkeypatch.setattr(lark.danger, "current_session_key", lambda: "session:local-lark")
+    monkeypatch.setattr(lark.danger, "current_session_key", lambda: "web:local-lark")
     monkeypatch.setattr(session_store, "active_source_access", lambda _: {"remote_brain": remote})
     monkeypatch.setattr(config, "LARK_CLI_AUTO_ALLOW", False)
     result = await lark.execute({"operation": "search", "query": "--help; $(whoami)", "page_size": 3})

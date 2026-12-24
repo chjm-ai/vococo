@@ -698,6 +698,7 @@ async function renderApSetup(body, a){
   if(apStale(a,"setup")) return;
   body.innerHTML="";
   renderApPermission(body, a);
+  renderApLark(body, a);
   if(a.id==="general"){
     body.append(apSection("能力"), apEmpty("技能、MCP、模型都用设置页的全局配置。"));
   }else if(cat){
@@ -760,6 +761,85 @@ function renderApPermission(body, a){
       : "默认标准。常规危险操作先询问；单个会话可以在输入框的权限菜单里覆盖。"));
   };
   draw();
+}
+function larkOption(value, label){
+  const o=el("option"); o.value=value; o.textContent=label; return o;
+}
+function larkButton(label, run){
+  const b=el("button","apbtn"); b.type="button"; b.textContent=label; b.onclick=run; return b;
+}
+function apLarkRow(account, label, available, change, remove){
+  const row=el("div","apnrow aplark-row");
+  const name=el("span","aptname"); name.textContent=label; name.title=account.profile;
+  const access=el("select","apnsearch"); access.setAttribute("aria-label",label+"权限");
+  const write=larkOption("write","可写"); write.disabled=!available && account.access!=="write";
+  access.append(larkOption("read","只读"),write); access.value=account.access;
+  access.onchange=()=>{
+    const value=access.value;
+    if(value==="write" && !confirm("允许这个 Agent 用「"+label+"」创建和修改飞书文档？")){
+      access.value=account.access; return;
+    }
+    change(value);
+  };
+  const del=larkButton("解除绑定",remove); del.setAttribute("aria-label","解除绑定 "+label);
+  row.append(name,access,del); return row;
+}
+function renderApLark(body, a){
+  const box=el("div"); body.append(box);
+  let choices=null, error="", busy=false;
+  const load=async()=>{
+    busy=true; error=""; draw();
+    try{
+      await loadAgents();
+      const latest=agentById(a.id);
+      if(S.agentListState==="ready" && latest) a.lark_profiles=latest.lark_profiles;
+      const res=await api("/agents/lark-profiles");
+      const data=await res.json();
+      if(!res.ok) throw new Error(data.error||"无法读取飞书账号");
+      choices=data.profiles;
+    }catch(e){ error=e.message; }
+    finally{ busy=false; draw(); }
+  };
+  const save=async rows=>{
+    busy=true; error=""; draw();
+    try{
+      const versions=Object.fromEntries((choices||[]).filter(x=>x.available).map(x=>[x.profile,x.version]));
+      const data=await agentPost("/agents/update",{id:a.id,lark_profiles:rows,lark_expected:a.lark_profiles??null,lark_versions:versions});
+      a.lark_profiles=data.agent.lark_profiles; loadAgents();
+    }catch(e){ error=e.message; }
+    finally{ busy=false; draw(); }
+  };
+  function draw(){
+    const rows=a.lark_profiles||[];
+    const head=apSection("飞书");
+    box.replaceChildren(head);
+    if(!rows.length) box.append(apEmpty(a.lark_profiles==null?"沿用原飞书权限；绑定账号后切换到新规则。":"未绑定账号"));
+    for(const account of rows){
+      const candidate=choices?.find(x=>x.profile===account.profile);
+      const label=candidate?.label ? candidate.label+" · "+account.profile : account.profile;
+      box.append(apLarkRow(account,label,candidate?.available,access=>save(rows.map(r=>r===account?{...r,access}:r)),
+        ()=>save(rows.filter(r=>r!==account))));
+    }
+    const controls=el("div","apacts"); box.append(controls);
+    if(choices===null) controls.append(larkButton(rows.length?"加载账号":"绑定账号",load));
+    else appendApLarkPicker(controls,choices,rows,save,load);
+    if(a.lark_profiles==null) controls.append(larkButton("停用飞书",()=>{
+      if(confirm("停用此 Agent 原有的飞书访问？")) save([]);
+    }));
+    if(error||busy){ const status=apEmpty(error||"处理中…"); status.setAttribute("role","status"); box.append(status); }
+    if(busy) box.querySelectorAll("button,select").forEach(x=>x.disabled=true);
+  }
+  draw();
+}
+function appendApLarkPicker(controls, choices, rows, save, load){
+  const candidates=choices.filter(x=>x.available&&!rows.some(r=>r.profile===x.profile));
+  if(candidates.length){
+    const pick=el("select","apnsearch"); pick.setAttribute("aria-label","选择飞书账号");
+    pick.append(larkOption("","选择已登录账号"),...candidates.map(x=>larkOption(x.profile,x.label+" · "+x.profile)));
+    const add=larkButton("绑定账号",()=>save([...rows,{profile:pick.value,access:"read"}]));
+    add.disabled=true; pick.onchange=()=>add.disabled=!pick.value; controls.append(pick,add);
+  }else controls.append(apEmpty("没有其他可绑定的账号"));
+  controls.append(larkButton("刷新账号",load));
 }
 // 禁用工具(memory/agents.py 的 disallowed_tools,后端硬生效)。改了立即保存,和技能/MCP 一样。
 // 很少用,收进默认折叠的「高级」。只重画自己这一块

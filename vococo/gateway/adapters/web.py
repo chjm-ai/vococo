@@ -4529,6 +4529,19 @@ class WebAdapter:
         return web.json_response({"agent": a})
 
     @_authed
+    async def _handle_agent_lark_profiles(self, request: web.Request) -> web.Response:
+        from ...core.lark_accounts import inventory
+
+        try:
+            accounts = await asyncio.to_thread(inventory)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
+        return web.json_response({"profiles": [
+            {**{key: row[key] for key in ("profile", "label", "available")}, "version": row["identity"]}
+            for row in accounts.values()
+        ]}, headers={"Cache-Control": "no-store"})
+
+    @_authed
     @_json_body
     async def _handle_agent_update(self, request: web.Request, body: dict) -> web.Response:
         from ...memory import agents
@@ -4539,6 +4552,11 @@ class WebAdapter:
             lists = {k: body[k] for k in agents.RUNTIME_KEYS if k in body}
             if "repositories" in body:
                 lists["repositories"] = body["repositories"]
+            if "lark_profiles" in body:
+                if "lark_expected" not in body:
+                    raise ValueError("保存飞书绑定前请先加载当前设置。")
+                lists.update(lark_profiles=body["lark_profiles"], lark_expected=body["lark_expected"],
+                             lark_versions=body.get("lark_versions"))
             a = await asyncio.to_thread(
                 agents.update, str(body.get("id") or ""),
                 name=body.get("name"), avatar=body.get("avatar"), links=body.get("links"),
@@ -4830,6 +4848,7 @@ class WebAdapter:
                 web.get("/security", self._handle_security),
                 web.post("/security/rule/delete", self._handle_security_rule_delete),
                 web.get("/agents", self._handle_agents),
+                web.get("/agents/lark-profiles", self._handle_agent_lark_profiles),
                 web.post("/agents/create", self._handle_agent_create),
                 web.post("/agents/update", self._handle_agent_update),
                 web.post("/agents/delete", self._handle_agent_delete),

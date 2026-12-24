@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from claude_agent_sdk import tool
 
+from ..core import lark_accounts
 from . import danger
 
 _lock = asyncio.Lock()
@@ -209,13 +210,23 @@ async def _invoke(binary: str, argv: list[str], content: str, directory: str) ->
         await process.wait()
 
 
-async def run_cli(argv: list[str], content: str, image: bytes | None = None) -> dict:
+async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None) -> dict:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli")
     # 共享轮换凭据的调用必须串行；凭据仍由官方 CLI 管理，不自造认证流程。
     async with _lock:
-        # CLI 只看到已审批的不可变快照，不直接读取业务目录或任意宿主路径。
+        if account is not None:
+            await asyncio.to_thread(lark_accounts.verify, account, binary)
+            key = danger.repository_session_key()
+            current = lark_accounts.select(lark_accounts.for_session(key), account["profile"],
+                                           write=argv[1] not in ("+fetch", "+search"))
+            if current != account:
+                raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
+            argv = ["--profile", account["profile"], *argv]
+        elif lark_accounts.for_session(danger.repository_session_key()) is not None:
+            raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
+        # CLI 只看到已授权的不可变快照，不直接读取业务目录或任意宿主路径。
         with tempfile.TemporaryDirectory(prefix="vococo-lark-") as directory:
             if image is not None:
                 target = Path(directory) / "image.png"
@@ -242,23 +253,53 @@ def _search_source_allowed() -> bool:
     return not remote or config.LARK_CLI_AUTO_ALLOW
 
 
+def _managed_account(profile: str | None, *, write: bool) -> dict | None:
+    from ..core import tasks
+    from ..memory import session_store
+
+    key = danger.repository_session_key()
+    account = lark_accounts.select(lark_accounts.for_session(key), profile, write=write)
+    if account is None:
+        return None
+    access = session_store.active_source_access(key)
+    task_id = tasks.task_id_from_session_key(key)
+    task = tasks.get(task_id) if task_id else None
+    sources = (access, tasks.automatic_access(task) if task else {})
+    if (not danger._lark_policy_source_allowed(key, *sources)
+            or any(s.get("remote_brain") or s.get("cross_session_delivery") for s in sources)):
+        raise ValueError("当前来源不能借用 Agent 的飞书账号，请在该 Agent 的普通会话中操作。")
+    return account
+
+
+async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict:
+    argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
+    operation = args.get("operation", "fetch")
+    write = operation not in READ_OPERATIONS
+    account = _managed_account(args.get("profile"), write=write)
+    if account is None and operation == "search" and not _search_source_allowed():
+        raise ValueError("当前来源未获准使用飞书文档搜索，未执行。")
+    image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
+    if account is not None:
+        result = await run_cli(argv, content, image, account=account)
+        danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
+                      "lark_binding" if result.get("ok") else "lark_binding_failed")
+        return result
+    if write:
+        details = dict(args)
+        if image is not None:
+            details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
+        detail = json.dumps(details, ensure_ascii=False, sort_keys=True)
+        if not await danger.require_approval("写入飞书文档", detail, immutable_tool="lark_document", receipt=receipt):
+            raise ValueError("未批准，未写入飞书。")
+    if lark_accounts.for_session(danger.repository_session_key()) is not None:
+        raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
+    return await run_cli(argv, content, image) if image is not None else await run_cli(argv, content)
+
+
 async def execute(args: dict) -> dict:
     receipt = danger.ApprovalReceipt()
     try:
-        argv, content = command_for(args)
-        operation = args.get("operation", "fetch")
-        if operation == "search" and not _search_source_allowed():
-            raise ValueError("当前来源未获准使用飞书文档搜索，未执行；不要改用其他工具绕过来源权限。")
-        image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
-        if operation not in READ_OPERATIONS:
-            details = dict(args)
-            if image is not None:
-                details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
-            detail = json.dumps(details, ensure_ascii=False, sort_keys=True)
-            if not await danger.require_approval("写入飞书文档", detail, immutable_tool="lark_document",
-                                                  receipt=receipt):
-                return {"isError": True, "content": [{"type": "text", "text": "未批准，未写入飞书。"}]}
-        result = await run_cli(argv, content, image) if image is not None else await run_cli(argv, content)
+        result = await _execute_document(args, receipt)
         data = result.get("data")
         incomplete = isinstance(data, dict) and data.get("result") in {"partial_success", "failed"}
         succeeded = result.get("ok") is True and not incomplete
@@ -274,20 +315,20 @@ async def execute(args: dict) -> dict:
 
 lark_document = tool(
     "lark_document",
-    "飞书文档便捷工具（保留兼容，不代表飞书完整能力）。也可直接通过 Bash 使用官方 lark-cli，"
-    "以 lark-cli --help、<domain> --help、schema、skills read 按需发现全部原生能力。"
-    "查文档优先用本工具 operation=search（query，选填 page_size/page_token），读正文用 fetch（doc）；"
-    "两者复用飞书账号现有读权限，不另弹危险操作审批。create/update/insert_image 保留原写入审批，不要反复登录。"
+    "飞书文档便捷工具（不代表飞书完整能力）。查文档用 search（query），读正文用 fetch（doc）。"
+    "Agent 启用账号绑定后，本工具仅使用绑定账号；多账号时通过 profile 指定，目标不明确就问用户，"
+    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定只授权本工具的文档操作。"
+    "旧 Agent 未迁移到绑定规则时，仍走现有 CLI 及审批规则。"
     "content 是直接提供的 Markdown；update 默认追加，支持 str_replace（空字符串删除匹配文字）、"
     "block_insert_after（需 block_id）。局部编辑不要 overwrite，覆盖会丢失资源和评论。"
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"
     "拒绝软链/敏感文件/越界；生成受控XML插入，不接受任意XML或远程资源。"
     "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
-    "其他飞书域、附件、删除块、画板编辑、权限管理等使用官方 CLI，不受本工具参数范围限制；"
-    "仍遵守账号授权、禁用工具、文件访问规则和危险操作审批，不得绕过审批或外发凭据。",
+    "附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
         "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image"]},
+        "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
         **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE)
                                                       - {"max_depth", "page_size", "revision_id", "width", "height"})},
         **{key: {"type": "integer"} for key in ("max_depth", "page_size", "revision_id", "width", "height")},

@@ -262,6 +262,7 @@ def _build(agent_id: str, meta: dict, workdir: str | None) -> dict:
         name = meta.get("name") or (os.path.basename(workdir or "") or agent_id)
         main = f"p{phash}:main" if phash else "main"
     from ..core.execution import execution_mode
+    from ..core.lark_accounts import public_profiles, stored_profiles
 
     return {
         "id": agent_id,
@@ -282,6 +283,7 @@ def _build(agent_id: str, meta: dict, workdir: str | None) -> dict:
         # agent.json 可以手改,坏值当「跟随全局」,不让整个列表接口报错
         "skills": _normalize_names(meta["skills"]) if isinstance(meta.get("skills"), list) else None,
         "mcp": _normalize_names(meta["mcp"]) if isinstance(meta.get("mcp"), list) else None,
+        "lark_profiles": public_profiles(stored_profiles(meta)),
         "disallowed_tools": _normalize_names(meta["disallowed_tools"])
         if isinstance(meta.get("disallowed_tools"), list) else None,
         "memory_sections": _normalize_names(meta["memory_sections"])
@@ -480,7 +482,7 @@ def _create(name: str, path: str | None = None) -> dict:
     main = config.new_session_key()
     session_store.bind_session(main, agent_id=aid, project_hash=projects.project_hash(workdir))
     _write_meta(aid, {"name": name, "workdir": workdir, "created_at": time.time(),
-                      "avatar": _default_avatar(aid), "main_conv": main})
+                      "avatar": _default_avatar(aid), "main_conv": main, "lark_profiles": []})
     write_doc(aid, "AGENT.md", AGENT_TEMPLATE.format(name=name))
     projects.upsert_project(workdir)
     return get(aid)  # type: ignore[return-value]
@@ -489,19 +491,43 @@ def _create(name: str, path: str | None = None) -> dict:
 _UNSET = object()
 
 
-def update(agent_id: str, *, repositories=_UNSET, **kwargs) -> dict | None:
-    """慢速仓库校验不持锁；保存时重读最新配置，避免并发请求恢复已撤销的权限。"""
+def read_lark_profiles(agent_id: str) -> list[dict] | None:
+    from ..core.lark_accounts import stored_profiles
+
+    try:
+        meta = json.loads((home(agent_id) / "agent.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None  # 旧项目或总助理尚未落盘。
+    except (OSError, ValueError):
+        return []
+    return stored_profiles(meta) if isinstance(meta, dict) else []
+
+
+def update(agent_id: str, *, repositories=_UNSET, lark_profiles=_UNSET, lark_expected=_UNSET,
+           lark_versions=None, **kwargs) -> dict | None:
+    """慢速仓库和账号校验不持锁；保存时重读最新配置。"""
     if repositories is not _UNSET:
         from ..core.business_repositories import normalize_repositories
 
         repositories = normalize_repositories(repositories)
+    if lark_profiles is not _UNSET:
+        from ..core.lark_accounts import prepare_update, public_profiles
+
+        current = read_lark_profiles(agent_id)
+        if public_profiles(current) != lark_expected:
+            raise ValueError("飞书绑定已变化，请刷新 Agent 设置后重试。")
+        prepared = prepare_update(lark_profiles, current, lark_versions)
+        with _UPDATE_LOCK:
+            if read_lark_profiles(agent_id) != current:
+                raise ValueError("飞书绑定已变化，请刷新 Agent 设置后重试。")
+            return _update(agent_id, repositories=repositories, lark_profiles=prepared, **kwargs)
     with _UPDATE_LOCK:
         return _update(agent_id, repositories=repositories, **kwargs)
 
 
 def _update(agent_id: str, *, name: str | None = None, avatar: dict | None = None,
            links: list | None = None, repositories=_UNSET, skills=_UNSET, mcp=_UNSET,
-           disallowed_tools=_UNSET, memory_sections=_UNSET,
+           disallowed_tools=_UNSET, memory_sections=_UNSET, lark_profiles=_UNSET,
            permission: str | None = None) -> dict | None:
     """改名称 / 头像 / 关联 / 技能与 MCP 名单 / 默认模型 / 禁用工具 / 权限档位。目录名用 id,不随名称变。
 
@@ -526,6 +552,8 @@ def _update(agent_id: str, *, name: str | None = None, avatar: dict | None = Non
         meta.pop("repositories", None)  # 统一入口保存后，删除旧仓库配置，避免取消关联后复活。
     if repositories is not _UNSET:
         meta["repositories"] = repositories
+    if lark_profiles is not _UNSET:
+        meta["lark_profiles"] = lark_profiles
     if permission is not None:
         if permission not in ("full", "standard"):
             raise ValueError("权限只能是 full / standard")
@@ -776,7 +804,8 @@ def prompt_extra(agent: dict | None) -> str:
     plan = plan if goal and has_content(plan) else ""
     notes = read_doc(aid, "NOTES.md").strip()
     links = agent.get("links") or []
-    if not (doc or goal or notes or links):
+    lark = agent.get("lark_profiles")
+    if not (doc or goal or notes or links or lark is not None):
         return ""
     head = [f"# 当前 Agent:{agent['name']}\n以下是这个 Agent 的设定,本会话里按它办事。"
             f"它的文件在 {agent['home']}/(GOAL.md 目标、PLAN.md 计划、NOTES.md 笔记、runs/ 运行记录)。"]
@@ -798,6 +827,10 @@ def prompt_extra(agent: dict | None) -> str:
         tail.append(text("preferences", "decision_rules"))
         rules = text("preferences", "memory_rules").replace("{dir}", str(deposit.agent_memory_dir(agent)))
         tail.append(rules)
+    if lark is not None:
+        names = "、".join(f"{r['profile']}（{'可写' if r['access'] == 'write' else '只读'}）" for r in lark)
+        tail.append("## 飞书\n" + (f"绑定账号：{names}。使用 lark_document 的 profile 指定；"
+                    "账号或文档不明确时先问用户，不试号，不用 Bash 访问。" if names else "未绑定，不能调用飞书。"))
     if links:
         tail.append("## 关联目录/文件(需要时再打开)\n" + "\n".join(
             f"- {x['path']}" + (f" · {x['note']}" if x["note"] else "") + " · 已授权读写"

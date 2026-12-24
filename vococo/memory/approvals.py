@@ -31,6 +31,8 @@ DECISIONS = {
     "approved_forever": "你批了永远允许",
     "full_access": "完全访问,自动放行",
     "lark_policy": "飞书实例预授权,自动放行",
+    "lark_binding": "Agent 绑定账号已使用",
+    "lark_binding_failed": "Agent 绑定账号调用失败",
     "denied": "你拒绝了",
     "timeout": "等审批超时",
     "deferred": "免打扰时段,进待批队列",
