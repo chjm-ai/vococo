@@ -235,6 +235,38 @@ async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("url", [
+    "https://tenant.feishu.cn/wiki/WikiA?table=tblA&view=vewA",
+    "https://tenant.larksuite.com/base/BaseA",
+])
+async def test_bound_base_resolve_is_read_only_and_uses_bound_profile(setup_lark, monkeypatch, url):
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue")])
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    args = table_call("base.url-resolve", {"url": url})
+    assert lark_documents.is_read_request(args)
+    assert not (await lark_documents.execute(args))["isError"]
+    assert json.loads(calls.read_text()) == [
+        "--profile", "yue", "base", "+url-resolve", "--as", "user", "--format=json", f"--url={url}",
+    ]
+    approve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("url", [
+    "https://third-party.invalid/wiki/WikiA", "http://tenant.feishu.cn/base/BaseA",
+    "https://tenant.feishu.cn/sheets/SheetA", "https://x@tenant.feishu.cn/wiki/WikiA",
+    "https://tenant.feishu.cn/wiki/WikiA?next=https://third-party.invalid", "@./private.json",
+    "https://tenant.feishu.cn/wiki/WikiA?table=tblOld&table=tblNew",
+])
+def test_base_resolve_rejects_unsupported_url(url):
+    from vococo.tools import lark_tables
+
+    with pytest.raises(ValueError):
+        lark_tables.command_for(table_call("base.url-resolve", {"url": url}))
+
+
+@pytest.mark.anyio
 async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monkeypatch):
     agent, _, calls = setup_lark
     change(agent, [binding("yue", "write")])

@@ -13,6 +13,7 @@ _ATTACHMENT = f"{_BASE} record-id field-id"
 _SHEET = "spreadsheet-token url"
 _TAB = f"{_SHEET} sheet-id sheet-name"
 _TABLE = {
+    "base.url-resolve": ("url", "", ""),
     "base.field-list": (_BASE, "", ""),
     "base.table-list": ("base-token", "", ""),
     "base.record-list": (_BASE, "field-id view-id filter-json sort-json offset limit", ""),
@@ -47,14 +48,24 @@ class TableCommand:
     attachment: bytes | None = None
 
 
-def _validate_url(value: str) -> None:
+def _validate_url(value: str, *, base: bool = False) -> None:
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in value):
+        raise ValueError("飞书表格链接不能包含空白或控制字符。")
     url = urlsplit(value)
     host = url.hostname or ""
     trusted = any(host == d or host.endswith("." + d) for d in ("feishu.cn", "larksuite.com"))
-    if url.scheme != "https" or not trusted or url.username or url.password or url.port:
-        raise ValueError("只接受飞书 HTTPS 表格链接。")
-    if not re.fullmatch(r"/(sheets|wiki)/[A-Za-z0-9]+/?", url.path):
+    if url.scheme != "https" or not trusted or url.netloc.lower() != host:
+        raise ValueError("只接受 feishu.cn 或 larksuite.com 的 HTTPS 表格链接。")
+    paths = "base|wiki" if base else "sheets|wiki"
+    if not re.fullmatch(rf"/({paths})/[A-Za-z0-9]+/?", url.path):
         raise ValueError("飞书表格链接格式不正确。")
+    if base:
+        parts = url.query.split("&") if url.query else []
+        keys = {part.split("=", 1)[0] for part in parts}
+        if url.fragment or len(keys) != len(parts) or any(
+            not re.fullmatch(r"(?:table|view)=[A-Za-z0-9]+", part) for part in parts
+        ):
+            raise ValueError("多维表格链接只接受不重复的 table 和 view 定位参数。")
 
 
 def _option_values(name: str, value) -> list[str]:
@@ -74,8 +85,6 @@ def _option_values(name: str, value) -> list[str]:
     if any(not isinstance(v, str) or not v.strip() or len(v) > 2_000 or "\0" in v or v.startswith("@")
            for v in values):
         raise ValueError(f"{name} 只接受普通文本或标识，不接受文件。")
-    if name == "url":
-        _validate_url(values[0])
     return values
 
 
@@ -145,7 +154,10 @@ def command_for(args: dict) -> TableCommand:
     domain, name = command.split(".")
     argv = [domain, "+" + name, "--as", "user", "--format=json"]
     for key, value in sorted(options.items()):
-        argv.extend(f"--{key}={v}" for v in _option_values(key, value))
+        values = _option_values(key, value)
+        if key == "url":
+            _validate_url(values[0], base=domain == "base")
+        argv.extend(f"--{key}={v}" for v in values)
     if sum(len(v.encode()) for v in argv) > 100_000:
         raise ValueError("表格参数太大，请分批提交。")
     if mode == "upload":
