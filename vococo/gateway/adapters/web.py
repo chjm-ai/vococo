@@ -4680,12 +4680,9 @@ class WebAdapter:
     # ── 铃铛:待处理的提问/审批(见 memory/notices.py、gateway/notice_actions.py)───────
     @_authed
     async def _handle_notices(self, request: web.Request) -> web.Response:
-        from ...memory import notices
-        from .. import notice_actions
-
-        from ...memory import agents, chats
-
-        from .. import clarify
+        from ...core import tasks
+        from ...memory import agents, chats, notices
+        from .. import clarify, notice_actions
 
         items = []
         for n in notices.list_open():
@@ -4700,6 +4697,15 @@ class WebAdapter:
                     agent = agents.agent_for_session(n["session_key"])
                 except Exception:  # noqa: BLE001
                     agent = None
+            source = None
+            source_key = n["source_session_key"]
+            if n["kind"] == "decision" and source_key and source_key != n["session_key"]:
+                if source_conv := notice_actions.conv_of(source_key):
+                    source_chat = chats.mode(source_key) == "chat"
+                    source = {
+                        "conv": source_conv, "chat_mode": source_chat,
+                        "agent_id": session_store.session_binding(source_key).get("agent_id") if source_chat else None,
+                    }
             is_chat = chats.mode(n["session_key"]) == "chat"
             manual = n["answer"] == notice_actions.MANUAL_APPROVAL
             items.append({
@@ -4711,8 +4717,12 @@ class WebAdapter:
                 "clarify_id": n["clarify_id"] if n["status"] == "pending" else None,
                 "conv": conv, "chat_mode": is_chat,
                 "agent_id": session_store.session_binding(n["session_key"]).get("agent_id") if is_chat else None,
-                "title": (agent["name"] if agent else None)
-                or session_store.get_title(n["session_key"]) or (conv or n["session_key"]),
+                # 拍板可来自不同会话，但答复仍发回原处理会话。
+                "source": source,
+                "title": tasks.conversation_title(
+                    source_key if source else n["session_key"],
+                    fallback=source["conv"] if source else (agent["name"] if agent else (conv or n["session_key"])),
+                ),
             })
         return web.json_response({"items": items, "waiting_clarify_ids": clarify.waiting_ids()})
 

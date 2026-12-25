@@ -30,6 +30,13 @@ test("等待中的提问可忽略，但审批仍须明确回应", ()=>{
   assert.doesNotMatch(page.noticeItemHtml({...pending, kind:"approval"}), /data-ntdismiss/);
 });
 
+test("会话标题是铃铛条目的首行，系统提醒不显示会话链接", ()=>{
+  const {page} = setup();
+  const html = page.noticeItemHtml({...pending, conv:"p1:c1", title:"铃铛改版"});
+  assert.match(html, /<div class="ntrow">\s*<a [^>]+data-ntgo="n1">铃铛改版<\/a>\s*<div class="ntmeta">/);
+  assert.doesNotMatch(page.noticeItemHtml({...pending, kind:"review"}), /class="nttitle"/);
+});
+
 test("过期原生审批卡显示未执行和手动入口", ()=>{
   const {page} = setup();
   const html = page.noticeItemHtml({...pending, kind:"approval", status:"approved_unrun", manual:true, options:[]});

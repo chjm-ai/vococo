@@ -1750,7 +1750,33 @@ def full_handoff_rows(session_key: str, *, floor: int, before_id: int | None,
         return rows if limit is None else rows[::-1]
 
 
-def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portable: bool = False) -> None:
+def remote_task_handoff_rows(session_key: str, task_id: str, agent_id: str, source_access: dict,
+                             *, limit: int) -> list[tuple[str, str]]:
+    """用运行记录确认成功；旧任务的 failed 列无法区分失败草稿。"""
+    if not session_key.startswith(("session:", "task:")) or source_access.get("remote_brain") is not True:
+        return []
+    from . import agents
+
+    c = agents._conn()
+    floor = max(_watermark(c, session_key), engine_context(session_key).get("floor", 0))
+    rows = c.execute(
+        "SELECT DISTINCT t.id,t.user_text,t.assistant_text,r.source_text_hash FROM turns t "
+        "JOIN agent_runs r ON r.source_turn_id=t.id AND r.ts>=t.ts "
+        "WHERE r.agent_id=? AND r.job_id=? AND r.status='success' AND r.source_text_hash IS NOT NULL "
+        "AND t.session_key=? AND t.id>? AND t.source_access=? AND t.in_progress=0 AND t.failed=0 "
+        "AND t.replay_excluded=0 AND t.user_text!='' AND t.assistant_text!='' "
+        "AND substr(t.user_text,1,1)!='/' AND t.user_text NOT LIKE '⚙️[系统]%' "
+        "AND COALESCE(t.images,'[]') IN ('','[]') AND COALESCE(t.files,'[]') IN ('','[]') "
+        "AND COALESCE(t.audios,'[]') IN ('','[]') AND COALESCE(t.videos,'[]') IN ('','[]') ORDER BY t.id LIMIT ?",
+        (agent_id, task_id, session_key, floor, json.dumps(source_access), limit),
+    ).fetchall()
+    # turns.id 可以复用，不能单凭 id (或旧库缺少的源指纹)认定是同一轮。
+    return [(user, answer) for _, user, answer, digest in rows
+            if hashlib.sha256((session_key + "\0" + answer).encode()).hexdigest() == digest]
+
+
+def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portable: bool = False,
+                     new_sdk_session: str | None = None, task_handoff_route: str = "") -> None:
     """记住某会话用户选定的模型(下一轮要用哪个);/model 切换时写入,刷新/重启都不丢。
 
     如果模型确实发生变化,同时清掉 sdk_session_id —— 不同模型/供应商的 CLI
@@ -1771,6 +1797,8 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portabl
         # 仅明确选择从头开始才移动永久水位；不合格的目标只隔离自己的会话段。
         floor = cutoff if handoff == "fresh" else previous.get("floor", 0)
         context = dict(segment=uuid.uuid4().hex, cutoff=cutoff, floor=floor, carry=handoff in ("recent", "full"))
+        if task_handoff_route:
+            context["task_handoff_route"] = task_handoff_route
         if handoff == "full":
             context["full"] = True
             if portable:
@@ -1801,6 +1829,8 @@ def set_chosen_model(session_key: str, model: str, *, handoff: str = "", portabl
         "ON CONFLICT(session_key) DO UPDATE SET chosen_model=excluded.chosen_model",
         (session_key, model),
     )
+    if new_sdk_session:
+        c.execute("UPDATE session_meta SET sdk_session_id=? WHERE session_key=?", (new_sdk_session, session_key))
     c.commit()
 
 

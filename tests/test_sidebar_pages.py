@@ -119,6 +119,11 @@ async def test_filtered_pages_and_global_agent_state(sidebar):
         assert page1["agent_summary"][a["id"]]["pinned_unread"] == 1
         assert page1["agent_summary"][a["id"]]["children"] == 1
         assert not page1["has_more"]
+        main = page1["agent_summary"][a["id"]]["main"]
+        assert main["conv"] == a["main_conv"]
+        assert main["last_ts"] == session_store.session_summary(a["main_conv"])["last_ts"] > 0
+        recent = await page("/conversations", filter="active", scope="recent", limit=20)
+        assert [r["key"] for r in recent["conversations"]] == ["session:pending"]
         pinned = await page("/conversations", scope="pinned")
         assert [r["key"] for r in pinned["conversations"]] == ["session:pinned"]
         v = await page("/voice/sidebar", filter="archived")

@@ -100,7 +100,8 @@ async def test_real_staging_only_contains_approved_snapshot_and_is_cleaned(tmp_p
 @pytest.mark.parametrize("kind", ["outside", "traversal", "symlink", "parent_symlink", "secret", "hidden", "hardlink", "invalid"])
 @pytest.mark.anyio
 async def test_image_file_boundaries(tmp_path, monkeypatch, kind):
-    from vococo.tools import artifacts, lark_images
+    from vococo.tools import lark_images
+    from vococo.core import execution, permissions
     from vococo.gateway import clarify
     from types import SimpleNamespace
 
@@ -108,7 +109,9 @@ async def test_image_file_boundaries(tmp_path, monkeypatch, kind):
     root.mkdir()
     path = root / "image.png"
     path.write_bytes(image_bytes())
-    monkeypatch.setattr(artifacts, "_roots", lambda *_: (root,))
+    policy = execution.ExecutionPolicy("test-agent", root, root, ())
+    monkeypatch.setattr(execution, "policy_for_session", lambda *_: policy)
+    monkeypatch.setattr(permissions, "is_full", lambda _: False)
     monkeypatch.setattr(lark.danger, "current_cwd", lambda: str(root))
     monkeypatch.setattr(clarify, "current", lambda: SimpleNamespace(session_key="test"))
     if kind == "outside":
@@ -137,7 +140,8 @@ async def test_image_file_boundaries(tmp_path, monkeypatch, kind):
 
 @pytest.mark.anyio
 async def test_workspace_and_formal_output_images_are_allowed(tmp_path, monkeypatch):
-    from vococo.tools import artifacts, lark_images
+    from vococo.tools import lark_images
+    from vococo.core import execution, permissions
     from vococo.gateway import clarify
     from types import SimpleNamespace
 
@@ -145,7 +149,9 @@ async def test_workspace_and_formal_output_images_are_allowed(tmp_path, monkeypa
     for root in roots:
         root.mkdir()
         (root / "image.png").write_bytes(image_bytes())
-    monkeypatch.setattr(artifacts, "_roots", lambda *_: roots)
+    policy = execution.ExecutionPolicy("test-agent", *roots, ())
+    monkeypatch.setattr(execution, "policy_for_session", lambda *_: policy)
+    monkeypatch.setattr(permissions, "is_full", lambda _: False)
     monkeypatch.setattr(lark.danger, "current_cwd", lambda: str(roots[0]))
     monkeypatch.setattr(clarify, "current", lambda: SimpleNamespace(session_key="test"))
     for root in roots:
@@ -199,9 +205,10 @@ def test_phone_photo_orientation_survives_metadata_removal():
 async def test_actual_policy_roots_allow_own_outputs_but_not_other_sessions(tmp_path, monkeypatch):
     from vococo.tools import lark_images
     from vococo.gateway import clarify
-    from vococo.core import execution
+    from vococo.core import execution, permissions
     from types import SimpleNamespace
 
+    monkeypatch.setattr(permissions, "is_full", lambda _: False)
     workspace, output, other = [tmp_path.resolve() / name for name in ("own", "output", "other-session")]
     for root in (workspace, output, other):
         root.mkdir()
@@ -213,7 +220,7 @@ async def test_actual_policy_roots_allow_own_outputs_but_not_other_sessions(tmp_
     try:
         for root in (workspace, output):
             assert await lark_images.image_snapshot(str(root / "image.png"))
-        with pytest.raises(ValueError, match="未读取"):
+        with pytest.raises(ValueError, match="未授权"):
             await lark_images.image_snapshot(str(other / "image.png"))
     finally:
         lark.danger.reset_cwd(token)

@@ -19,6 +19,7 @@ from claude_agent_sdk import tool
 
 from ..core import lark_accounts
 from . import danger, lark_tables
+from .lark_videos import video_snapshot
 
 _lock = asyncio.Lock()
 _LIMIT = 4 * 1024 * 1024
@@ -27,6 +28,7 @@ _SEARCH = {"query", "page_size", "page_token"}
 READ_OPERATIONS = frozenset({"fetch", "search"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
+_VIDEO = {"doc", "video_path", "block_id", "title", "revision_id"}
 
 
 def is_read_request(args: dict) -> bool:
@@ -131,6 +133,19 @@ def _image(args: dict) -> tuple[list[str], str]:
     return argv + _revision(args), content
 
 
+def _video(args: dict) -> tuple[list[str], str]:
+    _text(args, "video_path", required=True)
+    title = _text(args, "title").strip() or "视频"
+    if len(title) > 100 or any(ord(ch) < 32 for ch in title) or danger.redact_secrets(title) != title:
+        raise ValueError("视频标题必须是100字内的单行文本，不能包含凭据。")
+    name = title if title.lower().endswith(".mp4") else title + ".mp4"
+    content = f'<figure view-type="Preview"><source path="@./video.mp4" name="{escape(name, quote=True)}"/></figure>'
+    argv = ["docs", "+update", "--as", "user", "--doc", document_ref(args.get("doc")),
+            "--command", "block_insert_after", "--block-id", _block_id(args),
+            "--doc-format", "xml", "--content", "-"]
+    return argv + _revision(args), content
+
+
 def _write(args: dict, operation: str) -> tuple[list[str], str]:
     content = _text(args, "content", required=not (operation == "update" and args.get("mode") == "str_replace"))
     if "content" not in args:
@@ -156,14 +171,16 @@ def _write(args: dict, operation: str) -> tuple[list[str], str]:
 
 
 def command_for(args: dict) -> tuple[list[str], str]:
-    operation = _choice(args, "operation", ("fetch", "search", "create", "update", "insert_image"), "fetch")
+    operation = _choice(args, "operation", ("fetch", "search", "create", "update", "insert_image", "insert_video"), "fetch")
     allowed = {"fetch": _FETCH, "search": _SEARCH, "create": {"title", "content", "parent_token"},
                "update": {"doc", "content", "mode", "pattern", "revision_id", "block_id"},
-               "insert_image": _IMAGE}[operation]
+               "insert_image": _IMAGE, "insert_video": _VIDEO}[operation]
     if set(args) - allowed - {"operation"}:
         raise ValueError("包含不支持的参数；不能传入命令、文件或任意 CLI 参数")
     if operation == "insert_image":
         return _image(args)
+    if operation == "insert_video":
+        return _video(args)
     if operation == "search":
         return _search(args)
     return _fetch(args) if operation == "fetch" else _write(args, operation)
@@ -218,7 +235,7 @@ async def _invoke(binary: str, argv: list[str], content: str, directory: str) ->
 
 
 async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None,
-                  write: bool = False) -> dict:
+                  write: bool = False, video: bytes | None = None) -> dict:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli")
@@ -233,10 +250,11 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
             raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
         # CLI 只看到已授权的不可变快照，不直接读取业务目录或任意宿主路径。
         with tempfile.TemporaryDirectory(prefix="vococo-lark-") as directory:
-            if image is not None:
-                target = Path(directory) / "image.png"
-                target.write_bytes(image)
-                target.chmod(0o600)
+            for name, payload in (("image.png", image), ("video.mp4", video)):
+                if payload is not None:
+                    target = Path(directory) / name
+                    target.touch(mode=0o600, exist_ok=False)
+                    target.write_bytes(payload)
             result = await _invoke(binary, argv, content, directory)
         if account is not None:
             try:
@@ -287,21 +305,40 @@ def _managed_account(profile: str | None, *, write: bool) -> dict | None:
 
 
 async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
-                     account: dict, *, write: bool, remove: bool = False) -> dict:
+                     account: dict, *, write: bool, remove: bool = False, video: bytes | None = None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     if write:
-        reason = ("移除飞书表格附件" if remove else
+        reason = ("上传飞书文档视频" if video is not None else "移除飞书表格附件" if remove else
                   "写入飞书表格" if "table_command" in args else "写入飞书文档")
-        details = {k: v for k, v in args.items() if k != "image_path"}
+        details = {k: v for k, v in args.items() if k not in {"image_path", "video_path"}}
         if image is not None:
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
+        if video is not None:
+            details.update(video_sha256=hashlib.sha256(video).hexdigest(), video_bytes=len(video))
         detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False)
-        if not await danger.require_approval(reason, detail, once_only=remove):
+        if not await danger.require_approval(reason, detail, once_only=remove or video is not None):
             raise ValueError("未批准，未写入飞书。")
-    result = await run_cli(argv, content, image, account=account, write=write)
+    media = {} if video is None else {"video": video}
+    result = await run_cli(argv, content, image, account=account, write=write, **media)
+    verified = result.get("ok") is True and (video is None or _has_video_receipt(result))
     danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
-                  "lark_binding" if result.get("ok") else "lark_binding_failed")
+                  "lark_binding" if verified else "lark_binding_failed")
+    if result.get("ok") is True and not verified:
+        raise ValueError("飞书未确认视频附件写入，请先读回核验；勿盲目重复上传。")
     return result
+
+
+def _has_video_receipt(result: dict) -> bool:
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("result") != "success":
+        return False
+    doc = data.get("document")
+    blocks = doc.get("new_blocks") if isinstance(doc, dict) else None
+    if not isinstance(blocks, list) or len(blocks) != 1:
+        return False
+    block = blocks[0]
+    return (isinstance(block, dict) and block.get("block_type") == "file"
+            and bool(block.get("block_id") and block.get("block_token")))
 
 
 async def _execute_table(args: dict) -> dict:
@@ -323,6 +360,11 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
     account = _managed_account(args.get("profile"), write=write)
     if account is None and operation == "search" and not _search_source_allowed():
         raise ValueError("当前来源未获准使用飞书文档搜索，未执行。")
+    if operation == "insert_video":
+        if account is None:
+            raise ValueError("视频入口需要 Agent 绑定可写飞书账号；未迁移的 Agent 请继续走现有 CLI。")
+        video = await video_snapshot(args["video_path"])
+        return await _run_bound(args, argv, content, None, account, write=True, video=video)
     image = await image_snapshot(args["image_path"]) if operation == "insert_image" else None
     if account is not None:
         return await _run_bound(args, argv, content, image, account, write=write)
@@ -369,14 +411,16 @@ lark_document = tool(
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"
     "拒绝软链/敏感文件/越界；生成受控XML插入，不接受任意XML或远程资源。"
+    "insert_video 用于绑定可写账号，在 block_id 后插入单个预览视频；传 doc、video_path、block_id，"
+    "可选 title/revision_id。仅接受授权本地文件，H.264 MP4≤64MiB，可含 AAC 音轨，每次上传单独审批。"
     "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
-    "附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
+    "其他附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
-        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "table"]},
+        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "insert_video", "table"]},
         "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
         "table_command": {"type": "string", "enum": list(lark_tables.COMMANDS)},
         "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},
-        **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE)
+        **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
                                                       - {"max_depth", "page_size", "revision_id", "width", "height"})},
         **{key: {"type": "integer"} for key in ("max_depth", "page_size", "revision_id", "width", "height")},
     }, "required": ["operation"], "additionalProperties": False},
