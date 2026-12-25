@@ -2,14 +2,16 @@
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 from vococo import config
-from vococo.core import lark_accounts
+from vococo.core import execution, lark_accounts, tasks, worktree
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.memory import agents, session_store
 from vococo.tools import danger, lark_documents
@@ -34,6 +36,9 @@ def setup_lark(isolated, tmp_path, monkeypatch):
                       "    print(json.dumps({'profile': args[1], 'available': bool(row), 'appId': row['appId'], "
                       "'onBehalfOf':{'openId':row['openId']}} if row else {}))\n"
                       "else:\n"
+                      "    if args[2:4] == ['base', '+record-upload-attachment']:\n"
+                      "        assert [p.name for p in Path('.').iterdir()] == ['image.png']\n"
+                      "        assert Path('image.png').read_bytes().startswith(bytes.fromhex('89504e470d0a1a0a'))\n"
                       f"    with Path({str(calls)!r}).open('a') as f: f.write(json.dumps(args)+'\\n')\n"
                       "    print(json.dumps({'ok': args[1] != 'other', 'data': {'profile': args[1]}}))\n")
     binary.chmod(0o700)
@@ -335,6 +340,56 @@ async def test_table_capability_menu_keeps_account_and_source_limits(setup_lark,
     monkeypatch.setattr(session_store, "active_source_access", lambda key: {"cross_session_delivery": True})
     assert "不能借用" in (await lark_documents.execute({**menu, "profile": "yue"}))["content"][0]["text"]
     assert not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_dispatched_table_attachment_keeps_workspace_and_approval_checks(setup_lark, monkeypatch):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue", "write")])
+    task = tasks.create("表格附件", "上传授权图片", agent_id=agent["id"],
+                        source_session_key=agents.main_session_key(agent))
+    key = task["session_key"]
+    policy = execution.policy_for_session(key)
+    allowed = policy.workspace / "tmp" / "product.jpg"
+    other_workspace = worktree.conversation_workspace_path(agents.main_session_key(agent))
+    other_workspace.mkdir(parents=True, exist_ok=True)
+    private = other_workspace / "product.jpg"
+    for path in (allowed, private):
+        Image.new("RGB", (16, 16), "white").save(path)
+    decisions = ["拒绝", "允许一次"]
+
+    async def present_choice(session_key, choice):
+        assert session_key == key and "写入飞书表格" in choice.prompt
+        assert not calls.exists()
+        answer = decisions.pop(0)
+        command = next(command for command, label in choice.options if label.endswith(answer))
+        _, clarify_id, index = command.split()
+        assert clarify.resolve_current_button(session_key, clarify_id, index)
+
+    monkeypatch.setattr(clarify, "background_adapter", lambda: SimpleNamespace(present_choice=present_choice))
+    monkeypatch.setattr(config, "BG_APPROVAL_QUIET", "")
+    session = danger.set_task_session(key)
+    cwd = danger.set_cwd(str(policy.workspace))
+    try:
+        assert clarify.current() is None
+        args = table_call("base.record-upload-attachment", {
+            "base-token": "baseA", "table-id": "tblA", "record-id": "recA", "field-id": "fldA",
+        }, profile="yue", image_path=str(allowed))
+        rejected = await lark_documents.execute({**args, "image_path": str(private)})
+        assert "其他会话" in rejected["content"][0]["text"]
+        assert decisions == ["拒绝", "允许一次"]
+        assert "未批准" in (await lark_documents.execute(args))["content"][0]["text"]
+        assert not calls.exists()
+        assert not (await lark_documents.execute(args))["isError"]
+        assert not decisions
+    finally:
+        danger.reset_cwd(cwd)
+        danger.reset_task_session(session)
+    sent = json.loads(calls.read_text())
+    assert sent[:4] == ["--profile", "yue", "base", "+record-upload-attachment"]
+    assert "--file=./image.png" in sent and not any(str(allowed) in arg for arg in sent)
 
 
 @pytest.mark.anyio

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from . import danger
 from .artifacts import snapshot
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -42,10 +43,8 @@ def normalize_image(filename: str, data: bytes) -> bytes:
 
 
 async def image_snapshot(path: str) -> bytes:
-    from ..gateway import clarify
-
-    ctx = clarify.current()
-    if ctx is None or not ctx.session_key:
+    session_key = danger.current_session_key()
+    if not session_key:
         raise ValueError("缺少当前会话，不能读取图片。")
-    filename, data = await snapshot(path, ctx.session_key)
+    filename, data = await snapshot(path, session_key)
     return await asyncio.to_thread(normalize_image, filename, data)
