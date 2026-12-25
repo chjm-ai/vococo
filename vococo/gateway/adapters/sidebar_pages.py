@@ -53,7 +53,8 @@ def read_page(query, *, voice, cron_keys, live, metadata):
     for p in projects.list_projects():
         aid = phashes.get(p["hash"], p["hash"])
         meta = agents._read_meta(aid)
-        if not meta.get("name") and not (agents.home(aid) / "AGENT.md").is_file():
+        if not agents.is_current_project(meta, p["hash"]) or (
+                not meta.get("name") and not (agents.home(aid) / "AGENT.md").is_file()):
             continue
         visible.add(aid)
         main = meta.get("main_conv") or f"p{p['hash']}:main"

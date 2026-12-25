@@ -239,3 +239,94 @@ async def test_cosmetic_settings_with_capability_changes_still_ask(capabilities)
     result = await tools.update_agent.handler({"id": agent["id"], "name": "新名", "mcp": []})
     assert "未批准" in text(result)
     assert agents.get(agent["id"]) == agent
+
+
+@pytest.fixture
+def migration_project(isolated, monkeypatch, tmp_path):
+    from vococo.gateway import clarify
+
+    home = tmp_path.resolve() / "home"
+    old = home / "Documents" / "原项目"
+    target = home / "Documents" / "玩具外贸"
+    old.mkdir(parents=True)
+    target.mkdir()
+    monkeypatch.setattr(tools.Path, "home", lambda: home)
+    agent = agents.create("玩具外贸", str(old))
+    key = agents.main_session_key(agent)
+    ctx = SimpleNamespace(session_key=key, adapter=SimpleNamespace(platform="web"))
+    monkeypatch.setattr(clarify, "current", lambda: ctx)
+    return agent, ctx, old, target
+
+
+@pytest.mark.anyio
+async def test_migrates_workdir_without_changing_history_or_deliverables(migration_project, monkeypatch):
+    from vococo.core import execution
+    from vococo.memory import deposit, session_store
+
+    agent, ctx, old, target = migration_project
+    aid = agent["id"]
+    old_hash = agent["project_hash"]
+    legacy_key = f"web:p{old_hash}:historical"
+    session_store.set_title(legacy_key, "旧会话")
+    (old / "原资料.md").write_text("保留原位")
+    (target / "AGENTS.md").write_text("新工作目录")
+    approve = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    assert "已迁移" in text(await tools.update_agent.handler({"id": aid, "workdir": str(target)}))
+    current = agents.get(aid)
+    assert current["workdir"] == str(target) and current["output_dir"] == str(old)
+    assert agents.main_session_key(current) == ctx.session_key
+    assert agents.agent_for_session(legacy_key) == agents.agent_for_session(ctx.session_key) == current
+    assert session_store.get_title(legacy_key) == "旧会话"
+    from vococo.gateway import brain_routes
+    from vococo.gateway.adapters.web import _session_metadata
+
+    assert brain_routes._agent_index()[0][old_hash]["id"] == aid
+    assert _session_metadata({"key": legacy_key})["project_hash"] == current["project_hash"]
+    with pytest.raises(ValueError, match="已迁移"):
+        agents.delete(aid, expected_project_hash=old_hash)
+    assert projects.path_for_hash(old_hash) == str(old)
+    assert [a for a in agents.list_agents() if a["id"] == aid] == [current]
+    assert deposit.agent_memory_dir(current) == deposit.agent_memory_dir(agent)
+    policy = execution.policy_for_session(ctx.session_key)
+    assert policy.source_dir == target and target in policy.writable_roots and policy.output_dir == old
+    assert (old / "原资料.md").is_file() and (target / "AGENTS.md").is_file()
+    assert "无需迁移" in text(await tools.update_agent.handler({"id": aid, "workdir": str(target)}))
+    approve.assert_awaited_once()
+    assert approve.call_args.kwargs == {"force_prompt": True, "once_only": True}
+    target.rename(target.with_name("已移动"))
+    target.mkdir()
+    unavailable = execution.policy_for_session(ctx.session_key)
+    assert unavailable.source_dir is None and target not in unavailable.writable_roots
+    assert [a for a in agents.list_agents() if a["id"] == aid][0]["workdir_available"] is False
+
+
+@pytest.mark.anyio
+async def test_workdir_migration_rejects_other_projects_and_denied_approval(migration_project, monkeypatch):
+    agent, ctx, old, target = migration_project
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    args = {"id": agent["id"], "workdir": str(target)}
+    assert "未批准" in text(await tools.update_agent.handler(args))
+    assert not projects.path_for_hash(projects.project_hash(str(target)))
+    other = agents.create("其他项目", str(target))
+    assert "其他项目" in text(await tools.update_agent.handler(args))
+    ctx.session_key = agents.main_session_key(other)
+    assert "只能迁移" in text(await tools.update_agent.handler(args))
+    assert agents.get(agent["id"])["workdir"] == str(old)
+    approve.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_workdir_migration_checks_directory_again_after_approval(migration_project, monkeypatch):
+    agent, _, old, target = migration_project
+
+    async def replace(*args, **kwargs):
+        target.rename(target.with_name("被替换"))
+        target.mkdir()
+        return True
+
+    monkeypatch.setattr(danger, "require_approval", replace)
+    args = {"id": agent["id"], "workdir": str(target)}
+    assert "目录身份在审批期间发生变化" in text(await tools.update_agent.handler(args))
+    assert agents.get(agent["id"])["workdir"] == str(old)

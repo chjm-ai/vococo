@@ -399,6 +399,9 @@ def _session_metadata(row: dict) -> dict:
         owner_id = row["agent_id"] if "agent_id" in row else agents.legacy_owner_id(key)
         binding = {"agent_id": owner_id or "general",
                    "project_hash": config.project_hash_from_key(key)}
+    if (aid := binding.get("agent_id")) and (phash := binding.get("project_hash")):
+        if current := agents.migrated_project_hash(aid, phash):
+            binding["project_hash"] = current
     task = tasks.task_for_session(key)
     row["title"] = session_store.get_title(key) or (
         task["title"] if task else row.get("title") or "新对话"
@@ -445,8 +448,12 @@ def _bind_browser_session(key: str, ownership: dict | None, *, bind: bool = True
     if not isinstance(aid, str) or (phash is not None and not isinstance(phash, str)):
         raise ValueError("无效的会话归属")
     owner = agents.get(aid)
-    if owner is None or (owner.get("project_hash") or None) != phash:
+    if owner is None:
         raise ValueError("项目与 Agent 不匹配")
+    current_hash = owner.get("project_hash") or None
+    if current_hash != phash and (not phash or agents.is_current_project(agents._read_meta(aid), phash)):
+        raise ValueError("项目与 Agent 不匹配")
+    phash = current_hash
     if phash and not session_store.path_for_hash(phash):
         raise ValueError("项目不存在")
     if bind:
@@ -2578,9 +2585,11 @@ class WebAdapter:
 
         h = (body.get("hash") or "").strip()
         agent = agents.by_project_hash(h) if h else None
+        if agent and agent["project_hash"] != h:
+            return web.json_response({"error": "该目录仅保留历史会话，请刷新 Agent 列表。"}, status=409)
         if agent and agent["id"] != agents.GENERAL_ID:
             try:
-                result = await agents.delete_and_stop(agent["id"])
+                result = await agents.delete_and_stop(agent["id"], expected_project_hash=h)
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             return web.json_response({"ok": True, **result})

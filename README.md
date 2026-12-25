@@ -70,6 +70,8 @@ iCloud/非 Git 目录默认 workspace，开发 Git 项目默认 project；总助
 uv run python scripts/migrate_business_workspaces.py --data-dir /实际/data目录
 # 单个嵌套技能 Agent 可另指定仓库外成果目录：--workspace-agent ID=/绝对/iCloud目录
 ```
+要更换既有业务 Agent 的项目工作目录，在该 Agent 的普通 Web 会话中明确指定已存在的普通资料目录，由 `update_agent` 提交一次性审批（`id` + `workdir`）。旧会话、Agent ID、记忆、正式成果目录和调度保留，不搬文件，临时命令仍在独立工作区运行。目录被替换时不授予新目录权限，可重新发起绑定。
+
 Bash 与同步子代理使用正常系统网络和命令，不再注入业务沙箱专用 SSH/sshpass 适配器。
 旧适配器及其离线测试保留供兼容排查，不代表当前会话仍受沙箱保护。
 

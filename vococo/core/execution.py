@@ -62,12 +62,19 @@ def policy_for_session(
     workspace = (config.AGENT_WORKSPACES_DIR / agent["id"]).expanduser().resolve()
     output_dir = Path(agent.get("output_dir") or agent["workdir"]).expanduser().resolve()
     roots = [workspace, output_dir, agents.home(agent["id"]).resolve()]
+    available = agent.get("workdir_available")
+    source_dir = Path(agent["workdir"])
+    if available is True:
+        roots.append(source_dir)  # 已核实是规范路径，不再跟随可能刚换入的符号链接。
+    elif available is False:
+        source_dir = None  # 保留隔离对话，以便主人重新绑定。
+    else:
+        source_dir = source_dir.expanduser().resolve()
     roots.extend(Path(link["path"]).resolve() for link in agent["links"])
     repositories = business_repositories.copies_for_session(agent, session_key)
     roots.extend(binding.checkout for binding in repositories)
     (workspace / "tmp").mkdir(parents=True, exist_ok=True)
-    return ExecutionPolicy(agent["id"], workspace, output_dir, tuple(dict.fromkeys(roots)),
-                           Path(agent["workdir"]).expanduser().resolve(), repositories)
+    return ExecutionPolicy(agent["id"], workspace, output_dir, tuple(dict.fromkeys(roots)), source_dir, repositories)
 
 
 def linked_file_roots(session_key: str | None) -> tuple[Path, ...]:

@@ -43,7 +43,7 @@ def _name_taken_earlier(agent: dict, base: str) -> bool:
         if d.name == agent["id"] or not d.is_dir():
             continue
         meta = agents_mod._read_meta(d.name)
-        other = os.path.basename(str(meta.get("workdir") or "").rstrip("/"))
+        other = os.path.basename(str(meta.get("memory_workdir") or meta.get("workdir") or "").rstrip("/"))
         if other == base and (meta.get("created_at") or 0, d.name) < mine:
             return True
     return False
@@ -52,7 +52,7 @@ def _name_taken_earlier(agent: dict, base: str) -> bool:
 def agent_memory_dir(agent: dict) -> Path:
     """项目文件夹名 → AI_BRAIN/memory/<名字>/;不合适就 memory/agents/<id>/;
     和更早的 Agent 文件夹同名 → memory/<名字>-<id 前 6 位>/,免得两个 Agent 的记忆串在一起。"""
-    base = os.path.basename(str(agent.get("workdir") or "").rstrip("/"))
+    base = os.path.basename(str(agent.get("memory_workdir") or agent.get("workdir") or "").rstrip("/"))
     if not base or base in ("workspace", agent["id"]) or base.startswith(".") or base.lower() in _RESERVED_DIRS:
         return brain_memory() / "agents" / agent["id"]
     if _name_taken_earlier(agent, base):

@@ -279,7 +279,7 @@ def _build(agent_id: str, meta: dict, workdir: str | None) -> dict:
         name = meta.get("name") or "通用"
         phash, main = None, "main"
     else:
-        phash = projects.project_hash(workdir) if workdir else None
+        phash = registered_project_hash(meta, workdir)
         name = meta.get("name") or (os.path.basename(workdir or "") or agent_id)
         main = f"p{phash}:main" if phash else "main"
     from ..core.execution import execution_mode
@@ -293,6 +293,9 @@ def _build(agent_id: str, meta: dict, workdir: str | None) -> dict:
         ),
         "avatar": _normalize_avatar(meta.get("avatar"), agent_id),
         "workdir": workdir,
+        "workdir_available": (bool(workdir and _matches_folder(workdir, meta["workdir_identity"]))
+                              if "workdir_identity" in meta else None),
+        "memory_workdir": meta.get("memory_workdir"),
         "output_dir": meta.get("output_dir") or workdir,
         "project_hash": phash,
         "main_conv": meta.get("main_conv") or main,
@@ -324,7 +327,8 @@ def list_agents() -> list[dict]:
         aid = by_hash.get(p["hash"], p["hash"])
         # 已落 agent.json 的历史空壳也要跳过,不能只检查未建目录的项目
         meta = _read_meta(aid)
-        if not meta.get("name") and not (home(aid) / "AGENT.md").is_file():
+        if not is_current_project(meta, p["hash"]) or (
+                not meta.get("name") and not (home(aid) / "AGENT.md").is_file()):
             continue
         if p["hash"] not in by_hash:
             # 补建只走旧项目分支；锁内重新查归属，避免与显式创建撞出两个 Agent。
@@ -341,20 +345,44 @@ def list_agents() -> list[dict]:
     return out
 
 
+def registered_project_hash(meta: dict, workdir: str | None) -> str | None:
+    return (meta.get("workdir_project_hash") or projects.project_hash(workdir)) if workdir else None
+
+
+def _former_project_hashes(meta: dict) -> list[str]:
+    hashes = meta.get("former_project_hashes")
+    return [h for h in hashes if isinstance(h, str) and valid_id(h)] if isinstance(hashes, list) else []
+
+
+def is_current_project(meta: dict, phash: str) -> bool:
+    return phash not in _former_project_hashes(meta)
+
+
+@_snapshot_read
+def migrated_project_hash(agent_id: str, phash: str) -> str | None:
+    meta = _read_meta(agent_id)
+    if not is_current_project(meta, phash):
+        return registered_project_hash(meta, meta.get("workdir"))
+    return None
+
+
 @_snapshot_read
 def _agents_by_project_hash() -> dict[str, str]:
-    """扫家目录:项目哈希 → Agent id。"""
+    """旧会话按旧项目哈希继续找到原 Agent；实际目录的归属优先。"""
     out: dict[str, str] = {}
+    former: dict[str, str] = {}
     r = root_dir()
     if not r.is_dir():
         return out
     for d in r.iterdir():
         if not d.is_dir() or d.name == GENERAL_ID or d.name == DELETED_DIR or not valid_id(d.name):
             continue
-        wd = _read_meta(d.name).get("workdir")
-        if wd:
-            out.setdefault(projects.project_hash(wd), d.name)
-    return out
+        meta = _read_meta(d.name)
+        if phash := registered_project_hash(meta, meta.get("workdir")):
+            out.setdefault(phash, d.name)
+            for phash in _former_project_hashes(meta):
+                former.setdefault(phash, d.name)
+    return {**former, **out}
 
 
 def _materialize(phash: str) -> dict:
@@ -363,6 +391,8 @@ def _materialize(phash: str) -> dict:
     with _UPDATE_LOCK:
         meta = _read_meta(phash)
         if not meta.get("workdir"):
+            if (owner := _agents_by_project_hash().get(phash)) and owner != phash:
+                return {}
             path = next((p["path"] for p in projects.list_projects() if p["hash"] == phash), None)
             if not path:
                 return {}
@@ -384,7 +414,7 @@ def get(agent_id: str) -> dict | None:
     return _build(agent_id, meta, meta["workdir"])
 
 
-def delete(agent_id: str) -> dict:
+def delete(agent_id: str, *, expected_project_hash: str | None = None) -> dict:
     """停用任务、隐藏项目、归档配置;工作目录与会话历史保留。"""
     from ..cron import scheduler
 
@@ -396,10 +426,13 @@ def delete(agent_id: str) -> dict:
         if not meta.get("workdir"):
             raise ValueError("Agent 不存在")
         a = _build(agent_id, meta, meta["workdir"])
-        if Path(a["workdir"]).resolve() == home(agent_id).resolve():
+        if expected_project_hash is not None and a["project_hash"] != expected_project_hash:
+            raise ValueError("Agent 工作目录已迁移，请刷新列表。")
+        if home(agent_id).resolve() in {Path(a[key]).resolve() for key in ("workdir", "output_dir")}:
             raise ValueError("工作目录与配置目录重合,请先迁移工作目录")
         jobs = scheduler.disable_agent_jobs(agent_id)
-        projects.hide_project(a["project_hash"])
+        for phash in [a["project_hash"], *_former_project_hashes(meta)]:
+            projects.hide_project(phash)
         _archive_home(a)
         return {"id": agent_id, "name": a["name"],
                 "disabled_jobs": [j.get("name") or j.get("id") for j in jobs],
@@ -428,12 +461,12 @@ def _cancel_agent_work(agent_id: str) -> set[asyncio.Task]:
     return waiting
 
 
-async def delete_and_stop(agent_id: str) -> dict:
+async def delete_and_stop(agent_id: str, *, expected_project_hash: str | None = None) -> dict:
     """先封住新派发,再在事件循环里取消旧任务;超时必须告知调用方。"""
     from ..core import task_runner, tasks
     from ..cron import scheduler
 
-    result = await asyncio.to_thread(delete, agent_id)
+    result = await asyncio.to_thread(delete, agent_id, expected_project_hash=expected_project_hash)
     waiting = _cancel_agent_work(agent_id)
     pending = set()
     if waiting:
@@ -450,13 +483,14 @@ def _archive_home(agent: dict) -> None:
     d = home(agent["id"])
     archive = root_dir() / DELETED_DIR / f"{agent['id']}-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     archive.parent.mkdir(parents=True, exist_ok=True)
-    workdir = Path(agent["workdir"]).resolve()
-    if not workdir.is_relative_to(d.resolve()):
+    root = d.resolve()
+    retained = [Path(agent[key]).resolve() for key in ("workdir", "output_dir") if agent.get(key)]
+    if not any(path.is_relative_to(root) for path in retained):
         d.rename(archive)
         return
     archive.mkdir()
     for child in d.iterdir():
-        if not workdir.is_relative_to(child.resolve()):
+        if not any(path.is_relative_to(child.resolve()) for path in retained):
             child.rename(archive / child.name)
 
 
@@ -486,6 +520,8 @@ def _create(name: str, path: str | None = None) -> dict:
             raise ValueError(f"目录不存在:{workdir}")
         existing = _agents_by_project_hash().get(projects.project_hash(workdir))
         if existing:
+            if not is_current_project(_read_meta(existing), projects.project_hash(workdir)):
+                raise ValueError("此目录保留历史会话归属，不能另建 Agent。")
             update(existing, name=name)
             projects.upsert_project(workdir)
             return get(existing)  # type: ignore[return-value]
@@ -504,6 +540,38 @@ def _create(name: str, path: str | None = None) -> dict:
     write_doc(aid, "AGENT.md", AGENT_TEMPLATE.format(name=name))
     projects.upsert_project(workdir)
     return get(aid)  # type: ignore[return-value]
+
+
+def check_workdir_migration(agent: dict, path: str) -> str:
+    if agent["id"] == GENERAL_ID or agent["execution_mode"] != "workspace":
+        raise ValueError("仅支持迁移使用独立运行空间的业务 Agent。")
+    phash = projects.project_hash(path)
+    owner = _agents_by_project_hash().get(phash)
+    if owner and owner != agent["id"] or (not owner and projects.path_for_hash(phash)):
+        raise ValueError("目标已登记为其他项目或保留历史会话，不能合并归属。")
+    return phash
+
+
+def migrate_workdir(agent_id: str, expected: str, path: str, identity: tuple[int, int]) -> dict:
+    """旧项目哈希只保留作历史路由；不搬资料、不重写会话键。"""
+    with _UPDATE_LOCK, read_snapshot():
+        current = get(agent_id)
+        if not current or current["workdir"] != expected or not _matches_folder(path, list(identity)):
+            raise ValueError("工作目录或目录身份在审批期间发生变化。")
+        phash = check_workdir_migration(current, path)
+        previous = _read_meta(agent_id)
+        former = dict.fromkeys([*_former_project_hashes(previous), current["project_hash"]])
+        former.pop(phash, None)
+        meta = dict(previous, workdir=path, workdir_identity=list(identity), workdir_project_hash=phash,
+                    former_project_hashes=list(former), execution_mode="workspace", main_conv=current["main_conv"],
+                    memory_workdir=current["memory_workdir"] or expected, output_dir=current["output_dir"])
+        _write_meta(agent_id, meta)
+        try:
+            projects.upsert_project(path)
+        except Exception:
+            _write_meta(agent_id, previous)
+            raise
+        return _build(agent_id, meta, path)
 
 
 _UNSET = object()

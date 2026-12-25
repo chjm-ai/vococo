@@ -103,14 +103,15 @@ def _visible_agents() -> list[dict]:
         for project in projects.list_projects():
             aid = by_hash.get(project["hash"], project["hash"])
             meta = agents._read_meta(aid)
-            if meta.get("name") or (agents.home(aid) / "AGENT.md").is_file():
+            if agents.is_current_project(meta, project["hash"]) and (
+                    meta.get("name") or (agents.home(aid) / "AGENT.md").is_file()):
                 rows.append(agents._build(aid, meta, project["path"]))
         return rows
 
 
 @tool(
     "inspect_agent_access",
-    "只读查询 Agent 的默认权限档位、飞书绑定及关联目录。省略 id 查询可见的所有 Agent。"
+    "只读查询 Agent 的工作目录、成果目录、默认权限档位、飞书绑定及关联目录。省略 id 查询可见的所有 Agent。"
     "不读取配置正文、不返回登录凭据、不修改配置。查看权限优先用此入口，不用终端读配置文件。",
     {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": False},
 )
@@ -126,6 +127,8 @@ async def inspect_agent_access(args: dict) -> dict:
         return _result("该入口仅供本机直接会话查看 Agent 配置摘要。")
     target = args.get("id")
     rows = [{"id": a["id"], "name": a["name"], "permission": a["permission"],
+             "workdir": a["workdir"], "output_dir": a["output_dir"],
+             "workdir_available": a["workdir_available"],
              "lark_profiles": a["lark_profiles"], "linked_folders": [x["path"] for x in a["links"]]}
             for a in _visible_agents() if target is None or target == a["id"]]
     return _result(json.dumps({"agents": rows}, ensure_ascii=False))
@@ -238,13 +241,56 @@ async def create_agent(args: dict) -> dict:
     return _result(f"已创建 Agent「{agent['name']}」，ID：{agent['id']}，工作目录：{agent['workdir']}；{_describe_caps(changes)}。")
 
 
+def _check_migration_session(agent_id: str) -> None:
+    from ..core import tasks
+    from ..gateway import clarify
+    from ..memory import session_store
+
+    ctx = clarify.current()
+    key = ctx.session_key if ctx else ""
+    if not ctx or getattr(ctx.adapter, "platform", "") != "web" or tasks.task_id_from_session_key(key):
+        raise ValueError("请在目标 Agent 的普通网页会话中迁移。")
+    access = session_store.active_source_access(key)
+    if access.get("remote_brain") or access.get("cross_session_delivery"):
+        raise ValueError("续接或远程来源不能迁移目录。")
+    if (agents.agent_for_session(key) or {}).get("id") != agent_id:
+        raise ValueError("只能迁移当前会话所属的 Agent。")
+
+
+async def _migrate_workdir(args: dict, before: dict) -> dict:
+    try:
+        if set(args) != {"id", "workdir"}:
+            raise ValueError("工作目录迁移不能与其他设置同时提交。")
+        agent_id = before["id"]
+        _check_migration_session(agent_id)
+        path, identity = _folder_scope(args["workdir"])
+        agents.check_workdir_migration(before, str(path))
+        if str(path) == before["workdir"] and before["workdir_available"] is not False:
+            return _result(f"工作目录已经是 {path}，无需迁移。")
+        detail = (f"{before['name']}（{agent_id}）\n原工作目录：{before['workdir']}\n新工作目录：{path}\n"
+                  "授予新目录持续读写；不搬文件。保留会话、记忆、正式成果目录和调度。")
+        if not await danger.require_approval("迁移 Agent 工作目录", detail, force_prompt=True, once_only=True):
+            return _result("未批准，工作目录未变。")
+        _check_migration_session(agent_id)
+        with agents._UPDATE_LOCK:
+            if _folder_scope(args["workdir"]) != (path, identity):
+                raise ValueError("目录身份在审批期间发生变化。")
+            updated = agents.migrate_workdir(agent_id, before["workdir"], str(path), identity)
+    except (OSError, ValueError) as exc:
+        return _result(f"未迁移：{exc}")
+    return _result(f"已迁移 Agent「{updated['name']}」（{agent_id}）工作目录：{updated['workdir']}；"
+                   f"正式成果仍存：{updated['output_dir']}。")
+
+
 @tool(
     "update_agent",
     "配置已有 Agent。仅修改 name(名称)或 avatar(头像)免审批；技能和外部 MCP 仍需审批。"
+    "迁移业务 Agent 工作目录用 id 和 workdir（已存在的绝对路径），不能与其他字段同传；只在本 Agent 普通网页会话中单次审批。"
     "按 ID 指定；能力名单省略不修改，null 跟随全局，空列表清空专属名单。"
     "仅接受设置页已有技能和启用的 MCP，不更改权限。头像字段 shape/color/eyes 使用已有合法值。",
     {"type": "object", "properties": {
         "id": {"type": "string"},
+        "workdir": {"type": "string"},
         "name": {"type": "string"},
         "avatar": {"type": "object", "properties": {
             "shape": {"type": "string", "enum": sorted(agents.AVATAR_SHAPES)},
@@ -262,6 +308,8 @@ async def update_agent(args: dict) -> dict:
     before = _read_agent(agent_id)
     if not before:
         return _result("Agent 不存在。")
+    if "workdir" in args:
+        return await _migrate_workdir(args, before)
     try:
         changes = _capabilities(args)
         cosmetic = _cosmetic_settings(args)

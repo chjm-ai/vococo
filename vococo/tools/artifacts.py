@@ -110,6 +110,8 @@ def _source_root(candidate: Path, session_key: str, cwd: str) -> Path | None:
         return candidate.parent
     policy = policy_for_session(session_key, cwd)
     roots = (policy.workspace, policy.output_dir) if policy else (Path(cwd),)
+    if policy and policy.source_dir in getattr(policy, "writable_roots", ()):
+        roots = (*roots, policy.source_dir)
     home = Path.home().resolve()
     return next((root for root in (*roots, *_delivery_links(session_key))
                  if not home.is_relative_to(root) and candidate.is_relative_to(root)), None)

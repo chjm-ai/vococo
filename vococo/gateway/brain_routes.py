@@ -674,11 +674,13 @@ def _history_agents(light: bool = False) -> list[dict]:
                 if agent:
                     found[agent["id"]] = agent
     found.setdefault(agents.GENERAL_ID, _light_meta(agents.GENERAL_ID) if light else agents.get(agents.GENERAL_ID))
-    by_hash = {agent["project_hash"]: agent for agent in found.values() if agent.get("project_hash")}
+    known_hashes = agents._agents_by_project_hash()
     # 隐藏只影响侧栏,不撤销历史权限；从项目表补旧项目,避免只读枚举创建 agent.json。
     rows = session_store._conn().execute("SELECT hash,path FROM projects ORDER BY hash").fetchall()
     for phash, workdir_path in rows:
-        agent = by_hash.get(phash) or agents._build(phash, agents._read_meta(phash), workdir_path)
+        if phash in known_hashes:
+            continue
+        agent = agents._build(phash, agents._read_meta(phash), workdir_path)
         found.setdefault(agent["id"], _light(agent) if light else agent)
     return list(found.values())
 
@@ -700,9 +702,9 @@ def _light_meta(agent_id: str) -> dict:
         workdir = meta.get("workdir")
         if not workdir:
             return {}
-        phash = projects.project_hash(workdir)
+        phash = agents.registered_project_hash(meta, workdir)
         name = meta.get("name") or os.path.basename(workdir) or agent_id
-        main = f"p{phash}:main" if phash else "main"
+        main = meta.get("main_conv") or (f"p{phash}:main" if phash else "main")
     return {"id": agent_id, "name": name, "project_hash": phash, "main_conv": main}
 
 
@@ -725,7 +727,9 @@ def _agent_index() -> tuple[dict[str, dict], dict[str, dict]]:
     - by_task:定时任务 id → Agent,给 task: 会话用(先查任务表,兼容未归属的旧任务)
     归属规则与 agents.agent_for_session 相同,只是不逐条重扫磁盘。"""
     found = _history_agents(light=True)
+    by_id = {agent["id"]: agent for agent in found}
     by_hash = {agent["project_hash"]: agent for agent in found if agent.get("project_hash")}
+    by_hash.update({phash: by_id[aid] for phash, aid in agents._agents_by_project_hash().items() if aid in by_id})
     from ..cron import scheduler
 
     by_task = {}

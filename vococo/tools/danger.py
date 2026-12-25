@@ -796,7 +796,7 @@ def _business_write_allowed(tool_input: dict, cwd: str | None, policy) -> bool:
     return any(
         os.path.commonpath([target, base]) == base
         for root in policy.writable_roots
-        for base in [os.path.realpath(os.path.expanduser(root))]
+        for base in [str(root)]  # policy 已提供规范根，不在写入判定时再跟随新软链。
     )
 
 
