@@ -61,8 +61,10 @@ class GatewayRunner:
 
     def cancel_turn(self, session_key: str) -> bool:
         """取消某会话当前正在进行的 AI 回复轮次;返回是否找到并取消了。"""
-        from ..core import dispatch
+        from ..core import dispatch, task_runner
 
+        if goal := bg_tasks.active_inline_goal(session_key):
+            return task_runner.cancel(goal['id'])
         stopped_children = False
         if dispatch.enabled() and session_store.get_chat_engine(session_key) != "free":
             stopped_children = dispatch.cancel_session(session_key)
@@ -81,15 +83,22 @@ class GatewayRunner:
         删除会话不能只发 cancel 后立刻删库：旧流仍可能继续刷 draft/finish。超时
         时调用方必须拒绝删除，避免 Agent 还在执行工具却被用户误以为已经停止。
         """
+        from ..core import task_runner
+
+        goal = bg_tasks.active_inline_goal(session_key)
+        if goal:
+            task_runner.cancel(goal['id'])
         scope = self._cancel_scopes.get(session_key)
         lock = self._lock_for(session_key)
-        was_running = scope is not None or lock.locked()
+        was_running = bool(goal or scope is not None or lock.locked())
         if scope is not None:
             session_store.mark_outbox_cancelled(session_key)
             scope.cancel()
         with anyio.move_on_after(timeout) as timeout_scope:
             async with lock:
-                pass
+                if goal:
+                    async with session_lease(session_key):
+                        pass
         return was_running, not timeout_scope.cancel_called
 
     def update_model_cache(self, session_key: str, model: str) -> None:
@@ -221,6 +230,8 @@ class GatewayRunner:
         """把入站消息当作对某个待答 clarify 的回答来消费;消费了返回 True。"""
         text = (inc.text or "").strip()
         key = inc.session_key
+        if bg_tasks.active_inline_goal(key) and not (inc.platform == 'web' and inc.manual_web and not inc.source_access):
+            return False  # 自动注入与旧通知补答不能回答目标当前的提问。
         if text.startswith("/clarify "):
             parts = text.split(maxsplit=3)
             if len(parts) >= 3:
@@ -232,11 +243,11 @@ class GatewayRunner:
                     from ..memory import chats
 
                     if not clarify.mark_awaiting_text(cid, session_key=key):
-                        await adapter.send(inc.chat_id, await self._late_click(cid, tok, session_key=key))
+                        await self._clarify_feedback(adapter, inc, await self._late_click(cid, tok, session_key=key))
                     elif adapter.platform != "web" or chats.mode(key) != "chat":
                         await adapter.send(inc.chat_id, "好,直接打字回答就行。")
                 elif not clarify.resolve_button(cid, tok, session_key=key):
-                    await adapter.send(inc.chat_id, await self._late_click(cid, tok, session_key=key))
+                    await self._clarify_feedback(adapter, inc, await self._late_click(cid, tok, session_key=key))
             return True
         if not text.startswith("/") and clarify.has_pending(key):
             if inc.images or inc.audios or inc.files or inc.videos:
@@ -244,6 +255,14 @@ class GatewayRunner:
             clarify.resolve_text_for_session(key, text)
             return True
         return False
+
+    async def _clarify_feedback(self, adapter: Adapter, inc: Incoming, text: str) -> None:
+        parallel = getattr(adapter, 'send_parallel_reply', None)
+        if parallel and bg_tasks.active_inline_goal(inc.session_key):
+            session_store.append(inc.session_key, '', text, replay_excluded=True)
+            parallel(inc.chat_id, text)
+        else:
+            await adapter.send(inc.chat_id, text)
 
     async def _late_click(self, clarify_id: str, token: str, *, session_key: str | None = None) -> str:
         """点了已经超时的旧按钮:按铃铛的事后处理逻辑,把选择补回原会话(见 notice_actions)。"""
@@ -253,6 +272,8 @@ class GatewayRunner:
         if n is None or n["status"] not in ("pending", "expired"):
             return "(这个选择已经处理过了)"
         if token == "other":
+            if bg_tasks.active_inline_goal(n['session_key']):
+                return '旧提问已结束；请只回答持续目标当前正在等待的问题。'
             return "直接在这里打字回答,我会带着上下文接着做。"
         label = notice_actions.label_for_token(n, token)
         if label is None:
@@ -263,10 +284,30 @@ class GatewayRunner:
         return res["message"] if n["kind"] == "approval" else f"已按你选的「{label}」接着处理。"
 
     async def _handle(self, adapter: Adapter, inc: Incoming) -> str | None:
+        if (active := bg_tasks.active_inline_goal(inc.session_key)) and not session_store.is_deleted_web_session(inc.session_key):
+            return await self._handle_while_goal(adapter, inc, active)
         async with session_lease(inc.session_key):
             if session_store.is_deleted_web_session(inc.session_key):
                 return "未执行：目标会话已删除。"
             return await self._handle_with_workspace(adapter, inc)
+
+    async def _handle_while_goal(self, adapter: Adapter, inc: Incoming, active: dict) -> str:
+        from ..core import goals
+
+        key = inc.session_key
+        words = inc.text.split(None, 1)
+        reply = '持续目标仍在执行。用 `/goal` 查看，或用 `/goal cancel` 停止后继续聊天。'
+        if (inc.platform == 'web' and inc.manual_web and not inc.source_access and words
+                and words[0].lower() == '/goal' and not (inc.images or inc.audios or inc.files or inc.videos)):
+            arg = words[1].strip() if len(words) == 2 else ''
+            if arg in ('', 'cancel'):
+                reply = goals.command(arg, key, bg_tasks.goal_state(active)['model'], inc.chat_id)
+        if parallel := getattr(adapter, 'send_parallel_reply', None):
+            session_store.append(key, inc.text, reply, replay_excluded=True)
+            parallel(inc.chat_id, reply)
+        else:
+            await adapter.send(inc.chat_id, reply)
+        return reply
 
     async def _handle_with_workspace(self, adapter: Adapter, inc: Incoming) -> str | None:
         from ..tools import sessions

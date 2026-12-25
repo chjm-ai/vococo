@@ -79,6 +79,7 @@ def _scope(key: str) -> str:
 
 
 def command(arg: str, key: str, model: str, chat_id) -> str:
+    from ..cron.scheduler import model_for_session
     from ..gateway import agy_trial, codex_native
     from ..memory import session_store
     from ..tools import danger
@@ -89,7 +90,7 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
         return _control(row, arg == 'cancel', task_runner.cancel)
     if row and (row['status'] in ('queued', 'running') or tasks.goal_state(row).get('waiting')):
         return '当前会话已有持续任务。用 `/goal` 查看，或用 `/goal cancel` 取消后再启动。'
-    if tasks.task_for_session(key):
+    if tasks.task_for_session(key) or model_for_session(key) is not None:
         return '请在普通网页会话中创建持续任务。'
     if session_store.get_chat_engine(key) != 'sdk' or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
         return '持续任务首版只支持能用于后台任务的 Claude SDK 模型。'
@@ -99,7 +100,7 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
         return '目标可能包含凭据，未创建任务。'
     try:
         objective, state = parse(arg)
-        state['model'] = model
+        state.update(model=model, inline=True)
         if state['criterion'].get('auto'):
             from .agent import sdk_route_fingerprint
 

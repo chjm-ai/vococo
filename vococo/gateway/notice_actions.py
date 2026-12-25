@@ -51,6 +51,8 @@ async def resume(session_key: str, text: str) -> str:
     """把一句话作为新消息发回原会话,让它接着干。返回给用户看的一句话结果。"""
     from ..core import task_runner, tasks
 
+    if tasks.active_inline_goal(session_key):
+        raise RuntimeError('持续目标正在执行，不能从旧通知向该会话补发消息')
     task_id = tasks.task_id_from_session_key(session_key)
     if task_id and tasks.get(task_id) is not None:
         res = await task_runner.append(task_id, text)
@@ -73,6 +75,8 @@ def _approval_scope(n: dict) -> tuple[dict | None, dict | None, bool]:
     if task and task.get('kind') == 'goal':
         return task, None, True  # 持续目标不从通知重放已结束的操作或发放补批授权。
     origin = session_store.approval_origin(key, n["source_turn_id"], n["ts"])
+    if (origin or {}).get('inline_goal_id'):
+        return task, None, True
     if n["source_turn_id"] is not None and origin is None:
         return task, None, True  # 来源已丢失，不能改用权限更宽的任务默认来源。
     task_access = tasks.automatic_access(task) if task else {}
@@ -209,7 +213,11 @@ async def act(notice_id: str, label: str) -> dict:
     from ..core import tasks
 
     task = tasks.task_for_session(n['session_key'])
-    if task and task.get('kind') == 'goal' and not (n['kind'] == 'approval' and label == DENY_LABEL):
+    origin = session_store.approval_origin(n['session_key'], n['source_turn_id'], n['ts'])
+    goal_notice = (task and task.get('kind') == 'goal') or (origin or {}).get('inline_goal_id')
+    if tasks.active_inline_goal(n['session_key']) and not (n['kind'] == 'approval' and label == DENY_LABEL):
+        return {'ok': False, 'error': '原会话有正在执行的持续目标，本次未转交旧答复或审批。'}
+    if goal_notice and not (n['kind'] == 'approval' and label == DENY_LABEL):
         return {'ok': False, 'error': '持续目标的现场等待已结束，未发放授权或补答。请回来源会话核对后重新发起。'}
 
     if n["kind"] == "approval":

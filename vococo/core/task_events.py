@@ -70,6 +70,8 @@ def _broadcast(event: str, payload: dict) -> None:
 
 def on_task_activity(task: dict) -> None:
     """广播任务非终态变化,并桥接任务会话的起跑/进度状态。"""
+    if tasks.is_inline_goal(task):
+        return  # 原会话使用标准聊天流，不再显示额外任务卡。
     _broadcast(
         "task_update",
         {
@@ -198,6 +200,18 @@ async def emit_terminal(
     # (2026-08-17 修复:续接老任务后侧边栏/状态条停在"已完成"不刷新)。
     _started_tasks.discard(task_id)
     task = tasks.get(task_id)
+    if task and tasks.is_inline_goal(task):
+        if emit_session and sink is not None and reply is not None:
+            await _finish_stream(task, sink, reply, turn_id)
+        elif emit_session and task['status'] == 'failed':
+            from ..memory import session_store
+
+            key = task['session_key']
+            if not (session_store.is_deleted_web_session(key) or session_store.recovered_goal_turn(task)):
+                note = task['result_summary'] or task['progress_note'] or '持续目标已中断。'
+                session_store.append_external(key, note, f"goal-terminal:{task_id}:{task['run_version']}")
+                _bridge_event({'conv': tasks.conversation_id(task), 'type': 'message', 'text': note})
+        return
     if emit_session and task and not tasks.is_inline_research(task):
         await _finish_stream(task, sink, reply, turn_id)
     if task and tasks.is_inline_research(task) and task["status"] in tasks.TERMINAL_STATUSES:

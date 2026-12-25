@@ -98,6 +98,7 @@ def read_page(query, *, voice, cron_keys, live, metadata):
         FROM keys k LEFT JOIN session_meta m ON k.session_key=m.session_key
         LEFT JOIN bg.tasks b ON b.rowid=(SELECT rowid FROM bg.tasks WHERE session_key=k.session_key
             AND NOT (kind='research' AND source_session_key IS NOT NULL)
+            AND NOT (kind='goal' AND session_key=COALESCE(source_session_key,''))
             ORDER BY created_at DESC,rowid DESC LIMIT 1)
         WHERE NOT is_cron(k.session_key) AND coalesce(b.relation,'independent')!='child' AND {eligibility}
     """

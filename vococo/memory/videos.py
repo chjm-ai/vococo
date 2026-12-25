@@ -111,7 +111,7 @@ def clone_turn_videos(turn_id: int, entries: list) -> list[dict]:
     return out
 
 
-def append_turn_video(session_key: str, entry: dict) -> None:
+def append_turn_video(session_key: str, entry: dict, *, turn_id: int | None = None) -> None:
     """AI 主动发的一个视频(send_video 工具)追加进当前(最新)一轮的 turns.videos。
 
     与 save_turn_videos 的区别同 images.append_turn_image:那是用户上传时整轮一次性
@@ -120,8 +120,8 @@ def append_turn_video(session_key: str, entry: dict) -> None:
     """
     c = _db.conn()
     row = c.execute(
-        "SELECT id, videos FROM turns WHERE session_key=? ORDER BY id DESC LIMIT 1",
-        (session_key,),
+        "SELECT id, videos FROM turns WHERE session_key=? AND id=COALESCE(?,id) ORDER BY id DESC LIMIT 1",
+        (session_key, turn_id),
     ).fetchone()
     if not row:
         return

@@ -39,6 +39,7 @@ SESSION_KEY_PREFIX = "task:"
 # 触发方枚举：UI/通知按来源及显式关联分组，不靠会话前缀猜。
 ORIGINS = frozenset({"voice", "cron", "chat"})
 _SDK_TASK_TOOL_NAMES = frozenset({"TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskDelete"})
+_INLINE_GOAL_SQL = "(kind='goal' AND session_key=COALESCE(source_session_key,''))"
 
 
 def is_sdk_task_tool(name: str) -> bool:
@@ -57,7 +58,7 @@ def task_for_session(key: str) -> dict | None:
     row = _conn().execute(
         "SELECT * FROM tasks WHERE session_key=? "
         "AND NOT (kind='research' AND source_session_key IS NOT NULL) "
-        "ORDER BY created_at DESC, rowid DESC LIMIT 1", (key,),
+        f"AND NOT {_INLINE_GOAL_SQL} ORDER BY created_at DESC, rowid DESC LIMIT 1", (key,),
     ).fetchone()
     return _row(row) if row else None
 
@@ -276,9 +277,10 @@ def create(
     c = _conn()
     tid = secrets.token_hex(4) if origin == "cron" else task_id or secrets.token_hex(4)
     job_id = job_id or (task_id if origin == "cron" else None)
-    inline = kind == "research" and source_session_key is not None
-    key = session_key or (f"task:{tid}" if inline else config.new_session_key())
-    if not inline:
+    inline = kind == 'research' and source_session_key is not None
+    inline_goal = kind == 'goal' and bool(source_session_key) and bool((goal or {}).get('inline'))
+    key = source_session_key if inline_goal else session_key or (f'task:{tid}' if inline else config.new_session_key())
+    if not (inline or inline_goal):
         agent_id = _bind_task_session(key, agent_id, cwd, source_session_key)
         from ..memory import session_store
 
@@ -462,7 +464,7 @@ def list_recent_for_source(
     if origins is None:
         return []
 
-    clauses = [f"origin IN ({','.join('?' for _ in origins)})"]
+    clauses = [f"origin IN ({','.join('?' for _ in origins)})", f"NOT {_INLINE_GOAL_SQL}"]
     params: list[object] = list(origins)
     if dispatch_chat_id is not None:
         clauses.append("dispatch_chat_id=?")
@@ -500,6 +502,17 @@ def latest_goal(source: str) -> dict | None:
         "SELECT * FROM tasks WHERE source_session_key=? AND kind='goal' "
         "ORDER BY created_at DESC LIMIT 1", (source,)
     ).fetchone()
+    return _row(row) if row else None
+
+
+def is_inline_goal(row: dict) -> bool:
+    return bool(row.get('kind') == 'goal' and row.get('source_session_key')
+                and row['source_session_key'] == row.get('session_key'))
+
+
+def active_inline_goal(key: str) -> dict | None:
+    row = _conn().execute(f"SELECT * FROM tasks WHERE session_key=? AND {_INLINE_GOAL_SQL} "
+                          "AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1", (key,)).fetchone()
     return _row(row) if row else None
 
 

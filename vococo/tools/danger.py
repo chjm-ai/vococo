@@ -1678,11 +1678,12 @@ _task_session_var: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
-def set_task_session(session_key: str | None, *, inherit_pending: bool = True) -> contextvars.Token:
+def set_task_session(session_key: str | None, *, inherit_pending: bool = True,
+                     isolate_grants: bool = False) -> contextvars.Token:
     """后台任务每跑一轮开头调用。顺带清掉该任务上一轮的「审批等超时」标记和
     「本轮任务都允许」——后者只管当前这一轮:定时任务每天复用同一个会话,不清的话
     一次授权会一直有效到进程重启,比按钮字面意思管得久。"""
-    if session_key:
+    if session_key and not isolate_grants:
         _bg_timed_out.discard(session_key)
         _session_approvals.pop(session_key, None)
         pending = _next_round.pop(session_key, ())
@@ -1918,6 +1919,10 @@ async def _approve(
     if once_only:
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading="此操作需要单次确认", allow_task_confirmation=allow_task_confirmation)
+    if access.get('inline_goal_id'):
+        # 共享聊天呈现，不共享旧补批或会话批量许可；只批准目标现场这一笔。
+        return await _approve_continuation(reason, detail, tool, operation_key, done,
+                                           heading='持续目标需要单次确认')
     if resent:
         if reason == PUBLISH_REASON and operation_key and not scoped and not access.get("remote_brain"):
             from ..gateway import clarify

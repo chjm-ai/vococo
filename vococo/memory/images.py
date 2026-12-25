@@ -113,7 +113,7 @@ def clone_turn_images(turn_id: int, names: list) -> list[str]:
     return out
 
 
-def append_turn_image(session_key: str, name: str) -> None:
+def append_turn_image(session_key: str, name: str, *, turn_id: int | None = None) -> None:
     """AI 主动发的一张图(send_image 工具)追加进当前(最新)一轮的 turns.images。
 
     与 save_turn_images 不同:那是用户上传图片时【整轮一次性写入】;这里是模型在
@@ -123,8 +123,8 @@ def append_turn_image(session_key: str, name: str) -> None:
     """
     c = _db.conn()
     row = c.execute(
-        "SELECT id, images FROM turns WHERE session_key=? ORDER BY id DESC LIMIT 1",
-        (session_key,),
+        "SELECT id, images FROM turns WHERE session_key=? AND id=COALESCE(?,id) ORDER BY id DESC LIMIT 1",
+        (session_key, turn_id),
     ).fetchone()
     if not row:
         return
