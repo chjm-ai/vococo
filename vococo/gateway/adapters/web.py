@@ -1031,17 +1031,18 @@ class WebAdapter:
         return _WebSink(self, str(chat_id))
 
     async def present_choice(self, chat_id: int | str, choice: Choice) -> None:
+        from ...core import tasks
         from ...memory import chats
-
         from ...tools.danger import PUBLISH_REASON
 
         conv = str(chat_id)
+        key = config.resolve_session_key("web", conv)
         n = self._notice_for_choice(choice)
-        is_chat = chats.mode(config.resolve_session_key("web", conv)) == "chat"
         event = {
             "conv": conv,
             "type": "choice",
-            "chat_mode": is_chat,
+            "title": tasks.conversation_title(key, fallback=""),
+            "chat_mode": chats.mode(key) == "chat",
             "publish_approval": bool(n and n['reason'] == PUBLISH_REASON),
             "clarify_id": choice.clarify_id,
             "prompt": choice.prompt,

@@ -72,6 +72,7 @@ function autoPopupNewPending(){
     NTC.seen.add(it.id);
     if(S.pendingChoice[it.conv] || (it.conv===S.conv && !it.chat_mode)) continue;  // 当前会话里已内联显示 / 已弹过
     const e = { conv:it.conv, type:"choice", chat_mode:it.chat_mode, clarify_id:it.clarify_id, prompt:it.prompt,
+      title: it.title,
       options: it.options.map((lab,i)=>["/clarify "+it.clarify_id+" "+i, (NTC_ICON[lab]?NTC_ICON[lab]+" ":"")+lab]) };
     S.pendingChoice[it.conv] = e;
     if(!it.chat_mode) openChoiceModal(it.conv, e);

@@ -46,7 +46,7 @@ const noticeSource=fs.readFileSync(STATIC+'/notices.js','utf8');
 function makeWindow(){
   const nodes={}, choices=[];
   function element(){return {dataset:{},hidden:true,children:[],classList:{add(){}},
-    append(...xs){this.children.push(...xs);},querySelectorAll(){return this.children;},
+    append(...xs){this.children.push(...xs);},addEventListener(){},querySelectorAll(){return this.children;},
     set innerHTML(v){this.children=[];},get innerHTML(){return '';}};}
   const ctx={taskTree:{event(){}}, S:{conv:'other',convs:[],pendingChoice:{}},window:{addEventListener(){}},
     IntersectionObserver:class{observe(){} unobserve(){}},
@@ -60,14 +60,23 @@ function makeWindow(){
 }
 const choice=(id,conv='c1')=>({type:'choice',conv,prompt:'批准?',options:[['/clarify '+id+' 0','允许一次']]});
 const a=makeWindow(),b=makeWindow();
-for(const w of [a,b]) w.event(choice('first'));
+for(const w of [a,b]) w.event({...choice('first'),title:'实时确认来源'});
 assert.equal(b.nodes['#choiceModal'].hidden,false);
+assert.equal(b.nodes['#choiceModalTitle'].textContent,'实时确认来源','侧栏尚未加载时也须显示标题');
+b.ctx.findConv=()=>null; b.ctx.refreshEventSidebar=()=>{};
+b.event({type:'title',conv:'unrelated',title:'另一会话'});
+assert.equal(b.nodes['#choiceModalTitle'].textContent,'实时确认来源');
+b.event({type:'title',conv:'c1',title:'最新标题'});
+assert.equal(b.nodes['#choiceModalTitle'].textContent,'最新标题');
 a.nodes['#choiceModalOpts'].children[0].onclick();
 for(const w of [a,b]) w.event({type:'notices',clarify_id:'first',status:'answered'});
 assert.equal(b.nodes['#choiceModal'].hidden,true,'其他窗口必须关闭已处理审批');
 assert.equal(b.ctx.S.pendingChoice.c1,undefined);
 // 普通铃铛刷新不得关闭仍然待批的弹窗;旧结果不得误关新审批。
-b.event(choice('second'));
+b.ctx.S.convs=[{conv:'c1',title:'最新标题'}];
+b.event({...choice('second'),title:'重连补发的旧标题'});
+assert.equal(b.nodes['#choiceModalTitle'].textContent,'最新标题');
+b.ctx.S.convs=[];
 b.event({type:'notices'});
 b.event({type:'notices',clarify_id:'first',status:'answered'});
 assert.equal(b.nodes['#choiceModal'].hidden,false);
@@ -91,8 +100,9 @@ assert.equal(b.nodes['#choiceModal'].hidden,true);
 assert.equal(b.ctx.S.lastId,100);
 // 铃铛补出的自由回答提问也必须带编号;迟到的 HTTP 快照不能复活它。
 vm.runInContext(noticeSource,b.ctx);
-vm.runInContext("NTC.items=[{id:'nt1',status:'pending',clarify_id:'free',conv:'c1',prompt:'问?',options:[]}]; autoPopupNewPending();",b.ctx);
+vm.runInContext("NTC.items=[{id:'nt1',status:'pending',clarify_id:'free',conv:'c1',title:'补拉确认来源',prompt:'问?',options:[]}]; autoPopupNewPending();",b.ctx);
 assert.equal(b.nodes['#choiceModal'].hidden,false);
+assert.equal(b.nodes['#choiceModalTitle'].textContent,'补拉确认来源');
 b.event({type:'notices',clarify_id:'free',status:'answered'});
 assert.equal(b.nodes['#choiceModal'].hidden,true);
 assert.equal(b.ctx.S.pendingChoice.c1,undefined);

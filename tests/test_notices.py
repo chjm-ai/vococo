@@ -555,23 +555,26 @@ async def test_quick_route_needs_valid_sig(resumed, monkeypatch):
     assert notice_actions.quick_sig(nid) != notice_actions.quick_sig(_expired_ask())
 
 
-def test_present_choice_push_carries_actions(isolated, monkeypatch):
+def test_present_choice_carries_session_title_and_push_actions(isolated, monkeypatch):
     from vococo.gateway.adapters import web as web_mod
     from vococo.gateway.adapters.web import WebAdapter
+    from vococo.memory import session_store
 
-    sent = []
+    sent, events = [], []
+    session_store.set_title("task:t1", "飞书正文改版")
     monkeypatch.setattr(config, "VAPID_PRIVATE_KEY", "k")
     monkeypatch.setattr(config, "PUSH_ON_APPROVAL", True)
     monkeypatch.setattr(web_mod.PUSH, "is_configured", staticmethod(lambda: True))
     adapter = WebAdapter()
     monkeypatch.setattr(adapter, "_push_notify", lambda **kw: sent.append(kw))
-    monkeypatch.setattr(adapter, "_emit", lambda ev: None)
+    monkeypatch.setattr(adapter, "_emit", events.append)
     nid = notices.add(session_key="task:t1", kind="approval", prompt="批吗", clarify_id="cq1",
                       options=["允许一次", "本轮任务都允许", "拒绝"])
     from vococo.gateway.core import Choice
 
     choice = Choice(prompt="批吗", options=[("/clarify cq1 0", "允许一次"), ("/clarify cq1 2", "拒绝")])
     anyio.run(adapter.present_choice, "task:t1", choice)
+    assert events[0]["title"] == "飞书正文改版"
     extra = sent[0]["extra"]
     assert sent[0]["url"] == "/?notices=1" and extra["notice"] == nid
     assert [a["title"] for a in extra["actions"]] == ["允许一次", "拒绝"]

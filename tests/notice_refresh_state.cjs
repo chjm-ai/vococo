@@ -68,7 +68,7 @@ test("SSE 重连后重新核对，不能复用断线前的请求", async()=>{
     return Promise.resolve({ok:true, json:async()=>({items:[]})});
   });
   const stream = fs.readFileSync(path.join(__dirname, "../vococo/gateway/adapters/web_static/stream.js"), "utf8");
-  Object.assign(page, {FetchSSE:class{}, reloadHistory(){}, loadConvs(){}, loadVoiceSidebar(){},
+  Object.assign(page, {FetchSSE:class{}, refreshPending(){}, reloadHistory(){}, loadConvs(){}, loadVoiceSidebar(){},
     loadCronSidebar(){}, taskTree:{schedule(){}}, checkShellVersion(){}});
   vm.runInContext(stream.slice(stream.indexOf("function connect(){"), stream.indexOf("// 手机救命稻草")), page);
   const loading = page.loadNotices();

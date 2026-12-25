@@ -894,6 +894,8 @@ function handleEvent(e){
     }
   }
   if(e.type==="title"){
+    const modal=$("#choiceModal");
+    if(modal && !modal.hidden && modal.dataset.conv===e.conv && e.title) $("#choiceModalTitle").textContent=e.title;
     window.updateCallChatTitle?.(e);
     const row=findConv(e.conv);
     if(row && e.title){ row.title=agentByMainConv(e.conv)?.name || e.title; scheduleConvsRender(); }
@@ -1311,9 +1313,10 @@ function openChoiceModal(conv, e){
   if(S.standaloneWorkbench) return;
   const modal=$("#choiceModal"); if(!modal) return;
   modal.dataset.clarifyId=choiceId(e);
+  modal.dataset.conv=conv;
   const titleEl=$("#choiceModalTitle"); const promptEl=$("#choiceModalPrompt"); const optsEl=$("#choiceModalOpts");
-  const c = S.convs.find(x=>x.conv===conv);
-  titleEl.textContent = c ? (c.title || "新对话") : (conv==="main" ? "主会话" : "新对话");
+  const cachedTitle = S.convs.find(x=>x.conv===conv)?.title;
+  titleEl.textContent = (cachedTitle!=="新对话" && cachedTitle) || e.title || (conv==="main" ? "主会话" : "新对话");
   promptEl.innerHTML = mdToHtml(e.prompt || "");
   optsEl.innerHTML = "";
   playChime();
