@@ -13,10 +13,14 @@ from . import goal_review, tasks
 from .agent import ToolInput
 from .turn_types import ToolFinished
 
-_MAX_STEPS = 8
+DEFAULT_MINUTES = 720
+DEFAULT_TOKEN_BUDGET = 2_000_000
+MAX_MINUTES = 1440
+MAX_TOKEN_BUDGET = 5_000_000
 _MAX_FILE = 512 * 1024
 _HELP = ('一句话启动，例如：`/goal 把产品表里缺失的图片和字段补齐`。\n'
-         '默认 90 分钟、200,000 token；可另起行覆盖，例如 `验收：文件 report.md 包含 核对完成`。')
+         f'默认 {DEFAULT_MINUTES // 60} 小时、{DEFAULT_TOKEN_BUDGET:,} token；'
+         '可另起行覆盖，例如 `验收：文件 report.md 包含 核对完成`。')
 _FILE_HELP = '自定义验收格式：`验收：文件 report.md 包含 核对完成`；也可以不填，自动核对。'
 
 
@@ -50,15 +54,15 @@ def parse(text: str) -> tuple[str, dict]:
             goal.append(line)
     if not goal:
         raise ValueError(_HELP)
-    minutes = _limit(fields.get('限时', '90'), 120)
-    budget = _limit(fields.get('预算', '200000'), 500000)
+    minutes = _limit(fields.get('限时', str(DEFAULT_MINUTES)), MAX_MINUTES)
+    budget = _limit(fields.get('预算', str(DEFAULT_TOKEN_BUDGET)), MAX_TOKEN_BUDGET)
     criterion = _criterion(fields['验收']) if '验收' in fields else {'auto': True}
     return '\n'.join(goal), {'criterion': criterion, 'deadline': time.time() + 60 * minutes,
                              'minutes': minutes, 'budget': budget, 'used': 0, 'steps': 0, 'idle': 0, 'seen': []}
 
 
 def _limit(raw: str, maximum: int) -> int:
-    if not re.fullmatch(r'[0-9]{1,6}', raw) or not 1 <= int(raw) <= maximum:
+    if not re.fullmatch(r'[0-9]{1,7}', raw) or not 1 <= int(raw) <= maximum:
         raise ValueError(f'限时或预算不在允许范围（当前字段上限 {maximum}）。')
     return int(raw)
 
@@ -79,6 +83,7 @@ def _scope(key: str) -> str:
 
 
 def command(arg: str, key: str, model: str, chat_id) -> str:
+    from ..cron.scheduler import model_for_session
     from ..gateway import agy_trial, codex_native
     from ..memory import session_store
     from ..tools import danger
@@ -89,7 +94,7 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
         return _control(row, arg == 'cancel', task_runner.cancel)
     if row and (row['status'] in ('queued', 'running') or tasks.goal_state(row).get('waiting')):
         return '当前会话已有持续任务。用 `/goal` 查看，或用 `/goal cancel` 取消后再启动。'
-    if tasks.task_for_session(key):
+    if tasks.task_for_session(key) or model_for_session(key) is not None:
         return '请在普通网页会话中创建持续任务。'
     if session_store.get_chat_engine(key) != 'sdk' or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
         return '持续任务首版只支持能用于后台任务的 Claude SDK 模型。'
@@ -99,7 +104,7 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
         return '目标可能包含凭据，未创建任务。'
     try:
         objective, state = parse(arg)
-        state['model'] = model
+        state.update(model=model, inline=True)
         if state['criterion'].get('auto'):
             from .agent import sdk_route_fingerprint
 
@@ -243,7 +248,7 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
     if time.time() >= state['deadline']:
         return 'failed', '持续目标达到时限，未自动续跑。'
     if state['used'] >= state['budget']:
-        return 'failed', '持续目标达到 token 上限，未自动续跑。'
+        return 'failed', f"持续目标达到 token 上限（累计 {state['used']:,} / {state['budget']:,}），未自动续跑。"
     if state['criterion'].get('auto'):
         if reviewed:
             return 'done', 'AI 复核通过（基于工具回读）。'
@@ -252,6 +257,6 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
     seen = set(state['seen'])
     state['idle'] = 0 if evidence.actions - seen else state['idle'] + 1
     state['seen'] = sorted(seen | evidence.actions)
-    if state['idle'] >= 2 or state['steps'] >= _MAX_STEPS:
-        return 'failed', '验收未通过：连续两段无新的执行动作，或已到最大执行段数。'
+    if state['idle'] >= 2:
+        return 'failed', '验收未通过：连续两段没有新的执行动作，已停止空转。'
     return 'queued', f"第 {state['steps']} 段已保存；验收未通过，排队继续。"

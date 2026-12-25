@@ -796,6 +796,8 @@ class WebAdapter:
             return
         # send_image 工具中途发的图(mid_turn=True):这一轮还没结束,只按普通帧追加,
         # 不能当"message"收轮——否则重连的客户端拿不到这条之后还会继续的正文/工具帧。
+        if t == 'message' and payload.get('preserve_reply'):
+            return  # 独立的命令回执不改变当前模型轮次的回放状态。
         if t == "message" and payload.get("mid_turn"):
             st = self._live.get(conv)
             if st is not None:
@@ -859,6 +861,9 @@ class WebAdapter:
         self._emit({"conv": _conv_id_for_key(session_key), "type": "sync", "history_changed": True})
 
     # ── Adapter 协议 ─────────────────────────────────────────────────────
+    def send_parallel_reply(self, chat_id: int | str, text: str) -> None:
+        self._emit({'conv': str(chat_id), 'type': 'message', 'text': text, 'preserve_reply': True})
+
     async def send(self, chat_id: int | str, text: str, *, notify: bool = True) -> None:
         """主动消息可推送；执行结果副本只展示，完成通知由统一入口负责。"""
         self._emit({"conv": str(chat_id), "type": "message", "text": text})
@@ -946,6 +951,13 @@ class WebAdapter:
         session_store.set_pending_review(session_key, True)
         return None
 
+    @staticmethod
+    def _media_turn_id(session_key: str) -> int | None:
+        from .. import clarify
+
+        ctx = clarify.get_context()
+        return ctx.turn_id if ctx and ctx.session_key == session_key else None
+
     async def send_image(self, chat_id: int | str, src_path: Path, caption: str = "") -> str | None:
         """把本地图片文件复制进 IMAGES_DIR 并作为一条 assistant 气泡推给前端;返回错误信息(None=成功)。
 
@@ -971,7 +983,7 @@ class WebAdapter:
         session_key = config.resolve_session_key("web", str(chat_id))
         # 落库进当前轮次:只推 SSE 不落库的话,断线重连/刷新页面后这张图会永久消失
         # (历史只认 turns.images 这一列),但工具调用卡片仍显示"已发送"造成错觉。
-        session_store.append_turn_image(session_key, name)
+        session_store.append_turn_image(session_key, name, turn_id=self._media_turn_id(session_key))
         session_store.set_pending_review(session_key, True)
         self._push_notify(
             title=config.PERSONA_NAME, body=caption or "[图片]", conv=str(chat_id),
@@ -1019,7 +1031,7 @@ class WebAdapter:
         # 落库进当前轮次:只推 SSE 不落库的话,刷新后这个视频会永久消失(同 send_image)
         session_store.append_turn_video(session_key, {
             "file": name, "filename": src_path.name, "media_type": f"video/{ext}",
-        })
+        }, turn_id=self._media_turn_id(session_key))
         session_store.set_pending_review(session_key, True)
         self._push_notify(
             title=config.PERSONA_NAME, body=caption or "[视频]", conv=str(chat_id),
@@ -1896,13 +1908,15 @@ class WebAdapter:
     @_authed
     @_json_body
     async def _handle_engine_switch(self, request: web.Request, body: dict) -> web.Response:
+        from ...core import tasks
         from .. import web_bridge
 
         conv, engine = body.get("conv"), body.get("engine")
         if not isinstance(conv, str) or not conv or engine not in (free_engine.SDK, free_engine.FREE):
             return web.json_response({"error": "无效的会话或引擎。"}, status=400)
         key = config.resolve_session_key("web", conv)
-        if self.session_closing(key) or self.has_queued(key, include_outbox=False) or web_bridge.session_busy(key):
+        if (self.session_closing(key) or self.has_queued(key, include_outbox=False)
+                or web_bridge.session_busy(key) or tasks.active_inline_goal(key)):
             return web.json_response({"error": "会话正在回复、删除或有消息待发，请结束后再切换。"}, status=409)
         model = session_store.get_chosen_model(key) or settings_store.get_web_default_model() or config.MODEL
         if (body.get("previous_model") != model or
@@ -2006,6 +2020,10 @@ class WebAdapter:
         if self.session_closing(session_key):
             return web.json_response({"error": "会话正在删除或已删除"}, status=409)
         session_store.backfill_chosen_models()  # 冻结老会话
+        from ...core import tasks
+
+        if tasks.active_inline_goal(session_key):
+            return web.json_response({'error': '持续目标正在执行，请结束后再切换模型。'}, status=409)
         session_store.set_chosen_model(session_key, model, handoff=handoff, portable=handoff == "full")
         if effort:
             session_store.set_model_preferences(session_key, model, {"effort": effort})

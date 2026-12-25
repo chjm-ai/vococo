@@ -722,8 +722,12 @@ def approval_origin(session_key: str, turn_id: int | None, notice_ts: float) -> 
 
 def active_source_access(session_key: str) -> dict:
     """只有当前执行轮的服务端来源有效；真人新轮次不继承自动派单权限。"""
+    # 持续段是助手气泡；段内的 /goal 查状态不能覆盖正在生效的来源权限。
+    inline = ("(in_progress=1 AND user_text='' AND "
+              "CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_id') END IS NOT NULL)")
     row = _conn().execute(
-        "SELECT source_access, in_progress FROM turns WHERE session_key=? AND user_text!='' ORDER BY id DESC LIMIT 1",
+        f"SELECT source_access,in_progress FROM turns WHERE session_key=? AND (user_text!='' OR {inline}) "
+        f"ORDER BY {inline} DESC, id DESC LIMIT 1",
         (session_key,),
     ).fetchone()
     return json.loads(row[0]) if row and row[0] and row[1] else {}
@@ -829,6 +833,16 @@ def web_task_result(task: dict) -> tuple[str, str] | None:
         return None
     text, failed, cancelled = row
     return ("cancelled" if cancelled else "failed" if failed else "done"), text
+
+
+def recovered_goal_turn(task: dict) -> bool:
+    """这个执行版本已有重启中断气泡；恢复任务账本时不要重复追加。"""
+    return _conn().execute(
+        "SELECT 1 FROM turns WHERE session_key=? AND restart_recovery=? AND "
+        "CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_id') END=? AND "
+        "CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_run') END=? LIMIT 1",
+        (task['session_key'], _RESTART_RETRIED, task['id'], task['run_version']),
+    ).fetchone() is not None
 
 
 def start_turn(session_key: str, user_text: str, *, source_access: dict | None = None,

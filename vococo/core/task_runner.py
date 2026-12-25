@@ -104,7 +104,7 @@ def cron_execution_busy(job_id: str, session_key: str) -> bool:
 
 def session_busy(session_key: str) -> bool:
     """会话有排队/运行执行或尚未释放的执行句柄时，不接受跨会话打断。"""
-    row = tasks.task_for_session(session_key)
+    row = tasks.task_for_session(session_key) or tasks.active_inline_goal(session_key)
     if row and (row["status"] in {"queued", "running"} or row["id"] in _running):
         return True
     if any(tasks.session_key(task_id) == session_key for task_id in _running):
@@ -566,6 +566,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     if row.get("kind") == "research":
         raise RuntimeError("原生深度研究已移除，历史研究只支持查看")
     session_key = tasks.session_key(task_id)
+    inline_goal = tasks.is_inline_goal(row)
     if not tasks.is_inline_research(row):
         session_store.set_conv_archived(session_key, False)
     prompt_text = turn_text if turn_text is not None else row["prompt"]
@@ -575,11 +576,14 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     # 并且能继续用文字追问(续聊直接走 web 发消息路径的 converse(),见 web.py)。
     source_access = approval_retry.source_access if approval_retry else tasks.automatic_access(row)
     handoff_text = engine_replay.remote_task_handoff(session_key, row) if model_handoff else ""
-    turn_id = session_store.start_turn(session_key, prompt_text, source_access=source_access)
+    if inline_goal:
+        source_access = {**source_access, 'inline_goal_id': task_id, 'inline_goal_run': row['run_version']}
+    turn_id = session_store.start_turn(session_key, '' if inline_goal else prompt_text, source_access=source_access)
     from . import dispatch as dispatching
 
+    coordinate = dispatching.enabled() and not inline_goal
     execution_id = None
-    if dispatching.enabled() and turn_id is not None:
+    if coordinate and turn_id is not None:
         execution_id = dispatching.begin(session_key, turn_id, source_access)
     sdk_session_id: str | None = None
     chosen_at_start = ""
@@ -595,7 +599,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     budget_exceeded = False
     tool_calls = 0  # 本轮顶层工具调用次数(子代理内部的不算),记进运行指标
     started_at = time.monotonic()
-    token_budget, over_daily = _token_budget(row)
+    token_budget, over_daily = _source_token_budget(row) if inline_goal else _token_budget(row)
     goal = tasks.goal_state(row)
     evidence = goals.Evidence(goal['criterion']) if goal else None
     reviewed = False
@@ -680,7 +684,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         def track_usage(tokens):
             nonlocal used_tokens
             used_tokens = max(used_tokens, tokens)
-            if dispatching.enabled():
+            if coordinate:
                 dispatching.record_usage(session_key, turn_id, used_tokens, execution_id=execution_id)
                 _, refused = dispatching.limit_budget(session_key, token_budget, row.get("origin", "chat"))
                 if refused:
@@ -695,7 +699,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             execution['disallowed_tools'] = ['Agent', 'Task', 'mcp__vococo__dispatch_session',
                                              'mcp__vococo__delegate_to_agent', 'mcp__vococo__continue_session',
                                              'mcp__vococo__dispatch_task', 'mcp__vococo__run_subagent',
-                                             'mcp__vococo__add_cron_job', 'mcp__vococo__update_cron_job']
+                                             'mcp__vococo__add_cron_job', 'mcp__vococo__update_cron_job',
+                                             'mcp__vococo__restart_self']
         if model_handoff:
             if not (shared.alive() and model_handoff.matches(session_key)
                     and session_store.active_source_access(session_key) == source_access):
@@ -729,24 +734,33 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             )
 
     # 登记本轮属于哪个任务会话:审批闸据此把要批的操作推到 Web 任务会话、记审批记录/待批队列
-    task_session_token = danger.set_task_session(session_key, inherit_pending=not (approval_retry or model_handoff))
+    task_session_token = danger.set_task_session(session_key, inherit_pending=not (approval_retry or model_handoff),
+                                                isolate_grants=inline_goal)
     replay_token = danger.approval_replay.set(replay) if replay else None
     retry_token = danger.approval_retry_active.set(bool(approval_retry))
     from ..gateway import clarify
 
     source_token = None
+    chat_token = None
     try:
+        if inline_goal and (adapter := clarify.background_adapter()):
+            chat_token = clarify.set_current(session_key, adapter, tasks.conversation_id(row))
         sink = task_events.create_stream_sink(session_key)
         shared.sink = sink
         if turn_id is not None:
             source_token = clarify.bind_turn(session_key, turn_id, model=shared.chosen_model or config.MODEL)
-        effective_cwd = row.get("review_cwd") if row.get("execution_profile") == "review" else await worktree.execution_cwd_for_task(row["cwd"], task_id)
+        if inline_goal:
+            effective_cwd = await worktree.execution_cwd(session_key)
+        else:
+            effective_cwd = row.get("review_cwd") if row.get("execution_profile") == "review" else await worktree.execution_cwd_for_task(row["cwd"], task_id)
         cwd_token = danger.set_cwd(
             effective_cwd,
             project_root=row["cwd"] if effective_cwd != row["cwd"] else None,
         )
         timeout_min = _timeout_min(row)
         if goal:
+            if timeout_min > 0:
+                goal['deadline'] = min(goal['deadline'], row['created_at'] + timeout_min * 60)
             remaining = goal['deadline'] - time.time()
             if remaining <= 0 or token_budget <= 0:
                 error_note = '持续目标时限或 token 预算已用尽，未执行。'
@@ -770,6 +784,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     finally:
         if source_token is not None:
             clarify.unbind_turn(session_key, turn_id, source_token)
+        if chat_token is not None:
+            clarify.reset_current(chat_token)
         if cwd_token is not None:
             danger.reset_cwd(cwd_token)
         if replay_token is not None:
@@ -796,7 +812,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     try:
         tasks.set_run_metrics(task_id, used_tokens, time.monotonic() - started_at, tool_calls)
-        if dispatching.enabled():
+        if coordinate:
             dispatching.record_usage(session_key, turn_id, used_tokens, execution_id=execution_id)
     except Exception as exc:  # noqa: BLE001 —— 指标只是统计,写失败不影响任务收尾
         print(f"[task_runner] 运行指标记账失败:{exc}", flush=True)
@@ -805,11 +821,16 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     result_text = result_text or draft_text
     if budget_exceeded and status != "cancelled":
         status = "failed"
-        note = _budget_recovery_note(used_tokens, token_budget)
-        clean_text, _ = _split_summary_tag(result_text)
-        result_text = f"{clean_text}\n\n{note}".strip()
-        timeline.text(f"\n\n{note}")
-        error_note = "本轮 token 预算已用尽，未自动续跑；先核对外部回执，再拆分未完成项续接；压缩不恢复额度"
+        if goal:
+            total = goal['used'] + used_tokens
+            error_note = (f"持续目标触及 token 预算（累计已用 {total:,} / {goal['budget']:,}；"
+                          f"本段上限 {token_budget:,}）。已保留进度，先核对未确认的写入，再接着做未完成的部分。")
+        else:
+            note = _budget_recovery_note(used_tokens, token_budget)
+            clean_text, _ = _split_summary_tag(result_text)
+            result_text = f"{clean_text}\n\n{note}".strip()
+            timeline.text(f"\n\n{note}")
+            error_note = "本轮 token 预算已用尽，未自动续跑；先核对外部回执，再拆分未完成项续接；压缩不恢复额度"
 
     if over_daily and not result_text:
         result_text = over_daily
@@ -836,8 +857,13 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         clean_text = goal_review.strip_marker(clean_text)
         stored_text = f'{clean_text}\n\n{note}' if clean_text else note
         error_note = note if status == 'failed' else ''
+        if inline_goal:
+            suffix = f'\n\n{note}' if shared.draft else stored_text
+            timeline.text(suffix)
+            await shared.send('text', suffix)
         if turn_id is not None:
-            session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key)
+            session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key,
+                                      failed=inline_goal and status in ('failed', 'cancelled'))
         ok = tasks.finish_goal_segment(row, goal, status, stored_text, note)
         if ok and status == 'queued':
             shared.record_usage(final_reply)
@@ -845,7 +871,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             await task_events.emit_checkpoint(task_id, sink, final_reply, turn_id)
             if approval_retry:
                 approval_retry.finish('answered' if replay and replay.succeeded else 'verify_required')
-            if dispatching.enabled():
+            if coordinate:
                 dispatching.finish(session_key, 'done')
             if _running.get(task_id) is asyncio.current_task():
                 _running.pop(task_id, None)
@@ -892,7 +918,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     if final_reply is not None and (not model_handoff or status == "done"):
         shared.record_usage(final_reply)
-    _record_agent_run(task_id, status, turn_id)
+    if not inline_goal:
+        _record_agent_run(task_id, status, turn_id)
     # 终态真正落库后才交出所有权；收尾异常仍由本轮 done callback 兜底。
     if _running.get(task_id) is asyncio.current_task():
         _running.pop(task_id, None)
@@ -904,7 +931,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     # 自动调度显式 fresh；人工续接不能继承历史调度与派发者的通知策略。
     event = Completion(session_key, status, stored_text, turn_id) if turn_text is not None and not fresh else None
-    if dispatching.enabled():
+    if coordinate:
         dispatching.finish(session_key, status)
     await task_events.emit_terminal(task_id, sink=sink, reply=reply, turn_id=turn_id, completion_event=event)
 
@@ -1106,7 +1133,8 @@ def cancel(task_id: str) -> bool:
         return False
     from . import dispatch as dispatching
 
-    stopped_children = dispatching.cancel_session(row["session_key"]) if dispatching.enabled() else False
+    stopped_children = (dispatching.enabled() and not tasks.is_inline_goal(row)
+                        and dispatching.cancel_session(row['session_key']))
     if tasks.cancel_waiting_goal(row):
         _notify_activity(task_id)
         return True

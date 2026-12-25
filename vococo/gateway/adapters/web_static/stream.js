@@ -953,6 +953,16 @@ function handleEvent(e){
     }else if(e.conv===S.conv) reloadHistory(true);
     return;
   }
+  if(e.type==="message" && e.preserve_reply){
+    if(e.conv===S.conv){
+      if(S.histLoading!==e.conv) addBubble("ai", e.text, undefined, undefined, true);
+      (S.historyRefreshPending||={})[e.conv]=true;
+      if(!S.live[e.conv]) flushHistoryRefresh(e.conv);
+    }else{
+      delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
+    }
+    return; // 普通命令气泡；不结束回复、不收起审批。
+  }
   // send_image 工具中途发的图(mid_turn):这一轮还没结束,后面还会有正文/工具事件。
   // 按 STREAMY 事件一样只挂进气泡/回放缓冲,不能走下面"回合结束"那一套(未读标记/
   // 清空回放缓冲/刷新侧栏),否则会把还没说完的这一轮拦腰截断成两条气泡。

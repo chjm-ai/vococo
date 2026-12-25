@@ -9,7 +9,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from vococo import config
 from vococo.core import goal_review, goals, task_events, task_runner, tasks
 from vococo.core.agent import AgentReply, Done, ToolFinished, ToolInput
-from vococo.gateway import core, notice_actions
+from vococo.gateway import clarify, core, notice_actions
+from vococo.gateway.adapters.base import Incoming
 from vococo.memory import notices, session_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
@@ -32,7 +33,7 @@ def env(isolated, monkeypatch):
         tasks._DB.close()
 
 
-@pytest.mark.parametrize('suffix', ['', '\n限时：0', '\n限时：121', '\n预算：500001', '\n验收：文件 extra.md 包含 完成'])
+@pytest.mark.parametrize('suffix', ['', '\n限时：0', '\n限时：1441', '\n预算：5000001', '\n验收：文件 extra.md 包含 完成'])
 def test_parse_limits_and_requires_one_criterion(suffix):
     raw = '检查导入\n验收：文件 report.md 包含 完成' + suffix
     if suffix:
@@ -42,7 +43,20 @@ def test_parse_limits_and_requires_one_criterion(suffix):
         title, state = goals.parse(raw)
         assert title == '检查导入'
         assert state['criterion'] == {'file': 'report.md', 'contains': '完成'}
-        assert (state['minutes'], state['budget']) == (90, 200000)
+        assert (state['minutes'], state['budget']) == (720, 2_000_000)
+
+
+def test_goal_keeps_making_progress_past_eight_segments(tmp_path):
+    _, override = goals.parse('整理全部产品\n限时：1440\n预算：5000000')
+    assert (override['minutes'], override['budget']) == (1440, 5_000_000)
+    _, state = goals.parse('整理全部产品')
+    for step in range(20):
+        evidence = goals.Evidence(state['criterion'])
+        evidence.actions.add(f'verified-action-{step}')
+        assert goals.checkpoint(state, evidence, str(tmp_path), 70_000, blocked=False)[0] == 'queued'
+    assert (state['steps'], state['used']) == (20, 1_400_000)
+    for expected in ('queued', 'failed'):
+        assert goals.checkpoint(state, evidence, str(tmp_path), 100, blocked=False)[0] == expected
 
 
 @pytest.mark.parametrize('target', ['../outside', '.env', '/tmp/a', 'a/../b'])
@@ -85,13 +99,16 @@ async def _wait_for_task(task_id):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('case, expected', [('verify', 'done'), ('stall', 'failed'), ('budget', 'failed'),
-                                            ('chain_cap', 'failed'), ('waiting', 'failed'), ('stop', 'cancelled')])
+                                            ('chain_cap', 'failed'), ('deadline_cap', 'failed'),
+                                            ('waiting', 'failed'), ('stop', 'cancelled')])
 async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monkeypatch, case, expected):
     if case == 'chain_cap':
         from vococo.core import dispatch
 
         monkeypatch.setattr(dispatch, 'enabled', lambda: True)
         monkeypatch.setenv('VOCOCO_TASK_CHAIN_TOKEN_BUDGET', '15')
+    if case == 'deadline_cap':
+        monkeypatch.setattr(config, 'CHAT_TASK_TIMEOUT_MIN', 1)
     calls = []
     started = asyncio.Event()
     terminal = []
@@ -122,9 +139,16 @@ async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monk
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
     final = await _wait_for_task(row['id'])
     assert final['status'] == expected, final['result_full']
-    assert calls == {'verify': [200000, 199990], 'stall': [200000, 199990], 'budget': [15],
-                     'chain_cap': [15, 5], 'waiting': [200000], 'stop': [200000]}[case]
-    assert terminal == [row['id']]
+    assert calls == {'verify': [2_000_000, 1_999_990], 'stall': [2_000_000, 1_999_990], 'budget': [15],
+                     'chain_cap': [15, 5], 'deadline_cap': [2_000_000, 1_999_990],
+                     'waiting': [2_000_000], 'stop': [2_000_000]}[case]
+    if case == 'deadline_cap':
+        assert tasks.goal_state(final)['deadline'] == final['created_at'] + 60
+    if case == 'budget':
+        assert '累计 15 / 15' in final['result_full']
+    assert terminal == []  # 原会话已有完成回复，不再走派发任务的通知与状态卡。
+    assert row['session_key'] == owner and not tasks.task_for_session(owner)
+    assert all(t['user'] == '' for t in session_store.load_history(owner))
     if case == 'waiting':
         assert '等待处理' in goals.command('', owner, config.MODEL, 'goal-test')
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
@@ -154,7 +178,7 @@ async def test_web_commands_and_send_route(env, monkeypatch):
         assert goal and goal['status'] == 'queued'
         state = tasks.goal_state(goal)
         assert state['criterion'] == {'auto': True}
-        assert (state['minutes'], state['budget']) == (90, 200000)
+        assert (state['minutes'], state['budget']) == (720, 2_000_000)
 
 
 @pytest.mark.anyio
@@ -203,6 +227,71 @@ async def test_one_line_goal_requires_independent_review_of_fresh_receipts(env, 
 
 
 @pytest.mark.anyio
+async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(env, monkeypatch):
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    monkeypatch.setattr(clarify, '_bg_adapter', adapter)
+    monkeypatch.setattr(adapter, '_push_notify', lambda **_: None)
+    started, go = asyncio.Event(), asyncio.Event()
+    owner = config.resolve_session_key('web', 'goal-inline')
+    calls = 0
+
+    async def stream(*_args, cwd=None, session_key=None, **_kwargs):
+        nonlocal calls
+        calls += 1
+        ctx = clarify.current()
+        assert ctx.session_key == owner == session_key and ctx.chat_id == 'goal-inline'
+        if calls == 1:
+            yield ToolInput('Read', 'step', {'file_path': 'input.md'})
+            yield ToolFinished('Read', True, '第一段核对', 'step')
+            started.set()
+            await go.wait()
+            assert session_store.active_source_access(owner)['inline_goal_id']
+            path = Path(cwd, 'photo.png')
+            path.write_bytes(b'synthetic image')
+            assert await adapter.send_image(ctx.chat_id, path) is None
+        else:
+            Path(cwd, 'report.md').write_text('核对完成')
+        yield Done(AgentReply(f'完成第 {calls} 段', [], None, False))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    await runner._handle(adapter, Incoming('web', 'goal-inline', '/goal 写报告\n验收：文件 report.md 包含 核对完成', manual_web=True))
+    await asyncio.wait_for(started.wait(), 3)
+    row = tasks.latest_goal(owner)
+    assert row['session_key'] == owner and not tasks.task_for_session(owner)
+    assert row['id'] not in {r['id'] for r in tasks.list_recent_for_source()}
+    assert '已执行' in await asyncio.wait_for(runner._handle(
+        adapter, Incoming('web', 'goal-inline', '/goal', manual_web=True)), .5)
+    assert adapter._live['goal-inline']['frames']
+    go.set()
+    assert (await _wait_for_task(row['id']))['status'] == 'done'
+    events = [json.loads(raw) for _, raw in adapter._buffer]
+    assert not any(e['type'] == 'task_update' for e in events)
+    for name in ('start', 'tool_end', 'done'):
+        assert {e['conv'] for e in events if e['type'] == name} == {'goal-inline'}
+    assert len([e for e in events if e['type'] == 'done']) == 2
+    assert 'goal-inline' not in adapter._live
+    hist = session_store.load_history(owner)
+    assert [t['user'] for t in hist if t['user']] == ['/goal 写报告\n验收：文件 report.md 包含 核对完成', '/goal']
+    assert any('独立验收通过' in e.get('text', '') for e in events if e['type'] == 'text')
+    assert any('独立验收通过' in t['assistant'] for t in hist)
+    assert [t['user'] for t in hist if t.get('ai_images')] == ['']
+
+
+@pytest.mark.anyio
+async def test_inline_goal_restart_does_not_add_duplicate_interruption(env):
+    key = 'web:restart-goal'
+    row = tasks.create('目标', '写报告', origin='chat', kind='goal', goal={'inline': True}, source_session_key=key)
+    assert tasks.set_status(row['id'], 'running')
+    state = tasks.get(row['id'])
+    session_store.start_turn(key, '', source_access={'inline_goal_id': row['id'], 'inline_goal_run': state['run_version']})
+    session_store.recover_interrupted_turns()
+    await task_runner.heal_after_restart()
+    assert tasks.get(row['id'])['status'] == 'failed'
+    assert len(session_store.load_history(key)) == 1
+
+
+@pytest.mark.anyio
 async def test_goal_transcript_is_not_a_task_completion_channel(env):
     _, state = goals.parse('交付\n验收：文件 report.md 包含 完成')
     row = tasks.create('目标', '交付', origin='chat', kind='goal', goal=state)
@@ -215,15 +304,23 @@ async def test_goal_transcript_is_not_a_task_completion_channel(env):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('kind,label', [('approval', '允许一次'), ('ask', '继续')])
-async def test_goal_late_answer_does_not_issue_grant_or_consume_notice(env, monkeypatch, kind, label):
+@pytest.mark.parametrize('inline', [True, False])
+async def test_goal_late_answer_does_not_issue_grant_or_consume_notice(env, monkeypatch, kind, label, inline):
     from vococo.tools import danger
 
     _, state = goals.parse('交付\n验收：文件 report.md 包含 完成')
-    row = tasks.create('目标', '交付', origin='chat', kind='goal', goal=state)
+    row = tasks.create('目标', '交付', origin='chat', kind='goal', goal={**state, 'inline': inline},
+                       source_session_key='web:old-approval')
+    key = row['session_key']
+    turn_id = None
+    if inline:
+        turn_id = session_store.start_turn(key, '', source_access={'inline_goal_id': row['id']})
+        session_store.finish_turn(turn_id, '已停止', session_key=key)
+        session_store.append(key, '另一个问题', '普通回复')
     granted = []
     monkeypatch.setattr(danger, 'grant_once', lambda *args: granted.append(args))
-    notice_id = notices.add(session_key=row['session_key'], kind=kind, prompt='是否继续？',
-                            status='expired', options=[label])
+    notice_id = notices.add(session_key=key, kind=kind, prompt='是否继续？',
+                            status='expired', options=[label], source_turn_id=turn_id)
     result = await notice_actions.act(notice_id, label)
     assert not result['ok'] and not granted
     assert notices.get(notice_id)['status'] == 'expired'
