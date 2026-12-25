@@ -295,6 +295,38 @@ def test_late_click_on_old_button(resumed):
     _ = nid
 
 
+def test_live_approval_button_cannot_be_answered_from_another_session(isolated):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from vococo.gateway.run import GatewayRunner, Incoming
+
+    async def scenario():
+        runner = GatewayRunner([])
+        adapter = SimpleNamespace(send=AsyncMock())
+        original = Incoming(platform="web", chat_id="original", text="")
+        p = clarify.register(original.session_key, ["允许一次", "拒绝"],
+                             notice={"kind": "approval", "prompt": "确认删除指定块"})
+        command = f"/clarify {p.clarify_id} 0"
+        other = Incoming(platform="web", chat_id="other", text=command)
+        assert await runner._try_clarify(adapter, other)
+        assert not p.event.is_set()
+        assert "不属于当前会话" in adapter.send.call_args.args[1]
+        original.text = command
+        assert await runner._try_clarify(adapter, original)
+        assert await clarify.wait(p.clarify_id, 1) == "允许一次"
+
+    anyio.run(scenario)
+
+
+def test_expired_block_confirmation_does_not_restart_task(resumed):
+    reason = danger.LARK_BLOCK_PATCH_REASONS["block_delete"]
+    nid = notices.add(session_key="web:main", kind="approval", prompt="删除指定块？", reason=reason,
+                      options=["允许一次", "拒绝"], status="expired")
+    result = anyio.run(notice_actions.act, nid, "允许一次")
+    assert not result["ok"] and "重新发起" in result["error"] and not resumed
+
+
 def test_other_button_after_dismiss_does_not_prompt_for_text(isolated):
     from vococo.gateway.run import GatewayRunner, Incoming
 

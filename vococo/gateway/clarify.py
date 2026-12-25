@@ -323,19 +323,19 @@ def has_pending(session_key: str) -> bool:
     return bool(_by_session.get(session_key))
 
 
-def mark_awaiting_text(clarify_id: str) -> bool:
+def mark_awaiting_text(clarify_id: str, *, session_key: str | None = None) -> bool:
     """用户点了「其他」→ 标记等待打字。"""
     p = _pending.get(clarify_id)
-    if p is None:
+    if p is None or (session_key is not None and p.session_key != session_key):
         return False
     p.awaiting_text = True
     return True
 
 
-def resolve_button(clarify_id: str, token: str) -> bool:
+def resolve_button(clarify_id: str, token: str, *, session_key: str | None = None) -> bool:
     """按钮点击:token 是选项序号(0-based)→ 映射成选项文本后解除。"""
     p = _pending.get(clarify_id)
-    if p is None:
+    if p is None or (session_key is not None and p.session_key != session_key):
         return False
     if token.isdigit() and p.choices and 0 <= int(token) < len(p.choices):
         return resolve(clarify_id, p.choices[int(token)])

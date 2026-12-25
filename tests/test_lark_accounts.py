@@ -117,6 +117,69 @@ async def test_managed_document_uses_selected_account_without_fallback(setup_lar
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("background", [False, True])
+async def test_delete_section_preserves_neighbours_and_requires_live_confirmation(setup_lark, monkeypatch, background):
+    from vococo.gateway import clarify
+
+    agent, _, _ = setup_lark
+    key = danger.current_session_key()
+    if background:
+        key = tasks.create("删除历史章节", "删除指定块", agent_id=agent["id"], source_session_key=key)["session_key"]
+    target = "https://tenant.feishu.cn/docx/docA"
+    args = {"operation": "update", "mode": "block_delete", "doc": target + "?next=/wiki/otherDoc", "revision_id": 29,
+            "start_block_id": "oldTitle", "end_block_id": "oldVideo"}
+    blocks = ["keepBefore", "oldTitle", "oldVideo", "keepAfter"]
+    writes, prompts = [], []
+
+    async def invoke(_binary, argv, content, _directory):
+        assert argv[:2] == ["--profile", "yue"]
+        if argv[3] == "+fetch":
+            return {"ok": True, "data": {"document": {"ids": blocks, "revision_id": 29 + len(writes)}}}
+        writes.append(argv)
+        assert not content and "--content" not in argv and "overwrite" not in argv
+        assert argv[argv.index("--doc") + 1] == target
+        assert argv[argv.index("--revision-id") + 1] == "29"
+        first = blocks.index(argv[argv.index("--start-block-id") + 1])
+        last = blocks.index(argv[argv.index("--end-block-id") + 1])
+        del blocks[first:last + 1]
+        return {"ok": True, "data": {"result": "success", "updated_blocks_count": last - first + 1}}
+
+    async def present_choice(session_key, choice):
+        assert session_key == key and "删除飞书文档指定块" in choice.prompt
+        assert all(value in choice.prompt for value in ("oldTitle", "oldVideo", "29", target))
+        assert "otherDoc" not in choice.prompt and len(choice.options) == 2
+        _, clarify_id, index = choice.options[1 if not prompts else 0][0].split()
+        prompts.append(choice)
+        assert clarify.resolve_current_button(session_key, clarify_id, index)
+
+    monkeypatch.setattr(lark_documents, "_invoke", invoke)
+    change(agent, [binding("yue")])
+    assert "只读" in (await lark_documents.execute(args))["content"][0]["text"]
+    change(agent, [binding("yue", "write")])
+    permissions.set_session(key, "full")
+    adapter = SimpleNamespace(present_choice=present_choice)
+    monkeypatch.setattr(config, "BG_APPROVAL_QUIET", "")
+    monkeypatch.setattr(clarify, "background_adapter", lambda: adapter)
+    task_session = danger.set_task_session(key) if background else None
+    front = None if background else clarify.set_current(key, adapter, key, turn_id=1)
+    task_turn = clarify.bind_turn(key, 1) if background else None
+    try:
+        before = await lark_documents.execute({"operation": "fetch", "doc": "docA", "detail": "with-ids"})
+        assert "oldVideo" in before["content"][0]["text"]
+        assert "未批准" in (await lark_documents.execute(args))["content"][0]["text"] and not writes
+        assert not (await lark_documents.execute(args))["isError"]
+        after = await lark_documents.execute({"operation": "fetch", "doc": "docA", "detail": "with-ids"})
+    finally:
+        if task_turn is not None:
+            clarify.unbind_turn(key, 1, task_turn)
+            danger.reset_task_session(task_session)
+        if front is not None:
+            clarify.reset_current(front)
+    assert len(writes) == 1 and len(prompts) == 2
+    assert json.loads(after["content"][0]["text"])["data"]["document"]["ids"] == ["keepBefore", "keepAfter"]
+
+
+@pytest.mark.anyio
 async def test_reassigned_profile_fails_closed_and_must_be_rebound(setup_lark):
     agent, profiles, calls = setup_lark
     change(agent, [binding("yue")])
