@@ -32,8 +32,8 @@ def test_video_command_only_inserts_controlled_preview(video_request):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("approved", [False, True])
-async def test_bound_video_requires_single_use_approval(monkeypatch, video_request, approved):
-    account = {"profile": "work"}
+async def test_bound_video_uses_normal_document_approval(monkeypatch, video_request, approved):
+    account = {"profile": "work", "identity": "work-user"}
     monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: account)
     monkeypatch.setattr(lark, "video_snapshot", AsyncMock(return_value=b"video"))
     authorize = AsyncMock(return_value=approved)
@@ -44,7 +44,8 @@ async def test_bound_video_requires_single_use_approval(monkeypatch, video_reque
     result = await lark.execute({**video_request, "profile": "work"})
     assert result["isError"] is not approved
     approval = authorize.call_args
-    assert approval.kwargs["once_only"] is True
+    assert approval.args[0] == "写入飞书文档"
+    assert approval.kwargs["once_only"] is False
     assert all(x in approval.args[1] for x in ("work", "docx123", "blk123", "video_sha256"))
     assert video_request["video_path"] not in approval.args[1]
     if approved:
@@ -55,8 +56,43 @@ async def test_bound_video_requires_single_use_approval(monkeypatch, video_reque
 
 
 @pytest.mark.anyio
+async def test_late_video_approval_only_matches_original_upload(isolated, monkeypatch, video_request):
+    from vococo.gateway import clarify
+    from vococo.memory import notices
+
+    account = {"profile": "work", "identity": "work-user"}
+    snapshot = AsyncMock(return_value=b"video")
+    cli = AsyncMock(return_value={"ok": True, "data": {"result": "success", "document": {
+        "new_blocks": [{"block_type": "file", "block_id": "blk456", "block_token": "file123"}]}}})
+    monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: account)
+    monkeypatch.setattr(lark, "video_snapshot", snapshot)
+    monkeypatch.setattr(lark, "run_cli", cli)
+    monkeypatch.setattr(clarify, "background_adapter", lambda: None)
+    key = "web:test-video-approval"
+    token = lark.danger.set_task_session(key)
+    try:
+        assert (await lark.execute(video_request))["isError"]
+        notice, = notices.list_open()
+        assert notice["session_key"] == key and notice["operation_key"]
+        lark.danger.grant_once(key, notice["reason"], notice["operation_key"])
+        assert (await lark.execute({**video_request, "doc": "otherDoc"}))["isError"]
+        snapshot.return_value = b"different-video"
+        assert (await lark.execute(video_request))["isError"]
+        snapshot.return_value = b"video"
+        account["identity"] = "different-user"
+        assert (await lark.execute(video_request))["isError"]
+        cli.assert_not_awaited()
+        account["identity"] = "work-user"
+        assert not (await lark.execute(video_request))["isError"]
+        cli.assert_awaited_once()
+    finally:
+        lark.danger.reset_task_session(token)
+        lark.danger.clear_session_approvals(key)
+
+
+@pytest.mark.anyio
 async def test_video_without_attachment_receipt_is_not_success(monkeypatch, video_request):
-    monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: {"profile": "work"})
+    monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: {"profile": "work", "identity": "work-user"})
     monkeypatch.setattr(lark, "video_snapshot", AsyncMock(return_value=b"video"))
     monkeypatch.setattr(lark.danger, "require_approval", AsyncMock(return_value=True))
     cli = AsyncMock(return_value={"ok": True, "data": {"result": "success", "warnings": ["upload failed"]}})

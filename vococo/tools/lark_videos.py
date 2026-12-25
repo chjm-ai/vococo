@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from . import danger
 from .artifacts import snapshot
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -65,10 +66,8 @@ def normalize_video(filename: str, data: bytes) -> bytes:
 
 
 async def video_snapshot(path: str) -> bytes:
-    from ..gateway import clarify
-
-    ctx = clarify.current()
-    if ctx is None or not ctx.session_key:
+    session_key = danger.current_session_key()
+    if not session_key:
         raise ValueError("缺少当前会话，不能读取视频。")
-    filename, data = await snapshot(path, ctx.session_key)
+    filename, data = await snapshot(path, session_key)
     return await asyncio.to_thread(normalize_video, filename, data)

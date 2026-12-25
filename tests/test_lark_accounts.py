@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 from vococo import config
-from vococo.core import execution, lark_accounts, tasks, worktree
+from vococo.core import execution, lark_accounts, permissions, tasks, worktree
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.memory import agents, session_store
 from vococo.tools import danger, lark_documents
@@ -393,6 +393,65 @@ async def test_dispatched_table_attachment_keeps_workspace_and_approval_checks(s
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "background", "approved"), [
+    ("full", False, True), ("full", True, True),
+    ("standard", True, False), ("standard", True, True),
+])
+async def test_bound_video_respects_session_permission(setup_lark, monkeypatch, mode, background, approved):
+    from vococo.gateway import clarify
+    from vococo.tools import lark_videos
+
+    agent, _, _ = setup_lark
+    change(agent, [binding("yue", "write")])
+    key = agents.main_session_key(agent)
+    if background:
+        key = tasks.create("文档视频", "上传授权视频", agent_id=agent["id"], source_session_key=key)["session_key"]
+    workspace = execution.policy_for_session(key).workspace
+    clip = workspace / "tmp" / "clip.mp4"
+    clip.write_bytes(b"fixture-video")
+    permissions.set_session(key, mode)
+    monkeypatch.setattr(lark_videos, "normalize_video", lambda name, data: data)
+    cli = AsyncMock(return_value={"ok": True, "data": {"result": "success", "document": {
+        "new_blocks": [{"block_type": "file", "block_id": "blkA", "block_token": "fileA"}]}}})
+    monkeypatch.setattr(lark_documents, "run_cli", cli)
+    prompts = []
+
+    async def present_choice(session_key, choice):
+        assert session_key == key and "写入飞书文档" in choice.prompt
+        cli.assert_not_awaited()
+        prompts.append(choice)
+        answer = "允许一次" if approved else "拒绝"
+        command = next(command for command, label in choice.options if label.endswith(answer))
+        _, clarify_id, index = command.split()
+        assert clarify.resolve_current_button(session_key, clarify_id, index)
+
+    adapter = SimpleNamespace(present_choice=present_choice)
+    monkeypatch.setattr(clarify, "background_adapter", lambda: adapter)
+    monkeypatch.setattr(config, "BG_APPROVAL_QUIET", "")
+    front = None if background else clarify.set_current(key, adapter, key)
+    task_session = danger.set_task_session(key) if background else None
+    cwd = danger.set_cwd(str(workspace))
+    try:
+        result = await lark_documents.execute({
+            "operation": "insert_video", "doc": "docA", "block_id": "blkA", "video_path": str(clip),
+        })
+    finally:
+        danger.reset_cwd(cwd)
+        if front is not None:
+            clarify.reset_current(front)
+        if task_session is not None:
+            danger.reset_task_session(task_session)
+    assert len(prompts) == (1 if mode == "standard" else 0)
+    assert result["isError"] is not approved
+    if approved:
+        cli.assert_awaited_once()
+        assert cli.call_args.kwargs["video"] == b"fixture-video"
+    else:
+        assert "未批准" in result["content"][0]["text"]
+        cli.assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monkeypatch):
     agent, _, calls = setup_lark
     change(agent, [binding("yue", "write")])
@@ -438,7 +497,8 @@ def test_table_read_classification_and_rejects_invalid_writes():
 
 
 @pytest.mark.anyio
-async def test_attachment_removal_ignores_session_approval(setup_lark, monkeypatch):
+async def test_attachment_removal_ignores_full_access_and_session_approval(setup_lark, monkeypatch):
+    permissions.set_session(danger.current_session_key(), "full")
     single = AsyncMock(return_value=False)
     monkeypatch.setattr(danger, "_approve_continuation", single)
     danger._mark_session_approved(danger.current_session_key(), "移除飞书表格附件")

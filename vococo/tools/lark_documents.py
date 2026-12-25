@@ -308,15 +308,17 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
                      account: dict, *, write: bool, remove: bool = False, video: bytes | None = None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     if write:
-        reason = ("上传飞书文档视频" if video is not None else "移除飞书表格附件" if remove else
+        reason = ("移除飞书表格附件" if remove else
                   "写入飞书表格" if "table_command" in args else "写入飞书文档")
         details = {k: v for k, v in args.items() if k not in {"image_path", "video_path"}}
         if image is not None:
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
         if video is not None:
             details.update(video_sha256=hashlib.sha256(video).hexdigest(), video_bytes=len(video))
-        detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False)
-        if not await danger.require_approval(reason, detail, once_only=remove or video is not None):
+        detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False, sort_keys=True)
+        # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
+        immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
+        if not await danger.require_approval(reason, detail, once_only=remove, immutable_tool=immutable_tool):
             raise ValueError("未批准，未写入飞书。")
     media = {} if video is None else {"video": video}
     result = await run_cli(argv, content, image, account=account, write=write, **media)
@@ -426,7 +428,7 @@ lark_document = tool(
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"
     "拒绝软链/敏感文件/越界；生成受控XML插入，不接受任意XML或远程资源。"
     "insert_video 用于绑定可写账号，在 block_id 后插入单个预览视频；传 doc、video_path、block_id，"
-    "可选 title/revision_id。仅接受授权本地文件，H.264 MP4≤64MiB，可含 AAC 音轨，每次上传单独审批。"
+    "可选 title/revision_id。仅接受授权本地文件，H.264 MP4≤64MiB，可含 AAC 音轨，沿用文档写入审批规则。"
     "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
     "其他附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
