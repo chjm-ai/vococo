@@ -178,14 +178,22 @@ def allow_routine_write(key: str, account: dict) -> bool:
         return False
     if ctx and ctx.session_key == key and ctx.human_web and not access:
         return select(for_session(key), account["profile"], write=True) == account
-    task = tasks.task_for_session(key)
+    inline_id = access.get("inline_goal_id")
+    task = tasks.get(inline_id) if inline_id else tasks.task_for_session(key)
     if (not task or task.get("kind") != "goal" or task.get("origin") != "chat"
             or task.get("dispatch_platform") != "web" or task.get("status") != "running"):
         return False
     source = task.get("source_session_key") or ""
+    if inline_id:
+        turn = clarify.get_context()
+        if (not turn or turn.session_key != key or turn.turn_id is None or not tasks.is_inline_goal(task)
+                or source != key or access.get("inline_goal_run") != task["run_version"]):
+            return False
+    elif source == key:
+        return False
     captured = tasks.automatic_access(task)
     if ((source != config.SESSION_KEY and not source.startswith(("web:", "session:")))
-            or source == key or captured.get("session") != source
+            or captured.get("session") != source
             or not danger._lark_policy_source_allowed(key, access, captured)
             or any(s.get(flag) for s in (access, captured) for flag in
                    ("remote_brain", "cross_session_delivery", "agy_continuation", "denied"))):

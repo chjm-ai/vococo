@@ -661,6 +661,38 @@ async def test_attachment_removal_uses_direct_policy_only_for_exact_targets(setu
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("edit", ["update", "remove", "stale-source"])
+async def test_inline_goal_rechecks_live_origin_before_table_write(setup_lark, edit):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue", "write")])
+    key = agents.main_session_key(agent)
+    access = tasks.capture_source_access(key)
+    task = tasks.create("更新表格", "更新指定记录", origin="chat", dispatch_platform="web",
+                        kind="goal", goal={"inline": True}, agent_id=agent["id"],
+                        source_session_key=key, source_access=access)
+    assert tasks.set_status(task["id"], "running")
+    version = tasks.get(task["id"])["run_version"]
+    turn_id = session_store.start_turn(key, "", source_access={
+        **access, "inline_goal_id": task["id"], "inline_goal_run": version + (edit == "stale-source"),
+    })
+    context = clarify.bind_turn(key, turn_id)
+    target = {"base-token": "baseA", "table-id": "tblA"}
+    args = (table_call("base.record-remove-attachment", {
+        **target, "record-id": "recA", "field-id": "fldA", "file-token": "fileA",
+    }) if edit == "remove" else table_call("base.record-batch-update", {
+        **target, "json": {"update_records": {"recA": {"规格": "棉"}}},
+    }))
+    try:
+        result = await lark_documents.execute(args)
+    finally:
+        clarify.unbind_turn(key, turn_id, context)
+    assert result["isError"] is (edit == "stale-source")
+    assert calls.exists() is (edit != "stale-source")
+
+
+@pytest.mark.anyio
 async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monkeypatch):
     agent, _, calls = setup_lark
     change(agent, [binding("yue", "write")])

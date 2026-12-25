@@ -1938,6 +1938,8 @@ async def _approve(
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading="此操作需要单次确认", allow_task_confirmation=allow_task_confirmation)
     if access.get('inline_goal_id'):
+        if (decision := bound_lark_decision(LARK_ROUTINE_DECISION)) is not None:
+            return decision
         # 共享聊天呈现，不共享旧补批或会话批量许可；只批准目标现场这一笔。
         return await _approve_continuation(reason, detail, tool, operation_key, done,
                                            heading='持续目标需要单次确认')
