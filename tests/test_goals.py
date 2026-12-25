@@ -33,7 +33,7 @@ def env(isolated, monkeypatch):
         tasks._DB.close()
 
 
-@pytest.mark.parametrize('suffix', ['', '\n限时：0', '\n限时：121', '\n预算：500001', '\n验收：文件 extra.md 包含 完成'])
+@pytest.mark.parametrize('suffix', ['', '\n限时：0', '\n限时：1441', '\n预算：5000001', '\n验收：文件 extra.md 包含 完成'])
 def test_parse_limits_and_requires_one_criterion(suffix):
     raw = '检查导入\n验收：文件 report.md 包含 完成' + suffix
     if suffix:
@@ -43,7 +43,20 @@ def test_parse_limits_and_requires_one_criterion(suffix):
         title, state = goals.parse(raw)
         assert title == '检查导入'
         assert state['criterion'] == {'file': 'report.md', 'contains': '完成'}
-        assert (state['minutes'], state['budget']) == (90, 200000)
+        assert (state['minutes'], state['budget']) == (720, 2_000_000)
+
+
+def test_goal_keeps_making_progress_past_eight_segments(tmp_path):
+    _, override = goals.parse('整理全部产品\n限时：1440\n预算：5000000')
+    assert (override['minutes'], override['budget']) == (1440, 5_000_000)
+    _, state = goals.parse('整理全部产品')
+    for step in range(20):
+        evidence = goals.Evidence(state['criterion'])
+        evidence.actions.add(f'verified-action-{step}')
+        assert goals.checkpoint(state, evidence, str(tmp_path), 70_000, blocked=False)[0] == 'queued'
+    assert (state['steps'], state['used']) == (20, 1_400_000)
+    for expected in ('queued', 'failed'):
+        assert goals.checkpoint(state, evidence, str(tmp_path), 100, blocked=False)[0] == expected
 
 
 @pytest.mark.parametrize('target', ['../outside', '.env', '/tmp/a', 'a/../b'])
@@ -86,13 +99,16 @@ async def _wait_for_task(task_id):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('case, expected', [('verify', 'done'), ('stall', 'failed'), ('budget', 'failed'),
-                                            ('chain_cap', 'failed'), ('waiting', 'failed'), ('stop', 'cancelled')])
+                                            ('chain_cap', 'failed'), ('deadline_cap', 'failed'),
+                                            ('waiting', 'failed'), ('stop', 'cancelled')])
 async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monkeypatch, case, expected):
     if case == 'chain_cap':
         from vococo.core import dispatch
 
         monkeypatch.setattr(dispatch, 'enabled', lambda: True)
         monkeypatch.setenv('VOCOCO_TASK_CHAIN_TOKEN_BUDGET', '15')
+    if case == 'deadline_cap':
+        monkeypatch.setattr(config, 'CHAT_TASK_TIMEOUT_MIN', 1)
     calls = []
     started = asyncio.Event()
     terminal = []
@@ -123,8 +139,13 @@ async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monk
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
     final = await _wait_for_task(row['id'])
     assert final['status'] == expected, final['result_full']
-    assert calls == {'verify': [200000, 199990], 'stall': [200000, 199990], 'budget': [15],
-                     'chain_cap': [15, 5], 'waiting': [200000], 'stop': [200000]}[case]
+    assert calls == {'verify': [2_000_000, 1_999_990], 'stall': [2_000_000, 1_999_990], 'budget': [15],
+                     'chain_cap': [15, 5], 'deadline_cap': [2_000_000, 1_999_990],
+                     'waiting': [2_000_000], 'stop': [2_000_000]}[case]
+    if case == 'deadline_cap':
+        assert tasks.goal_state(final)['deadline'] == final['created_at'] + 60
+    if case == 'budget':
+        assert '累计 15 / 15' in final['result_full']
     assert terminal == []  # 原会话已有完成回复，不再走派发任务的通知与状态卡。
     assert row['session_key'] == owner and not tasks.task_for_session(owner)
     assert all(t['user'] == '' for t in session_store.load_history(owner))
@@ -157,7 +178,7 @@ async def test_web_commands_and_send_route(env, monkeypatch):
         assert goal and goal['status'] == 'queued'
         state = tasks.goal_state(goal)
         assert state['criterion'] == {'auto': True}
-        assert (state['minutes'], state['budget']) == (90, 200000)
+        assert (state['minutes'], state['budget']) == (720, 2_000_000)
 
 
 @pytest.mark.anyio

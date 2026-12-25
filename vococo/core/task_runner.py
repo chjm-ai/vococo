@@ -759,6 +759,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         )
         timeout_min = _timeout_min(row)
         if goal:
+            if timeout_min > 0:
+                goal['deadline'] = min(goal['deadline'], row['created_at'] + timeout_min * 60)
             remaining = goal['deadline'] - time.time()
             if remaining <= 0 or token_budget <= 0:
                 error_note = '持续目标时限或 token 预算已用尽，未执行。'
@@ -819,11 +821,16 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     result_text = result_text or draft_text
     if budget_exceeded and status != "cancelled":
         status = "failed"
-        note = _budget_recovery_note(used_tokens, token_budget)
-        clean_text, _ = _split_summary_tag(result_text)
-        result_text = f"{clean_text}\n\n{note}".strip()
-        timeline.text(f"\n\n{note}")
-        error_note = "本轮 token 预算已用尽，未自动续跑；先核对外部回执，再拆分未完成项续接；压缩不恢复额度"
+        if goal:
+            total = goal['used'] + used_tokens
+            error_note = (f"持续目标触及 token 预算（累计已用 {total:,} / {goal['budget']:,}；"
+                          f"本段上限 {token_budget:,}）。已保留进度，先核对未确认的写入，再接着做未完成的部分。")
+        else:
+            note = _budget_recovery_note(used_tokens, token_budget)
+            clean_text, _ = _split_summary_tag(result_text)
+            result_text = f"{clean_text}\n\n{note}".strip()
+            timeline.text(f"\n\n{note}")
+            error_note = "本轮 token 预算已用尽，未自动续跑；先核对外部回执，再拆分未完成项续接；压缩不恢复额度"
 
     if over_daily and not result_text:
         result_text = over_daily
