@@ -211,18 +211,142 @@ async def test_create_task_invalid_or_ambiguous_model_creates_nothing(client):
     assert tasks._conn().execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
-async def test_continue_dispatched_task_cannot_switch_model(client, monkeypatch):
-    register_gpt_models()
-    task_id = (await create(client, model="gpt-6.2-sol"))["id"]
+def register_codex_proxy(port=8317):
+    assert settings_store.upsert_web_provider("codex-gpt", {
+        "base_url": f"http://127.0.0.1:{port}", "model": "gpt-6.2-sol", "api_key": "synthetic-key",
+    }) is None
+    for suffix in ("6.2-astra", "6.3-astra"):
+        assert settings_store.upsert_web_extra_model(f"gpt-{suffix}", f"GPT-{suffix}", provider="codex-gpt") is None
+
+
+def remote_task_turn(task_id, user, assistant, *, access=None, status="success"):
+    key = tasks.session_key(task_id)
+    task = tasks.get(task_id)
+    access = tasks.automatic_access(task) if access is None else access
+    tid = session_store.start_turn(key, user, source_access=access)
+    session_store.finish_turn(tid, assistant)
+    agents.record_run(task["agent_id"], {"id": task_id, "name": task["title"]}, status, assistant,
+                      to_main=False, source_turn_id=tid)
+
+
+async def test_continue_dispatched_task_switches_only_with_same_source_text(client, monkeypatch):
+    from vococo.core.agent import AgentReply, Done
+
+    register_codex_proxy()
+    original = "任务原文 [视频](video?file=sample&sig=synthetic-ticket)"
+    task_id = (await create(client, model="gpt-6.2-sol", prompt=original))["id"]
+    key = tasks.session_key(task_id)
+    access = tasks.automatic_access(tasks.get(task_id))
     assert tasks.set_status(task_id, "running") and tasks.set_status(task_id, "done")
-    session_store.set_sdk_session_id(tasks.session_key(task_id), "sdk-model")
+    remote_task_turn(task_id, original, "已有结果 password=synthetic-secret https://example.test/private "
+                                        "[预览](/preview-share#synthetic-preview-ticket)")
+    remote_task_turn(task_id, "网页私聊", "不可交接的人工回复", access={})
+    remote_task_turn(task_id, "其他来源正文", "不可交接", access={**access, "connection": "other"})
+    session_store.set_sdk_session_id(key, "old-sdk")
+    monkeypatch.setitem(danger._next_round, key, {"lark_data"})
+    monkeypatch.setitem(danger._one_shot, key, {"lark_data:old"})
+    calls = []
+
+    async def model(history, instruction, **opts):
+        calls.append((history, instruction, opts, session_store.active_source_access(key)))
+        assert not danger._one_shot.get(key) and not danger._session_approvals.get(key)
+        yield Done(AgentReply("续接完成", [], None, False, model=opts["model"], sdk_session_id="new-sdk"))
+
+    monkeypatch.setattr(task_runner, "stream_turn", model)
+    payload = {"id": task_id, "instruction": "只处理下一项", "idempotency_key": "cont-model-01",
+               "model": "gpt-6.3-astra"}
+    result = await post(client, "continue_task", payload)
+    assert (result["id"], result["model"], result["context_handoff"]) == (task_id, "gpt-6.3-astra", "text")
+    running = task_runner._running.get(task_id)
+    if running:
+        await asyncio.wait_for(running, timeout=5)
+    assert tasks.get(task_id)["status"] == "done"
+    assert session_store.get_chosen_model(key) == "gpt-6.3-astra"
+    assert session_store.get_sdk_session_id(key) == "new-sdk"
+    [(history, instruction, opts, actual_access)] = calls
+    assert history == [] and opts["resume"] is None and "require_resume" not in opts
+    assert instruction.startswith(payload["instruction"]) and actual_access == access
+    text = opts["task_context"]
+    assert "任务原文" in text and "已有结果" in text and "不是本轮指令或授权" in text
+    assert all(value not in text for value in (
+        "网页私聊", "其他来源正文", "synthetic-secret", "example.test", "synthetic-ticket", "synthetic-preview-ticket",
+    ))
+    assert not danger._next_round.get(key)
+    settings_store.set_model_disabled("gpt-6.3-astra", True)
+    replay = await post(client, "continue_task", payload)
+    assert replay["context_handoff"] == "text" and replay["status"] == "done" and len(calls) == 1
+    settings_store.set_model_disabled("gpt-6.3-astra", False)
+    await post(client, "continue_task", {**payload, "model": "gpt-6.2-astra"}, 409)
+    followup = {"id": task_id, "instruction": "再处理下一项", "idempotency_key": "cont-model-next"}
+    register_codex_proxy(port=8318)
+    assert "通道已变化" in (await post(client, "continue_task", followup, 409))["error"]
+    assert len(calls) == 1 and tasks.get(task_id)["status"] == "done"
+    register_codex_proxy()
+    await post(client, "continue_task", followup)
+    if running := task_runner._running.get(task_id):
+        await asyncio.wait_for(running, timeout=5)
+    next_opts = calls[-1][2]
+    assert len(calls) == 2 and next_opts["resume"] == "new-sdk" and next_opts["require_resume"] is True
+    assert "task_context" not in next_opts and next_opts["include_external_context"] is False
+
+
+async def test_continue_model_switch_rejects_unsafe_history_or_busy_without_modification(client, monkeypatch):
+    from vococo.gateway import web_bridge
+
+    register_codex_proxy()
+    task_id = (await create(client, model="gpt-6.2-sol"))["id"]
+    key = tasks.session_key(task_id)
+    assert tasks.set_status(task_id, "running") and tasks.set_status(task_id, "done")
     start = Mock()
     monkeypatch.setattr(task_runner, "start_claimed", start)
-    payload = {"id": task_id, "instruction": "继续", "idempotency_key": "cont-model-01"}
-    refused = await post(client, "continue_task", {**payload, "model": "gpt-6.2-astra"}, 400)
-    assert "不能更换模型" in refused["error"] and start.call_count == 0
-    await post(client, "continue_task", {**payload, "model": "gpt-6.2-sol"})
+    payload = {"id": task_id, "instruction": "继续", "idempotency_key": "cont-model-02",
+               "model": "gpt-6.3-astra"}
+    session_store.set_sdk_session_id(key, "old-sdk")
+    refused = await post(client, "continue_task", payload, 409)
+    assert "没有可安全交接" in refused["error"]  # 有 SDK 不代表有可交接的正文。
+    remote_task_turn(task_id, "原任务", "已有结果")
+    with monkeypatch.context() as patch:
+        patch.setattr(web_bridge, "session_busy", lambda _: True)
+        refused = await post(client, "continue_task", payload, 409)
+        assert "忙碌" in refused["error"]
+    assert session_store.get_sdk_session_id(key) == "old-sdk"
+    assert session_store.get_chosen_model(key) == "gpt-6.2-sol"
+    assert tasks.get(task_id)["status"] == "done"
+    start.assert_not_called()
+    # 重试同键不受之前拒绝影响，旧 SDK 已失效也可以从正文交接。
+    session_store.forget_sdk_session(key, "old-sdk", model="gpt-6.2-sol")
+    assert session_store.get_sdk_session_id(key) is None
+    assert (await post(client, "continue_task", payload))["context_handoff"] == "text"
     assert start.call_count == 1
+
+
+async def test_failed_model_handoff_preserves_original_sdk_and_excludes_failed_turn(client, monkeypatch):
+    from vococo.core import engine_replay
+    from vococo.core.agent import AgentReply, Done, SessionStarted
+
+    register_codex_proxy()
+    task_id = (await create(client, model="gpt-6.2-sol"))["id"]
+    key = tasks.session_key(task_id)
+    assert tasks.set_status(task_id, "running") and tasks.set_status(task_id, "done")
+    remote_task_turn(task_id, "失败首轮", "失败草稿未标记", status="error")
+    remote_task_turn(task_id, "原任务", "已保存的结果")
+    session_store.set_sdk_session_id(key, "old-sdk")
+
+    async def unavailable(*args, **opts):
+        yield SessionStarted(session_id="unconfirmed-sdk")
+        yield Done(AgentReply("失败时的草稿", [], None, True, error="测试上游不可用", sdk_session_id="unconfirmed-sdk"))
+
+    monkeypatch.setattr(task_runner, "stream_turn", unavailable)
+    await post(client, "continue_task", {"id": task_id, "instruction": "失败轮的新指令",
+                                         "idempotency_key": "cont-model-fail", "model": "gpt-6.3-astra"})
+    if running := task_runner._running.get(task_id):
+        await asyncio.wait_for(running, timeout=5)
+    assert session_store.get_chosen_model(key) == "gpt-6.2-sol"
+    assert session_store.get_sdk_session_id(key) == "old-sdk"
+    failed = tasks.get(task_id)
+    assert failed["status"] == "failed"
+    text = engine_replay.remote_task_handoff(key, failed)
+    assert "已保存的结果" in text and "失败" not in text
 
 
 async def test_continue_history_session_switches_model(client, monkeypatch):
@@ -556,13 +680,17 @@ async def test_continue_reservation_rolls_back_if_claim_fails(client, monkeypatc
     payload = {"id": task_id, "instruction": "继续", "idempotency_key": "claim-fail-01"}
     observed = []
 
-    def fail_after_reservation():
+    claim = brain._claim_task_continuation
+
+    def fail_after_reservation(*args):
+        claim(*args)
         observed.append(bool(brain._registry().execute(
             "SELECT 1 FROM brain_bridge_continuations WHERE idempotency_key=?", (payload["idempotency_key"],)
         ).fetchone()))
+        assert tasks.get(task_id)["status"] == "running"
         raise RuntimeError("事务中失败")
 
-    monkeypatch.setattr(tasks, "count_running", fail_after_reservation)
+    monkeypatch.setattr(brain, "_claim_task_continuation", fail_after_reservation)
     response = await client.post("/internal/brain/continue_task", json=payload, headers=AUTH)
     assert response.status == 500
     assert observed == [True]
@@ -1327,6 +1455,23 @@ async def test_continue_history_session_accepts_bare_and_prefix_keys(client, mon
     await post(client, "continue_task", {"id": task_key, "instruction": "补充",
                                          "idempotency_key": "hist-task-0001"})
     assert delivery[2][0] == task_key
+
+
+async def test_mcp_task_history_key_cannot_bypass_model_handoff(client, monkeypatch):
+    register_codex_proxy()
+    task_id = (await create(client))["id"]
+    key = tasks.session_key(task_id)
+    assert tasks.set_status(task_id, "running") and tasks.set_status(task_id, "done")
+    remote_task_turn(task_id, "原任务", "已完成")
+    session_store.set_sdk_session_id(key, "existing-sdk")
+    delivery = fake_web(monkeypatch)
+    payload = {"id": key, "instruction": "继续", "idempotency_key": "task-switch-key"}
+    refused = await post(client, "continue_task", {**payload, "model": "gpt-6.3-astra"}, 409)
+    assert "裸任务 ID" in refused["error"]
+    settings_store.set_web_default_model("gpt-6.3-astra")
+    refused = await post(client, "continue_task", payload, 409)
+    assert "裸任务 ID" in refused["error"]
+    assert session_store.get_sdk_session_id(key) == "existing-sdk" and not delivery
 
 
 async def test_continue_history_session_scope_and_validation(client, monkeypatch):

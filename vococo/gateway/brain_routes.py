@@ -143,7 +143,7 @@ def _number(data: dict, key: str, default: int, maximum: int, minimum: int = 0) 
     return value
 
 
-def _model_choice(data: dict) -> str:
+def _model_choice(data: dict, *, include_disabled: bool = False) -> str:
     """把可选的 model 参数解析成唯一规范 ID；省略时返回空串(沿用默认模型)。
 
     只认模型面板里当前可用的档位。歧义、不可用、Antigravity 一律报错——调用方
@@ -157,7 +157,7 @@ def _model_choice(data: dict) -> str:
     from .. import providers
     from .core import MODEL_CHOICES
 
-    candidates = providers.available_models(MODEL_CHOICES)
+    candidates = providers.available_models(MODEL_CHOICES, include_disabled=include_disabled)
     hits = providers.match_models_by_text(value, candidates)
     if not hits:
         _reject(400, f"model 不可用：{value}；可用模型：{'、'.join(item[0] for item in candidates)}")
@@ -379,15 +379,16 @@ def _continue_task(data: dict, agent: dict, _connection: str = "") -> dict:
     target = _text(data, "id", 512)  # 裸 ID 或完整 key
     instruction = _text(data, "instruction", 60000)
     key = _idempotency_key(data)
-    model = _model_choice(data)
     existing = _registry().execute(
-        "SELECT kind FROM brain_bridge_continuations WHERE idempotency_key=?", (key,)
+        "SELECT kind,outcome,content_hash FROM brain_bridge_continuations WHERE idempotency_key=?", (key,)
     ).fetchone()
+    model_input = data.get("model")
+    model = _continuation_model(data, existing, instruction)
     # 执行侧已存在的完整会话 key(web:/task:/session:)按历史会话处理;其余先按派发任务
     # 续接,查不到再按会话解析。裸 ID 永远不会被当作派发任务创建。
     if existing is not None:
         if existing["kind"] == "task":
-            return _continue_dispatched_task(target, instruction, key, model)
+            return _continue_dispatched_task(target, instruction, key, model, model_input=model_input)
         return _continue_history_session(data, agent, target, instruction, key, _connection, model)
     # 完整会话 key 一律按历史会话处理(非法形态由解析处报 400),不当作派发任务。
     if target.startswith(("web:", "task:", "session:")):
@@ -396,8 +397,23 @@ def _continue_task(data: dict, agent: dict, _connection: str = "") -> dict:
     record = _registry().execute(
         "SELECT 1 FROM brain_bridge_tasks WHERE task_id=?", (target,)).fetchone()
     if record:
-        return _continue_dispatched_task(target, instruction, key, model)
+        return _continue_dispatched_task(target, instruction, key, model, model_input=model_input)
     return _continue_history_session(data, agent, target, instruction, key, _connection, model)
+
+
+def _continuation_model(data: dict, existing, instruction: str) -> str:
+    if not existing or existing["kind"] != "task":
+        return _model_choice(data)
+    model_input = data.get("model")
+    recorded = _task_continuation_metadata(existing)
+    if recorded and model_input in (recorded["model_input"], recorded["model"]):
+        return recorded["model"]
+    # 旧记录只有摘要。若原样传的是规范 ID，删除候选后仍能核对已受理请求。
+    if not recorded and isinstance(model_input, str):
+        model_id = model_input.strip()
+        if model_id and _continuation_digest(instruction, model_id) == existing["content_hash"]:
+            return model_id
+    return _model_choice(data, include_disabled=True)  # 只查询已存在的键，不允许用已隐藏模型开始新轮。
 
 
 def _continue_replay(existing, target: str, digest: str) -> None:
@@ -408,53 +424,84 @@ def _continue_replay(existing, target: str, digest: str) -> None:
         _reject(409, "续接状态不确定，请检查原会话，不要更换幂等键重试")
 
 
-def _continue_dispatched_task(target: str, instruction: str, key: str, model: str = "") -> dict:
-    task = _owned_task(_text({"id": target}, "id", 128))
-    if model:
-        current_model = session_store.get_chosen_model(tasks.session_key(task["id"])) or config.MODEL
-        if model != current_model:
-            # 换模型必然丢掉可恢复的 SDK 会话，续接就无法延续原上下文。
-            _reject(400, f"续接已派发任务不能更换模型（当前 {current_model}）；请用 create_task 新派一个指定模型的任务")
+def _task_continuation_metadata(row) -> dict:
+    # 任务和历史会话按 kind 分开：只有任务的 outcome 存受理参数，历史会话存投递结果。
+    return json.loads(row["outcome"]) if row["outcome"] else {}
+
+
+def _task_continuation_view(task: dict, instruction: str, handoff: bool) -> dict:
+    result = {**_task_view(task, {}), "continuation": "accepted", "continuation_instruction": _clean(instruction)}
+    if handoff:
+        result["context_handoff"] = "text"  # 已受理正文交接，不代表执行完成。
+    return result
+
+
+def _task_continuation_plan(task: dict, model: str) -> tuple[str, task_runner.ModelHandoff | None]:
+    from . import clarify, web_bridge
+
+    key = tasks.session_key(task["id"])
+    if (task["status"] not in tasks.TERMINAL_STATUSES or task_runner.session_busy(key)
+            or web_bridge.session_busy(key) or key in clarify._active_sessions or clarify.has_pending(key)):
+        _reject(409, "任务或其会话忙碌，不会打断，请稍后查询")
+    if session_store.is_deleted_web_session(key):
+        _reject(409, "原任务会话已删除，不能继续")
+    if tasks.count_running() >= config.TASK_MAX_CONCURRENCY:
+        _reject(409, "任务并发已满，请稍后重试")
+    current = session_store.get_chosen_model(key) or config.MODEL
+    if model and model != current:
+        try:
+            return model, task_runner.ModelHandoff.prepare(task, model)
+        except ValueError as exc:
+            _reject(409, str(exc))
+    if not session_store.get_sdk_session_id(key):
+        _reject(409, "原任务没有可恢复的模型会话，不能保证延续上下文")
+    try:
+        task_runner.remote_task_resume_route(key, current)
+    except ValueError as exc:
+        _reject(409, str(exc))
+    return current, None
+
+
+def _claim_task_continuation(conn, task: dict, instruction: str, key: str, digest: str,
+                             model: str, metadata: dict) -> None:
+    task_id = task["id"]
+    changed = conn.execute(
+        "UPDATE tasks SET status='running', run_version=run_version+1, updated_at=?, model=?, "
+        "result_full='', result_summary='', progress_note='' WHERE id=? AND status=? AND run_version=?",
+        (time.time(), model, task_id, task["status"], task["run_version"]),
+    ).rowcount
+    if not changed:
+        _reject(409, "任务状态已改变，请稍后查询")
+    conn.execute("UPDATE brain_bridge_tasks SET cancel_requested=0 WHERE task_id=?", (task_id,))
+    conn.execute(
+        "INSERT INTO brain_bridge_continuations "
+        "(idempotency_key,target_id,kind,agent_id,task_id,content_hash,state,instruction,run_version,outcome) "
+        "VALUES (?, ?, 'task', ?, ?, ?, 'accepted', ?, ?, ?)",
+        (key, task_id, bridge_agent_id(), task_id, digest, instruction, task["run_version"] + 1,
+         json.dumps(metadata) if metadata else ""),
+    )
+
+
+def _continue_dispatched_task(target: str, instruction: str, key: str, model: str,
+                              *, model_input: str | None) -> dict:
+    task_id = _text({"id": target}, "id", 128)
     digest = _continuation_digest(instruction, model)
     conn = _registry()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
+        task = _owned_task(task_id)
         old = conn.execute("SELECT * FROM brain_bridge_continuations WHERE idempotency_key=?", (key,)).fetchone()
         if old:
-            _continue_replay(old, task["id"], digest)
-            current = _owned_task(task["id"])
-            if old["run_version"] != current["run_version"]:
+            _continue_replay(old, task_id, digest)
+            if old["run_version"] != task["run_version"]:
                 _reject(409, "任务已进入其他轮次，请查看原会话历史")
-            return {**_task_view(current, {}), "continuation": "accepted",
-                    "continuation_instruction": _clean(instruction)}
-        current = tasks.get(task["id"])
-        conn.execute(
-            "INSERT INTO brain_bridge_continuations "
-            "(idempotency_key,target_id,kind,agent_id,task_id,content_hash,state,instruction,run_version) "
-            "VALUES (?, ?, 'task', ?, ?, ?, 'accepted', ?, ?)",
-            (key, task["id"], bridge_agent_id(), task["id"], digest, instruction, current["run_version"] + 1),
-        )
-        if current["status"] not in tasks.TERMINAL_STATUSES or task["id"] in task_runner._running:
-            _reject(409, "任务仍在运行或排队，不会打断，请稍后查询")
-        if tasks.count_running() >= config.TASK_MAX_CONCURRENCY:
-            _reject(409, "任务并发已满，请稍后重试")
-        if not session_store.get_sdk_session_id(tasks.session_key(task["id"])):
-            _reject(409, "原任务没有可恢复的模型会话，不能保证延续上下文")
-        changed = conn.execute(
-            "UPDATE tasks SET status='running', run_version=run_version+1, updated_at=?, "
-            "result_full='', result_summary='', progress_note='' WHERE id=? AND status=? AND run_version=?",
-            (time.time(), task["id"], current["status"], current["run_version"]),
-        ).rowcount
-        if not changed:
-            _reject(409, "任务状态已改变，请稍后查询")
-        conn.execute("UPDATE brain_bridge_tasks SET cancel_requested=0 WHERE task_id=?", (task["id"],))
-    # 续接会按会话当前选定的模型跑：先刷新任务行里的计划模型，running 期间回执不报旧模型。
-    tasks.set_run_model(
-        task["id"], session_store.get_chosen_model(tasks.session_key(task["id"])) or config.MODEL
-    )
-    task_runner.start_claimed(task, instruction)
-    return {**_task_view(_owned_task(task["id"]), {}), "continuation": "accepted",
-            "continuation_instruction": _clean(instruction)}
+            return _task_continuation_view(task, instruction, bool(_task_continuation_metadata(old).get("handoff")))
+        planned_model, handoff = _task_continuation_plan(task, model)
+        metadata = {"model_input": model_input, "model": model, "handoff": handoff is not None} if model else {}
+        _claim_task_continuation(conn, task, instruction, key, digest, planned_model, metadata)
+    options = {"model_handoff": handoff} if handoff else {}
+    task_runner.start_claimed(task, instruction, **options)
+    return _task_continuation_view(_owned_task(task_id), instruction, handoff is not None)
 
 
 def _session_candidate_keys(target: str) -> list[str]:
@@ -573,6 +620,12 @@ def _continue_history_session(data: dict, agent: dict, target: str, instruction:
             if not sessions.is_queued_instruction(session_key, text):
                 return {**result, "status": "unknown", "message": "未确认执行结果，请核对原会话，不要重发。"}
             return result
+        # 派单换模必须走任务执行器的同源交接，不能通过会话 key 走网页模型切换。
+        if task and (model or effective != (current or config.MODEL)) and conn.execute(
+            "SELECT 1 FROM brain_bridge_tasks WHERE task_id=?", (task["id"],),
+        ).fetchone():
+            _owned_task(task["id"])
+            _reject(409, "派发任务指定或切换模型时，请用裸任务 ID 续接")
         if current.startswith("codex-native:") or (model and current.startswith("agy-native:") and model != current):
             _reject(409, "不能通过续接变更原生通道，请在网页确认模型交接。")
         web_source = _web_dispatch_source.get()

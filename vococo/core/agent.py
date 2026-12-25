@@ -939,6 +939,7 @@ async def stream_turn(
     replay: engine_replay.Replay | None = None,
     task_context: str = "",
     expected_route: str | None = None,
+    include_external_context: bool = True,
     on_terminal: Callable[[str, bool], None] | None = None,
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
@@ -1048,8 +1049,12 @@ async def stream_turn(
     # 思考深度按模型分别保存。老版本/手改配置可能为该模型留了不支持的档位，
     # 此处宁可不传、交给供应商默认，也不能把未知参数发到第三方端点。
     selection_model = model or config.MODEL
-    if expected_route is not None and sdk_route_fingerprint(selection_model, (resolved_model, provider_env)) != expected_route:
-        raise ValueError("模型供应商或上游地址已变化，未发送原会话资料。")
+    bound_route = session_store.engine_context(session_key).get("task_handoff_route") if session_key and resume else None
+    pinned_routes = tuple(route for route in (expected_route, bound_route) if route is not None)
+    if pinned_routes:
+        route = sdk_route_fingerprint(selection_model, (resolved_model, provider_env))
+        if any(pin != route for pin in pinned_routes):
+            raise ValueError("模型供应商或上游地址已变化，未发送原会话资料。")
     recovery_review = isolated and expected_route is not None
     configured_window = configured_context_window(selection_model, resolved_model)
     turn_window = configured_window or context_window(resolved_model)
@@ -1337,7 +1342,7 @@ async def stream_turn(
                 )
         query_text = user_text
         external_revision = 0
-        if session_key and not isolated and not compact_only:
+        if include_external_context and session_key and not isolated and not compact_only:
             external_revision, external_results = session_store.external_context_state(session_key, use_resume)
             if external_results:
                 # 只补进本次真实 query，不清 resume、不重放/截断 SDK 的旧上下文。
