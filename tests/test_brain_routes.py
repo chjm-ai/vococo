@@ -123,16 +123,20 @@ async def test_create_task_model_choice_and_default_receipt(client):
 
 
 async def test_task_receipt_keeps_executed_model_after_later_session_model_switch(client):
-    """网页端事后打开/切换任务会话模型(只改 chosen_model)不能让回执改写历史执行模型。"""
+    """网页端事后打开/切换/追问任务会话不能让回执改写任务执行模型。"""
     register_gpt_models()
     picked = await create(client, model="gpt-6.2-sol")
     key = tasks.session_key(picked["id"])
+    tasks.set_run_model(picked["id"], "gpt-6.2-sol")
     assert tasks.set_status(picked["id"], "running") and tasks.set_status(picked["id"], "done")
     session_store.update_context(key, 10, 200000, "gpt-6.2-sol")
     session_store.set_chosen_model(key, "gpt-6.2-astra")
     result = await post(client, "get_task", {"id": picked["id"]})
     assert result["model"] == "gpt-6.2-sol"
     assert session_store.get_chosen_model(key) == "gpt-6.2-astra"
+    # 网页端在任务会话里追问并换模型：session_meta.model 被改写成追问模型，回执仍不变
+    session_store.update_context(key, 10, 200000, "gpt-6.2-astra")
+    assert (await post(client, "get_task", {"id": picked["id"]}))["model"] == "gpt-6.2-sol"
 
     default = await create(client, idempotency_key="request-0003")
     dkey = tasks.session_key(default["id"])
@@ -140,6 +144,60 @@ async def test_task_receipt_keeps_executed_model_after_later_session_model_switc
     session_store.update_context(dkey, 10, 200000, config.MODEL)
     session_store.set_chosen_model(dkey, "gpt-6.2-sol")
     assert (await post(client, "get_task", {"id": default["id"]}))["model"] == config.MODEL
+
+
+async def test_task_receipt_model_fallbacks_and_canonical_id(client):
+    register_gpt_models()
+    # queued：报创建时冻结的计划模型，不拿会话里残留的实际模型
+    queued = await create(client, model="gpt-6.2-sol", idempotency_key="request-0010")
+    session_store.update_context(tasks.session_key(queued["id"]), 10, 200000, "gpt-6.2-astra")
+    assert (await post(client, "get_task", {"id": queued["id"]}))["model"] == "gpt-6.2-sol"
+    # 排队中取消后再被网页切模型/追问：创建时冻结的计划模型不漂移
+    frozen = await create(client, model="gpt-6.2-sol", idempotency_key="request-0015")
+    assert tasks.set_status(frozen["id"], "cancelled")
+    fkey = tasks.session_key(frozen["id"])
+    session_store.set_chosen_model(fkey, "gpt-6.2-astra")
+    session_store.update_context(fkey, 10, 200000, "gpt-6.2-astra")
+    assert (await post(client, "get_task", {"id": frozen["id"]}))["model"] == "gpt-6.2-sol"
+    # 取消的任务没有自己记过实际模型：退回选定模型/全局默认
+    cancelled = await create(client, model="gpt-6.2-astra", idempotency_key="request-0011")
+    assert tasks.set_status(cancelled["id"], "cancelled")
+    assert (await post(client, "get_task", {"id": cancelled["id"]}))["model"] == "gpt-6.2-astra"
+    default_cancelled = await create(client, idempotency_key="request-0012")
+    assert tasks.set_status(default_cancelled["id"], "cancelled")
+    assert (await post(client, "get_task", {"id": default_cancelled["id"]}))["model"] == config.MODEL
+    # 历史任务(没有 tasks.model)：会话实际模型带日期后缀 → 映射回可回传的规范 ID
+    legacy = await create(client, model="gpt-6.2-sol", idempotency_key="request-0013")
+    tasks._conn().execute("UPDATE tasks SET model='' WHERE id=?", (legacy["id"],))
+    tasks._conn().commit()
+    assert tasks.set_status(legacy["id"], "running") and tasks.set_status(legacy["id"], "done")
+    session_store.update_context(tasks.session_key(legacy["id"]), 10, 200000, "gpt-6.2-sol-20260101")
+    assert (await post(client, "get_task", {"id": legacy["id"]}))["model"] == "gpt-6.2-sol"
+    # 映射不到候选的原始模型名原样返回，不猜测
+    odd = await create(client, model="gpt-6.2-sol", idempotency_key="request-0014")
+    tasks._conn().execute("UPDATE tasks SET model='' WHERE id=?", (odd["id"],))
+    tasks._conn().commit()
+    assert tasks.set_status(odd["id"], "running") and tasks.set_status(odd["id"], "done")
+    session_store.update_context(tasks.session_key(odd["id"]), 10, 200000, "some-upstream-model-2026")
+    assert (await post(client, "get_task", {"id": odd["id"]}))["model"] == "some-upstream-model-2026"
+
+
+async def test_continue_task_receipt_refreshes_planned_model(client, monkeypatch):
+    register_gpt_models()
+    task_id = (await create(client, model="gpt-6.2-sol"))["id"]
+    key = tasks.session_key(task_id)
+    tasks.set_run_model(task_id, "gpt-6.2-sol")
+    assert tasks.set_status(task_id, "running") and tasks.set_status(task_id, "done")
+    session_store.set_chosen_model(key, "gpt-6.2-astra")
+    session_store.set_sdk_session_id(key, "sdk-model")
+    start = Mock()
+    monkeypatch.setattr(task_runner, "start_claimed", start)
+    result = await post(client, "continue_task", {
+        "id": task_id, "instruction": "继续", "idempotency_key": "cont-model-02", "model": "gpt-6.2-astra",
+    })
+    assert result["continuation"] == "accepted" and result["model"] == "gpt-6.2-astra"
+    assert (await post(client, "get_task", {"id": task_id}))["model"] == "gpt-6.2-astra"
+    assert start.call_count == 1
 
 
 async def test_create_task_invalid_or_ambiguous_model_creates_nothing(client):

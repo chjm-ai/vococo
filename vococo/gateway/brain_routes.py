@@ -268,6 +268,8 @@ def _create_atomic(data: dict, agent: dict, connection: str = "") -> dict:
         if model:
             # 必须在任务起跑前写进 session_meta，执行器只认这里的会话模型。
             session_store.set_chosen_model(tasks.session_key(task["id"]), model)
+        # 创建时就冻结计划模型：排队中被取消/重启孤儿回收也不会受会话后来切模型影响。
+        conn.execute("UPDATE tasks SET model=? WHERE id=?", (model or config.MODEL, task["id"]))
         conn.execute(
             "INSERT INTO brain_bridge_tasks(task_id,agent_id,idempotency_key,payload,source_session_key) VALUES (?,?,?,?,?)",
             (task["id"], bridge_agent_id(), key, payload, access["session"]),
@@ -309,6 +311,16 @@ def _clean(text: str) -> str:
     )
 
 
+def _selectable_model(actual: str, preferred: str = "") -> str:
+    """实际执行模型名 → 可回传到 create_task/continue_task 的规范 ID；映射不唯一时原样返回。"""
+    from .. import providers
+    from .core import MODEL_CHOICES
+
+    return providers.canonical_model_choice(
+        actual, providers.available_models(MODEL_CHOICES), preferred
+    )
+
+
 def _task_view(task: dict, data: dict) -> dict:
     offset = _number(data, "offset", 0, 2**63 - 1)
     length = _number(data, "length", 8000, 8000, 1)
@@ -317,10 +329,18 @@ def _task_view(task: dict, data: dict) -> dict:
     end = offset + length
     agent_id = task.get("agent_id") or ""
     key = tasks.session_key(task["id"])
-    # 实际执行模型：已跑过的任务优先取 SDK 最近一轮真实回报的模型，网页端事后切换
-    # 会话模型不会重写它；queued 或还没执行过时退回会话选定模型/全局默认。
-    actual = session_store.get_actual_model(key) if task["status"] != "queued" else ""
-    model = actual or session_store.get_chosen_model(key) or config.MODEL
+    chosen = session_store.get_chosen_model(key)
+    stored = task.get("model") or ""
+    if stored:
+        # 任务自己记下的模型(创建时的计划模型或执行收尾时 SDK 回报的实际模型)，
+        # 网页端事后追问/切模型不会改写它。
+        model = stored
+    elif task["status"] == "queued":
+        model = chosen or config.MODEL
+    else:
+        # 历史任务没有 tasks.model 字段：退回会话最近一轮实际模型，取不到再退回选定/默认。
+        actual = session_store.get_actual_model(key)
+        model = _selectable_model(actual, chosen) if actual else (chosen or config.MODEL)
     return {"id": task["id"], "title": _clean(task["title"]), "status": task["status"],
             "model": model,
             "agent_id": agent_id, "agent": (_light_meta(agent_id) if agent_id else {}).get("name", ""),
@@ -428,6 +448,10 @@ def _continue_dispatched_task(target: str, instruction: str, key: str, model: st
         if not changed:
             _reject(409, "任务状态已改变，请稍后查询")
         conn.execute("UPDATE brain_bridge_tasks SET cancel_requested=0 WHERE task_id=?", (task["id"],))
+    # 续接会按会话当前选定的模型跑：先刷新任务行里的计划模型，running 期间回执不报旧模型。
+    tasks.set_run_model(
+        task["id"], session_store.get_chosen_model(tasks.session_key(task["id"])) or config.MODEL
+    )
     task_runner.start_claimed(task, instruction)
     return {**_task_view(_owned_task(task["id"]), {}), "continuation": "accepted",
             "continuation_instruction": _clean(instruction)}

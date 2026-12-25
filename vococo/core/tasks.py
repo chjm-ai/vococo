@@ -202,6 +202,9 @@ def _conn() -> sqlite3.Connection:
             ("last_tokens", "last_tokens INTEGER NOT NULL DEFAULT 0"),
             ("last_duration", "last_duration REAL NOT NULL DEFAULT 0"),
             ("last_tool_calls", "last_tool_calls INTEGER NOT NULL DEFAULT 0"),
+            # 任务自己最近一轮实际执行的模型(执行时写死)。会话的 session_meta.model
+            # 会被网页端追问改写，回执必须以任务这里记下的为准。
+            ("model", "model TEXT NOT NULL DEFAULT ''"),
         ):
             try:
                 _DB.execute(f"ALTER TABLE tasks ADD COLUMN {ddl}")
@@ -547,6 +550,13 @@ def set_run_metrics(task_id: str, tokens: int, duration: float, tool_calls: int)
         "UPDATE tasks SET last_tokens=?, last_duration=?, last_tool_calls=? WHERE id=?",
         (int(tokens), round(float(duration), 1), int(tool_calls), task_id),
     )
+    c.commit()
+
+
+def set_run_model(task_id: str, model: str) -> None:
+    """记下任务最近一轮实际执行的模型，供回执如实报告；网页端事后改会话模型不影响它。"""
+    c = _conn()
+    c.execute("UPDATE tasks SET model=? WHERE id=?", (model or "", task_id))
     c.commit()
 
 
