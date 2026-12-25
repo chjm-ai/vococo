@@ -101,6 +101,37 @@ async def test_search_uses_fixed_read_command_without_general_cli_approval(isola
 
 
 @pytest.mark.anyio
+async def test_wiki_view_query_does_not_change_document_routing(monkeypatch):
+    run = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(lark, "run_cli", run)
+    result = await lark.execute({"operation": "fetch", "doc": "https://tenant.feishu.cn/wiki/WikiA?view=abc"})
+    assert not result["isError"]
+    assert run.call_args.args[0][:4] == ["docs", "+fetch", "--doc", "https://tenant.feishu.cn/wiki/WikiA"]
+
+
+@pytest.mark.anyio
+async def test_base_resolution_failure_is_not_marked_resolved(monkeypatch):
+    monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: {"profile": "work"})
+    run = AsyncMock(return_value={"ok": False, "error": {"message": "没有访问权限"}})
+    monkeypatch.setattr(lark, "run_cli", run)
+    result = await lark.execute({"operation": "fetch", "doc": "https://tenant.feishu.cn/base/BaseA"})
+    assert result["isError"] and "resolved_via" not in json.loads(result["content"][0]["text"])
+    assert run.call_args.args[0][:2] == ["base", "+url-resolve"]
+
+
+@pytest.mark.anyio
+async def test_plain_document_fetch_reports_bitable_route_after_official_type_error(monkeypatch):
+    run = AsyncMock(return_value={"ok": False, "error": {"code": 3380002,
+                                                        "message": "Unsupported document type 'bitable'."}})
+    monkeypatch.setattr(lark, "run_cli", run)
+    result = await lark.execute({"operation": "fetch", "doc": "OpaqueToken"})
+    assert result["isError"]
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["error"]["code"] == 3380002 and "base.url-resolve" in payload["hint"]
+    run.assert_awaited_once()
+
+
+@pytest.mark.anyio
 async def test_block_edit_partial_result_preserves_upstream_evidence(monkeypatch):
     data = {"result": "partial_success", "document": {"revision_id": 10}, "updated_blocks_count": 1,
             "warnings": ["只删除了部分块"]}

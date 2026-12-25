@@ -1462,7 +1462,8 @@ def _managed_lark_guard(command: str) -> dict | None:
     if not profiles:
         return _deny("当前 Agent 没有绑定飞书账号，不能调用业务 CLI；请在 Agent 设置中绑定。")
     return _deny("当前 Agent 已启用飞书账号绑定。请用 lark_document 指定绑定账号，"
-                 "不能直接从 Bash 调用飞书业务命令或管理登录。")
+                 "不能直接从 Bash 调用飞书业务命令或管理登录。"
+                 "多维表格用 operation=table，先以 base.url-resolve 和原链接定位；不要用普通文档 fetch。")
 
 
 def _hard_guard(tool_name: str, tool_input: dict, cwd: str | None) -> dict | None:

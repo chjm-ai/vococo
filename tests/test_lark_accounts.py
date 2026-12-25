@@ -321,6 +321,47 @@ async def test_bound_base_resolve_is_read_only_and_uses_bound_profile(setup_lark
     approve.assert_not_awaited()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", [
+    "https://tenant.feishu.cn/base/BaseA?table=tblA&view=vewA",
+    "HTTPS://tenant.feishu.cn/base/BaseA?table=tblA&view=vewA",
+])
+async def test_fetch_base_link_guides_existing_session_back_to_table_workflow(setup_lark, monkeypatch, url):
+    agent, _, calls = setup_lark
+    approve = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    change(agent, [binding("yue", "write")])
+    result = await lark_documents.execute({"operation": "fetch", "doc": url})
+    assert not result["isError"]
+    data = json.loads(result["content"][0]["text"])
+    assert data["resolved_via"] == "base.url-resolve" and "base.record-batch-update" in data["hint"]
+    assert json.loads(calls.read_text())[-1] == f"--url={url}"
+    bad = await lark_documents.execute({"operation": "update", "doc": url, "content": "不要写入"})
+    assert bad["isError"] and "base.url-resolve" in bad["content"][0]["text"]
+    approve.assert_not_awaited()
+    target = {"base-token": "BaseA", "table-id": "tblA"}
+    assert not (await lark_documents.execute(table_call("base.record-list", target)))["isError"]
+    body = {"update_records": {"recA": {"规格": "棉"}}}
+    assert not (await lark_documents.execute(table_call("base.record-batch-update", {**target, "json": body})))["isError"]
+    assert not (await lark_documents.execute(table_call("base.record-get", {**target, "record-id": "recA"})))["isError"]
+    approve.assert_awaited_once()
+    sent = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert [argv[2:4] for argv in sent] == [["base", cmd] for cmd in
+                                           ("+url-resolve", "+record-list", "+record-batch-update", "+record-get")]
+
+
+@pytest.mark.anyio
+async def test_fetch_base_link_keeps_source_and_url_checks(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue")])
+    args = {"operation": "fetch", "doc": "https://tenant.feishu.cn/base/BaseA"}
+    assert (await lark_documents.execute({**args, "scope": "outline"}))["isError"]
+    assert (await lark_documents.execute({**args, "doc": "https://example.org/base/BaseA"}))["isError"]
+    monkeypatch.setattr(session_store, "active_source_access", lambda key: {"cross_session_delivery": True})
+    assert "不能借用" in (await lark_documents.execute(args))["content"][0]["text"]
+    assert not calls.exists()
+
+
 @pytest.mark.parametrize("url", [
     "https://third-party.invalid/wiki/WikiA", "http://tenant.feishu.cn/base/BaseA",
     "https://tenant.feishu.cn/sheets/SheetA", "https://x@tenant.feishu.cn/wiki/WikiA",

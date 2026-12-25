@@ -30,6 +30,9 @@ READ_OPERATIONS = frozenset({"fetch", "search", "table_capabilities"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
 _BLOCK_RANGE = {"start_block_id", "end_block_id"}
 _BLOCK_PATCHES = danger.LARK_BLOCK_PATCH_REASONS
+_BASE_HINT = ("这是多维表格，不是普通文档。请用 lark_document(operation=table, table_command=base.url-resolve, "
+              "table_options={url: 原表格链接}) 定位，再用 base.field-list / base.record-list 读表；"
+              "更新已有记录用 base.record-batch-update，不要改用 docs fetch 或 Bash。")
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
 _VIDEO = {"doc", "video_path", "block_id", "title", "revision_id"}
 
@@ -433,12 +436,36 @@ def _table_capabilities(args: dict) -> dict:
     return {"ok": True, "data": {"account_access": account["access"], **lark_tables.capabilities()}}
 
 
+def _looks_like_base_url(doc) -> bool:
+    if not isinstance(doc, str):
+        return False
+    url = urlsplit(doc)
+    # Wiki 链接的查询参数不能证明节点类型；只有明确的 /base/ 路径才自动转路由。
+    return url.scheme in {"https", "http"} and url.path.startswith("/base/")
+
+
+async def _resolve_misrouted_base(args: dict) -> dict:
+    if args.keys() - {"operation", "doc", "profile"}:
+        raise ValueError(_BASE_HINT)
+    table_args = {"operation": "table", "table_command": "base.url-resolve", "table_options": {"url": args["doc"]}}
+    if "profile" in args:
+        table_args["profile"] = args["profile"]
+    result = await _execute_table(table_args)
+    if result.get("ok") is True:
+        return {**result, "resolved_via": "base.url-resolve", "hint": _BASE_HINT}
+    return result
+
+
 async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict:
     operation = args.get("operation", "fetch")
     if operation == "table_capabilities":
         return _table_capabilities(args)
     if operation == "table":
         return await _execute_table(args)
+    if _looks_like_base_url(args.get("doc")):
+        if operation == "fetch":
+            return await _resolve_misrouted_base(args)
+        raise ValueError(_BASE_HINT)
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
     write = operation not in READ_OPERATIONS
     account = _managed_account(args.get("profile"), write=write)
@@ -470,6 +497,10 @@ async def execute(args: dict) -> dict:
     receipt = danger.ApprovalReceipt()
     try:
         result = await _execute_document(args, receipt)
+        error = result.get("error")
+        if (args.get("operation", "fetch") == "fetch" and result.get("ok") is False and isinstance(error, dict)
+                and error.get("code") == 3380002 and "'bitable'" in str(error.get("message", ""))):
+            result = {**result, "hint": _BASE_HINT}
         data = result.get("data")
         incomplete = isinstance(data, dict) and data.get("result") in {"partial_success", "failed"}
         succeeded = result.get("ok") is True and not incomplete
