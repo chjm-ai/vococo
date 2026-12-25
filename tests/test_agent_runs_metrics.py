@@ -35,14 +35,14 @@ async def _noop(*_a, **_k) -> None:
     return None
 
 
-def _fake_turn(seen: list, *, is_error: bool = False):
+def _fake_turn(seen: list, *, is_error: bool = False, model: str = ""):
     async def fake_stream_turn(history, prompt, cwd=None, session_key=None, **kw):
         seen.append({"prompt": prompt, "extra": kw.get("system_prompt_extra", "")})
         yield ToolStarted(name="Read", tool_id="t1")
         yield ToolStarted(name="Grep", tool_id="t2")
         yield ToolStarted(name="Read", tool_id="t3", parent_id="t2")  # 子代理内部的不算
         yield Done(AgentReply(text="查完了", tool_calls=[], cost_usd=None, is_error=is_error,
-                              error="炸了" if is_error else "", stream_tokens=12345))
+                              error="炸了" if is_error else "", stream_tokens=12345, model=model))
     return fake_stream_turn
 
 
@@ -77,6 +77,20 @@ async def test_task_from_agent_session_is_owned_and_recorded(env, monkeypatch):
     assert session_store.load_recent(agents.main_session_key(env)) == []
     log = next((agents.home(env["id"]) / "runs").glob("*.md")).read_text(encoding="utf-8")
     assert "查询盘 · success · 1.2 万 token" in log and "2 次工具" in log
+
+
+@pytest.mark.anyio
+async def test_task_records_executed_model_from_reply(env, monkeypatch):
+    """任务自己记下 SDK 回报的实际执行模型，后续网页追问改 session_meta 不影响它。"""
+    monkeypatch.setattr(task_runner, "stream_turn", _fake_turn([], model="claude-haiku-4-5-20251001"))
+    monkeypatch.setattr(notify, "on_task_terminal", _noop)
+    src = config.new_session_key()
+    session_store.bind_session(src, agent_id=env["id"])
+    task = task_runner.dispatch(title="记模型", prompt="查一下", origin="chat", context_session_key=src)
+    await task_runner._running[task["id"]]
+    row = bg_tasks.get(task["id"])
+    # SDK 回报的带日期模型名会规范成可回传的选择 ID
+    assert row["status"] == "done" and row["model"] == "claude-haiku-4-5"
 
 
 @pytest.mark.anyio

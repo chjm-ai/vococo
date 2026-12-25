@@ -811,3 +811,39 @@ def test_match_miss_and_empty():
     assert providers.match_models_by_text("gpt-7", _CAND) == []
     assert providers.match_models_by_text("", _CAND) == []
     assert providers.match_models_by_text(None, _CAND) == []
+
+
+def test_canonical_model_choice_maps_actual_names_to_selectable_ids():
+    # 官方模型 SDK 回报带日期后缀；第三方选择 ID 是「供应商/上游模型」
+    assert providers.canonical_model_choice("claude-haiku-4-5-20251001", _CAND) == "claude-haiku-4-5"
+    assert providers.canonical_model_choice("claude-opus-4-6", _CAND) == "claude-opus-4-6"
+    assert providers.canonical_model_choice("K2.7 Code", _CAND) == "K2.7 Code"
+    one_provider = [("yesvg-opus/claude-opus-5-5", "Opus 5.5(yesvg)", "api")]
+    assert providers.canonical_model_choice("claude-opus-5-5", one_provider) == "yesvg-opus/claude-opus-5-5"
+    # 第三方供应商上报带日期的上游模型名 → 映射回该供应商的选择 ID
+    assert (
+        providers.canonical_model_choice("claude-opus-4-5-20251101", [("yesvg-opus/claude-opus-4-5", "Opus 4.5(yesvg)", "api")])
+        == "yesvg-opus/claude-opus-4-5"
+    )
+    # 多个供应商共用同一上游模型、无法唯一映射时保留原值
+    two_providers = one_provider + [("cheapcoding-opus/claude-opus-5-5", "Opus 5.5(cheap)", "api")]
+    assert providers.canonical_model_choice("claude-opus-5-5", two_providers) == "claude-opus-5-5"
+    # 官方档与第三方路由都能对上时，用执行时选定的 preferred 消歧，不把第三方错报成官方
+    official_and_provider = [("claude-opus-5-5", "Opus 5.5(订阅)", "anthropic")] + one_provider
+    assert (
+        providers.canonical_model_choice("claude-opus-5-5", official_and_provider, "yesvg-opus/claude-opus-5-5")
+        == "yesvg-opus/claude-opus-5-5"
+    )
+    assert (
+        providers.canonical_model_choice("claude-opus-5-5-20251001", official_and_provider, "claude-opus-5-5")
+        == "claude-opus-5-5"
+    )
+    # 未知模型/空值原样返回
+    assert providers.canonical_model_choice("some-upstream-model-2026", _CAND) == "some-upstream-model-2026"
+    assert providers.canonical_model_choice("", _CAND) == ""
+    # 上游模型 ID 本身带斜杠且带日期后缀时同样能映射回选择 ID
+    slash_cands = [("anthropic/claude-sonnet-5-5", "Sonnet 5.5(anthropic)", "api")]
+    assert (
+        providers.canonical_model_choice("anthropic/claude-sonnet-5-5-20251001", slash_cands)
+        == "anthropic/claude-sonnet-5-5"
+    )

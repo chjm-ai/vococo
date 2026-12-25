@@ -243,6 +243,27 @@ def _normalize_links(links) -> list[dict]:
     return out
 
 
+def _folder_pins(meta: dict) -> dict:
+    pins = meta.get("folder_identities")
+    return pins if isinstance(pins, dict) else {}
+
+
+def _matches_folder(path: str, fingerprint) -> bool:
+    try:
+        folder = Path(path)
+        info = folder.stat()
+        return folder.resolve(strict=True) == folder and folder.is_dir() and fingerprint == [info.st_dev, info.st_ino]
+    except (OSError, ValueError):
+        return False
+
+
+def _effective_links(meta: dict) -> list[dict]:
+    pins = _folder_pins(meta)
+    raw = [*(meta.get("links") or []), *({"path": p} for p in meta.get("repositories", []) if isinstance(p, str))]
+    return _normalize_links([item for item in raw if isinstance(item, dict) and isinstance(item.get("path"), str)
+                             and (item["path"] not in pins or _matches_folder(item["path"], pins[item["path"]]))])
+
+
 def _normalize_names(names) -> list[str] | None:
     """技能 / MCP 名单:None = 跟随全局;列表去重去空(空列表也是有效名单 = 一个都不用)。"""
     if names is None:
@@ -275,10 +296,7 @@ def _build(agent_id: str, meta: dict, workdir: str | None) -> dict:
         "output_dir": meta.get("output_dir") or workdir,
         "project_hash": phash,
         "main_conv": meta.get("main_conv") or main,
-        "links": _normalize_links([
-            *(meta.get("links") or []),
-            *({"path": p} for p in meta.get("repositories", []) if isinstance(p, str)),
-        ]),
+        "links": _effective_links(meta),
         "repositories": meta.get("repositories") if isinstance(meta.get("repositories"), list) else [],
         # agent.json 可以手改,坏值当「跟随全局」,不让整个列表接口报错
         "skills": _normalize_names(meta["skills"]) if isinstance(meta.get("skills"), list) else None,
@@ -526,7 +544,8 @@ def update(agent_id: str, *, repositories=_UNSET, lark_profiles=_UNSET, lark_exp
 
 
 def _update(agent_id: str, *, name: str | None = None, avatar: dict | None = None,
-           links: list | None = None, repositories=_UNSET, skills=_UNSET, mcp=_UNSET,
+           links: list | None = None, pinned_folder: tuple[str, tuple[int, int]] | None = None,
+           repositories=_UNSET, skills=_UNSET, mcp=_UNSET,
            disallowed_tools=_UNSET, memory_sections=_UNSET, lark_profiles=_UNSET,
            permission: str | None = None) -> dict | None:
     """改名称 / 头像 / 关联 / 技能与 MCP 名单 / 默认模型 / 禁用工具 / 权限档位。目录名用 id,不随名称变。
@@ -549,6 +568,14 @@ def _update(agent_id: str, *, name: str | None = None, avatar: dict | None = Non
         meta["avatar"] = _normalize_avatar(avatar, agent_id)
     if links is not None:
         meta["links"] = _normalize_links(links)
+        paths = {item["path"] for item in meta["links"]}
+        pins = {path: val for path, val in _folder_pins(meta).items() if path in paths}
+        if pinned_folder:
+            path, identity = pinned_folder
+            if path not in paths or not _matches_folder(path, list(identity)):
+                raise ValueError("目录身份已经改变，未授予权限。")
+            pins[path] = list(identity)
+        meta["folder_identities"] = pins
         meta.pop("repositories", None)  # 统一入口保存后，删除旧仓库配置，避免取消关联后复活。
     if repositories is not _UNSET:
         meta["repositories"] = repositories

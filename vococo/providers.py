@@ -701,6 +701,47 @@ def match_models_by_text(
     return [c[:3] for c in normed if want in c[3]]
 
 
+def canonical_model_choice(
+    actual: str, candidates: list[tuple[str, str, str]], preferred: str = ""
+) -> str:
+    """把实际执行模型名映射回可选择的规范 ID；不能唯一对应时原样返回。
+
+    SDK 回报的模型名可能和模型面板的选择 ID 写法不同：官方模型带日期后缀
+    (claude-haiku-4-5-20251001)，第三方供应商的选择 ID 是「供应商/上游模型」。
+    回执里的 model 要能再填回 create_task/continue_task 的 model 参数。
+    preferred 是执行时选定的模型 ID：多个候选对应同一上游模型时优先它，避免把
+    第三方路由错报成官方订阅。
+    """
+    actual = (actual or "").strip()
+    if not actual:
+        return ""
+    want = normalize_model_text(actual)
+    low = actual.lower()
+    low_upstream = low.rsplit("/", 1)[-1]
+
+    def matches(mid: str) -> bool:
+        mid_low = mid.lower()
+        upstream = mid_low.rsplit("/", 1)[-1]
+        if normalize_model_text(mid) == want or normalize_model_text(upstream) == want:
+            return True
+        if low.startswith(mid_low + "-") or mid_low.startswith(low + "-"):
+            return True
+        return (
+            low_upstream.startswith(upstream + "-")
+            or (len(low_upstream) >= 5 and upstream.startswith(low_upstream + "-"))
+        )
+
+    hits = [mid for mid, _, _ in candidates if matches(mid)]
+    if len(hits) == 1:
+        return hits[0]
+    if preferred:
+        pref = normalize_model_text(preferred)
+        narrowed = [mid for mid in hits if normalize_model_text(mid) == pref]
+        if len(narrowed) == 1:
+            return narrowed[0]
+    return actual
+
+
 def lookup_provider_by_model(model: str) -> dict | None:
     """按模型名查供应商配置;额外模型会返回其复用服务商的连接信息。"""
     found = _provider_entry_for_model(model)

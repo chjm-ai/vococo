@@ -63,6 +63,13 @@ _SUMMARY_TAG_RE = re.compile(r"\[\[SUMMARY:\s*(.*?)\s*\]\]", re.DOTALL)
 _MD_STRIP_RE = re.compile(r"[`*_#]+")
 
 
+def _canonical_run_model(actual: str, preferred: str) -> str:
+    """实际执行模型名 → 可回传的规范模型 ID(用本轮选定的模型消歧供应商路由)。"""
+    from ..gateway.core import MODEL_CHOICES
+
+    return providers.canonical_model_choice(actual, providers.available_models(MODEL_CHOICES), preferred)
+
+
 def _humanize_error(error_note: str) -> str:
     """SDK 报错原文常是英文(如 "Reached maximum number of turns (40)"),而失败任务的
     error_note 会被 notify 直接朗读/推送——先翻译成中文人话,翻不出来的保留原文截断。"""
@@ -586,6 +593,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         # 空串,stream_turn 内部 providers.resolve(None,...) 自动落到全局默认。
         chosen_at_start = shared.chosen_model
         model = chosen_at_start or config.MODEL
+        # 起跑先记下本轮计划模型：running 期间回执不报上一轮的旧模型，收尾再用 SDK 回报覆盖。
+        tasks.set_run_model(task_id, model)
         # 追加的标记指令只喂给模型,不进 turns 表(session_key.start_turn 存的是
         # 上面干净的 prompt_text)——收尾时从回复里抠出来,见 _split_summary_tag。
         def track_usage(tokens):
@@ -657,6 +666,18 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                 tasks.add_daily_usage(used_tokens)
             except Exception as exc:  # noqa: BLE001 —— 记账失败不影响任务收尾
                 print(f"[task_runner] 每日用量记账失败:{exc}", flush=True)
+
+    # 实际执行模型：SDK 回报优先；没跑到 Done(取消/出错)时退回本轮选定或默认模型。
+    # 记在任务自己这一行，网页端之后改会话模型不影响回执。
+    preferred_model = shared.chosen_model or config.MODEL
+    actual_model = (
+        (getattr(final_reply, "model", "") if final_reply is not None else "")
+        or preferred_model
+    )
+    try:
+        tasks.set_run_model(task_id, _canonical_run_model(actual_model, preferred_model))
+    except Exception as exc:  # noqa: BLE001 —— 模型快照写失败不影响任务收尾
+        print(f"[task_runner] 执行模型记录失败:{exc}", flush=True)
 
     try:
         tasks.set_run_metrics(task_id, used_tokens, time.monotonic() - started_at, tool_calls)

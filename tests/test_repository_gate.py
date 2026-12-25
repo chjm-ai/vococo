@@ -100,6 +100,20 @@ async def test_primary_prepare_reports_changed_checkout_branch(checkout, monkeyp
     assert not (await builtin.prepare_repository.handler({'path': str(source)})).get('isError')
 
 
+def test_wrong_managed_worktree_is_rejected_even_for_markdown(checkout):
+    source, wt = checkout
+    stale = source / 'data' / 'worktrees' / 'project' / 'stale'
+    stale.parent.mkdir(parents=True)
+    git(source, 'worktree', 'add', '-b', 'vococo/stale', str(stale))
+    session_store.set_worktree('web:stale', str(stale))
+    target = stale / 'README.md'
+    assert '不能用审批' in gate.reason('Write', {'file_path': str(target)}, str(wt), 'web:one')
+    assert '不能用审批' in gate.reason('Bash', {'command': f'printf text > "{target}"'}, str(wt), 'web:one')
+    assert '不能用审批' in gate.reason('Bash', {'command': f'git -C "{stale}" restore README.md'}, str(wt), 'web:one')
+    assert gate.reason('Bash', {'command': f'git -C "{stale}" status'}, str(wt), 'web:one') is None
+    assert gate.reason('Write', {'file_path': str(target)}, str(stale), 'web:stale') is None
+
+
 def test_business_identity_does_not_reuse_old_development_tree(checkout, monkeypatch):
     _, wt = checkout
     monkeypatch.setattr(gate.agents, 'agent_for_session', lambda _: {'id': 'biz', 'execution_mode': 'workspace'})

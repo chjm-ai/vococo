@@ -51,9 +51,12 @@ _OTHER = (
 @lru_cache(maxsize=1)
 def _registry() -> dict:
     from ..tools import builtin
+    from ..tools.agent_management import authorize_agent_folder, inspect_agent_access
     from ..tools.lark_documents import lark_document
 
-    return {tool.name: tool for tool in [*(getattr(builtin, name) for name in (*_READ, *_APPROVE, *_OTHER)), lark_document]}
+    tools = [*(getattr(builtin, name) for name in (*_READ, *_APPROVE, *_OTHER)), lark_document,
+             inspect_agent_access, authorize_agent_folder]
+    return {tool.name: tool for tool in tools}
 
 
 def _matches_denied(names, denied) -> bool:
@@ -67,7 +70,7 @@ def _denied(name: str, denied: set[str]) -> bool:
 
 
 def chat_builtins(denied) -> set[str]:
-    return {name for name in (*_READ, *_SCOPED_BUILTINS) if not _denied(name, denied)}
+    return {name for name in (*_READ, *_SCOPED_BUILTINS, "inspect_agent_access") if not _denied(name, denied)}
 
 
 def scoped_builtins(denied) -> set[str]:
@@ -463,7 +466,7 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
             return _result("本轮已结束或工具已关闭，操作未执行。", error=True)
         if not _brain_available(binding, name):
             return _result("后台进度会自动回传，或该工具已被禁用，本次未执行。", error=True)
-        read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ)
+        read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ, "inspect_agent_access")
                                   or (name == "lark_document" and is_read_request(args)))
         if not read_only:
             fingerprint = _fingerprint(name, args)

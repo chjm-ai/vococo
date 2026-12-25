@@ -1,7 +1,9 @@
 """对话中的持久 Agent 管理：只允许配置已存在的能力。"""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 
 from claude_agent_sdk import tool
 
@@ -92,6 +94,106 @@ def _read_agent(agent_id: str) -> dict | None:
         if meta.get("name") or (agents.home(agent_id) / "AGENT.md").is_file():
             return agents._build(agent_id, meta, project["path"])
     return None
+
+
+def _visible_agents() -> list[dict]:
+    with agents.read_snapshot():
+        by_hash = agents._agents_by_project_hash()
+        rows = [agents._build(agents.GENERAL_ID, agents._read_meta(agents.GENERAL_ID), None)]
+        for project in projects.list_projects():
+            aid = by_hash.get(project["hash"], project["hash"])
+            meta = agents._read_meta(aid)
+            if meta.get("name") or (agents.home(aid) / "AGENT.md").is_file():
+                rows.append(agents._build(aid, meta, project["path"]))
+        return rows
+
+
+@tool(
+    "inspect_agent_access",
+    "只读查询 Agent 的默认权限档位、飞书绑定及关联目录。省略 id 查询可见的所有 Agent。"
+    "不读取配置正文、不返回登录凭据、不修改配置。查看权限优先用此入口，不用终端读配置文件。",
+    {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": False},
+)
+async def inspect_agent_access(args: dict) -> dict:
+    from ..memory import session_store
+    from ..core import tasks
+
+    key = danger.repository_session_key()
+    task = tasks.task_for_session(key) if key else None
+    sources = (session_store.active_source_access(key), tasks.automatic_access(task) if task else {})
+    if (not key or danger._is_group_session(key)
+            or any(s.get("remote_brain") or s.get("cross_session_delivery") for s in sources)):
+        return _result("该入口仅供本机直接会话查看 Agent 配置摘要。")
+    target = args.get("id")
+    rows = [{"id": a["id"], "name": a["name"], "permission": a["permission"],
+             "lark_profiles": a["lark_profiles"], "linked_folders": [x["path"] for x in a["links"]]}
+            for a in _visible_agents() if target is None or target == a["id"]]
+    return _result(json.dumps({"agents": rows}, ensure_ascii=False))
+
+
+def _folder_scope(raw: str) -> tuple[Path, tuple[int, int]]:
+    from .. import config
+
+    if not isinstance(raw, str) or not raw.startswith("/") or "\0" in raw:
+        raise ValueError("请提供具体项目目录的绝对路径。")
+    given = Path(raw)
+    path = given.resolve(strict=True)
+    home = Path.home().resolve()
+    if not path.is_dir() or path != given or not path.is_relative_to(home):
+        raise ValueError("只接受用户目录下真实存在、无符号链接的普通文件夹。")
+    parts = path.relative_to(home).parts
+    if len(parts) < 2 or any(p.startswith(".") for p in parts):
+        raise ValueError("请缩小到具体项目子目录，不授权整个主目录、一级目录或隐藏目录。")
+    if parts[0] == "Library" and (parts[:2] != ("Library", "Mobile Documents") or len(parts) < 5):
+        raise ValueError("只允许 iCloud Drive 中的具体项目资料子目录。")
+    roots = (config.DATA_DIR, config.AGENT_WORKSPACES_DIR, config.AI_BRAIN_DIR)
+    if (any(path.is_relative_to(p.resolve()) or p.resolve().is_relative_to(path) for p in roots)
+            or any((p / ".git").exists() for p in (path, *path.parents))):
+        raise ValueError("Git 仓库、运行数据和记忆目录不通过此入口授权。")
+    info = path.stat()
+    return path, (info.st_dev, info.st_ino)
+
+
+@tool(
+    "authorize_agent_folder",
+    "用户明确要求长期授权某个具体资料目录后使用。仅给当前项目 Agent 关联该目录，需单次批准；"
+    "已关联不会重复问。只为普通资料使用；Git 仓库用 prepare_repository。不要自行从单次编辑推断长期授权。",
+    {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": False},
+)
+async def authorize_agent_folder(args: dict) -> dict:
+    from ..gateway import clarify
+    from ..memory import session_store
+    from ..core import tasks
+
+    ctx = clarify.current()
+    key = ctx.session_key if ctx else ""
+    if not ctx or getattr(ctx.adapter, "platform", "") != "web" or tasks.task_id_from_session_key(key):
+        return _result("请在该 Agent 的普通网页会话中授权。")
+    access = session_store.active_source_access(key)
+    if access.get("remote_brain") or access.get("cross_session_delivery"):
+        return _result("续接或远程来源不能增加 Agent 的目录权限。")
+    try:
+        path, identity = _folder_scope(args.get("path"))
+        owner = agents.agent_for_session(key)
+        if not owner or owner["id"] == agents.GENERAL_ID:
+            raise ValueError("请在目标项目 Agent 的会话中授权。")
+        if str(path) in {r["path"] for r in owner["links"]}:
+            return _result("此目录已经关联，无需重复审批。")
+        if not await danger.require_approval("关联 Agent 资料目录", f"{owner['name']} · {path}\n"
+                                             "允许当前 Agent 持续读写此目录及其子项，可在设置中撤销。", once_only=True):
+            return _result("未获批准，没有增加目录权限。")
+        with agents._UPDATE_LOCK:
+            current = agents.agent_for_session(key)
+            if (not current or current["id"] != owner["id"] or _folder_scope(args["path"]) != (path, identity)
+                    or current["links"] != owner["links"]):
+                raise ValueError("目录或 Agent 关联在审批期间发生变化，请重新核对。")
+            saved = agents.update(owner["id"], links=[*current["links"], {"path": str(path)}],
+                                  pinned_folder=(str(path), identity))
+            if saved is None:
+                raise ValueError("未保存，Agent 已不可用。")
+    except (OSError, ValueError) as exc:
+        return _result(f"未关联目录：{exc}")
+    return _result(f"已关联：{owner['name']} → {path}；仅授予这个目录。")
 
 
 @tool(

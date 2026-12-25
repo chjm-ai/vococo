@@ -115,3 +115,72 @@ def test_publish_rejects_known_credentials_without_field_names(isolated, monkeyp
     (isolated / 'index.html').write_bytes(body)
     with pytest.raises(ValueError, match='疑似凭据'):
         publishing._directory_manifest(str(isolated))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('resent', [False, True])
+async def test_publish_retry_preserves_pending_card_and_never_activates(isolated, monkeypatch, resent):
+    import hashlib
+    from types import SimpleNamespace
+
+    from vococo.gateway import clarify, notice_actions
+    from vococo.memory import notices, session_store
+    from vococo.tools import danger, publishing
+
+    monkeypatch.setattr(session_store, 'active_outbox_resend', lambda key: resent)
+    key = 'web:fixture-release'
+    ctx = SimpleNamespace(session_key=key, adapter=SimpleNamespace(platform='web'), turn_id=2)
+    monkeypatch.setattr(clarify, 'current', lambda: ctx)
+    monkeypatch.setattr(notice_actions, '_approval_scope', lambda _: (None, {}, False))
+    entry = isolated / 'demo.html'
+    entry.write_text('<p>fixture</p>')
+    actual = danger.require_approval
+
+    async def timeout_once(reason, detail):
+        sign = hashlib.sha256(f'publish_website\0{reason}\0{detail}'.encode()).hexdigest()
+        nid = notices.add(session_key=key, kind='approval', prompt='测试发布', reason=reason, detail=detail,
+                          status='expired', source_turn_id=1, operation_key=sign)
+        notices.set_status(nid, 'expired', '等待超时', expected='expired')
+        return False
+
+    async def must_not_activate(*args):
+        pytest.fail('未批准的重试不得执行实际发布')
+
+    monkeypatch.setattr(publishing, '_publish_receipt', must_not_activate)
+    monkeypatch.setattr(danger, 'require_approval', timeout_once)
+    args = {'target': 'local', 'slug': 'fixture-demo', 'entry_file': str(entry)}
+    assert (await publishing.publish(args))['activation'] == 'denied'
+    [before] = notices.list_open()
+    monkeypatch.setattr(danger, 'require_approval', actual)
+    with pytest.raises(ValueError, match='请处理原卡'):
+        await publishing.publish(args)
+    assert notices.list_open() == [before]
+
+    async def capture_next(reason, detail):
+        sign = hashlib.sha256(f'publish_website\0{reason}\0{detail}'.encode()).hexdigest()
+        assert sign != before['operation_key']
+        assert danger._existing_publish_approval(ctx, sign) is None
+        return False
+
+    monkeypatch.setattr(danger, 'require_approval', capture_next)
+    entry.write_text('<p>new fixture</p>')
+    assert (await publishing.publish(args))['activation'] == 'denied'
+
+
+def test_publish_match_never_reuses_other_sources(isolated, monkeypatch):
+    from types import SimpleNamespace
+    from vococo.gateway import clarify, notice_actions
+    from vococo.memory import notices
+    from vococo.tools import danger
+
+    key = 'web:fixture-release'
+    ctx = SimpleNamespace(session_key=key, adapter=SimpleNamespace(platform='web'))
+    nid = notices.add(session_key=key, kind='approval', reason=danger.PUBLISH_REASON, prompt='fixture',
+                      operation_key='exact', clarify_id='test-pending')
+    monkeypatch.setattr(clarify, 'is_waiting', lambda token: token == 'test-pending')
+    monkeypatch.setattr(notice_actions, '_approval_scope', lambda _: (None, {}, True))
+    assert danger._existing_publish_approval(ctx, 'exact') is None
+    monkeypatch.setattr(notice_actions, '_approval_scope', lambda _: (None, {}, False))
+    assert danger._existing_publish_approval(ctx, 'exact')['id'] == nid
+    assert danger._existing_publish_approval(ctx, 'different') is None
+    assert danger._existing_publish_approval(SimpleNamespace(session_key='web:other', adapter=ctx.adapter), 'exact') is None

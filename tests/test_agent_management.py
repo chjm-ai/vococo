@@ -1,4 +1,8 @@
 """对话工具的审批、能力校验和重复保护。"""
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from vococo.core import permissions
@@ -153,6 +157,80 @@ async def test_invalid_cosmetic_settings_leave_agent_unchanged(capabilities, set
     agent = agents.create("原名")
     assert "未修改" in text(await tools.update_agent.handler({"id": agent["id"], **settings}))
     assert agents.get(agent["id"]) == agent
+
+
+@pytest.mark.anyio
+async def test_access_summary_is_readonly_and_selective(capabilities, monkeypatch, tmp_path):
+    agent = agents.create("文档")
+    meta = agents._read_meta(agent["id"])
+    agents._write_meta(agent["id"], {**meta, "credential": "fixture-do-not-return",
+                                     "lark_profiles": [{"profile": "yue", "access": "read", "identity": "f" * 64}]})
+    other = tmp_path / "旧项目"
+    other.mkdir()
+    old = projects.upsert_project(str(other))["hash"]
+    agents.write_doc(old, "AGENT.md", "# 旧项目")
+    approve = AsyncMock()
+    monkeypatch.setattr(danger, "require_approval", approve)
+    monkeypatch.setattr(danger, "repository_session_key", lambda: agents.main_session_key(agent))
+    rows = json.loads(text(await tools.inspect_agent_access.handler({})))['agents']
+    assert [r for r in rows if r['id'] == agent['id']][0]['lark_profiles'] == [{"profile": "yue", "access": "read"}]
+    assert any(r['id'] == old for r in rows)
+    assert not (agents.home(old) / 'agent.json').exists()
+    assert 'fixture-do-not-return' not in str(rows) and 'f' * 64 not in str(rows)
+    approve.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_authorize_only_specific_folder_keeps_original_links(capabilities, monkeypatch, tmp_path):
+    from vococo.gateway import clarify
+
+    agent = agents.create("资料")
+    home = tmp_path.resolve() / "home"
+    first, target = home / "Documents" / "原资料", home / "Documents" / "新资料"
+    first.mkdir(parents=True)
+    target.mkdir()
+    monkeypatch.setattr(tools.Path, "home", lambda: home)
+    agents.update(agent["id"], links=[{"path": str(first)}])
+    ctx = SimpleNamespace(session_key=agents.main_session_key(agent), adapter=SimpleNamespace(platform="web"))
+    monkeypatch.setattr(clarify, "current", lambda: ctx)
+    approve = AsyncMock(return_value=True)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    assert "请缩小" in text(await tools.authorize_agent_folder.handler({"path": str(home / 'Documents')}))
+    assert "已关联" in text(await tools.authorize_agent_folder.handler({"path": str(target)}))
+    assert "已经关联" in text(await tools.authorize_agent_folder.handler({"path": str(target)}))
+    assert [x['path'] for x in agents.get(agent['id'])['links']] == [str(first), str(target)]
+    assert danger._inside_agent_writable(str(target / 'notes.md'), str(agents.home(agent['id'])))
+    assert not danger._inside_agent_writable(str(target.parent / 'outside.md'), str(agents.home(agent['id'])))
+    approve.assert_awaited_once()
+    assert approve.call_args.kwargs['once_only'] is True
+    target.rename(target.with_name('已换位置'))
+    target.symlink_to(first, target_is_directory=True)
+    assert [x['path'] for x in agents.get(agent['id'])['links']] == [str(first)]
+    target.unlink()
+    target.mkdir()
+    assert not danger._inside_agent_writable(str(target / 'notes.md'), str(agents.home(agent['id'])))
+
+
+@pytest.mark.anyio
+async def test_folder_swap_during_approval_is_rejected(capabilities, monkeypatch, tmp_path):
+    from vococo.gateway import clarify
+
+    agent = agents.create("资料")
+    home = tmp_path.resolve() / "home"
+    target = home / "Documents" / "项目"
+    target.mkdir(parents=True)
+    monkeypatch.setattr(tools.Path, "home", lambda: home)
+    ctx = SimpleNamespace(session_key=agents.main_session_key(agent), adapter=SimpleNamespace(platform="web"))
+    monkeypatch.setattr(clarify, "current", lambda: ctx)
+
+    async def replace(*args, **kwargs):
+        target.rename(target.with_name('原项目'))
+        target.mkdir()
+        return True
+
+    monkeypatch.setattr(danger, 'require_approval', replace)
+    assert "发生变化" in text(await tools.authorize_agent_folder.handler({"path": str(target)}))
+    assert agents.get(agent['id'])['links'] == []
 
 
 @pytest.mark.anyio

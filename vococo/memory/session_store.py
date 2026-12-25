@@ -1832,6 +1832,14 @@ def get_chosen_model(session_key: str) -> str:
     return (row[0] if row else "") or ""
 
 
+def get_actual_model(session_key: str) -> str:
+    """会话最近一轮真实执行模型(SDK 回报写入 model 列);尚未执行过返回空串。"""
+    row = _conn().execute(
+        "SELECT model FROM session_meta WHERE session_key=?", (session_key,)
+    ).fetchone()
+    return (row[0] if row else "") or ""
+
+
 def backfill_chosen_models() -> None:
     """把"已经聊过、但从没显式 /model 选过"的老会话,按它们最后一轮实际用的模型
     (model 列)冻结成 chosen_model —— 在全局默认模型即将改变的那一刻调用,防止这些

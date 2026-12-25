@@ -132,6 +132,16 @@ def add(
     return nid
 
 
+def pending_operation(session_key: str, reason: str, operation_key: str, *, since: float) -> list[dict]:
+    """只查同一会话的同一操作签名，不向调用方发放批准。"""
+    if not operation_key:
+        return []
+    return [_row(r) for r in _conn().execute(
+        f"SELECT {_COLS} FROM notices WHERE session_key=? AND kind='approval' AND reason=? AND operation_key=? "
+        "AND (status='pending' OR (status='expired' AND answer='等待超时' AND updated_at>=?)) "
+        "ORDER BY updated_at DESC", (session_key, reason, operation_key, since))]
+
+
 def _adopt_legacy_decision(c, session_key: str, reason: str, prompt: str, options: list[str]) -> dict | None:
     # 只有正文和所有选项都相同才能自动认领；不能凭近似标题合并不同决定。
     row = c.execute(f"SELECT {_COLS} FROM notices WHERE session_key=? AND kind='decision' AND reason='decision' "
