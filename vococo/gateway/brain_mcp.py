@@ -144,7 +144,7 @@ def _register_tasks(server: FastMCP, call) -> None:
                            "idempotency_key": idempotency_key, "model": model})
 
     @server.tool(annotations=_CONTINUE, description=(
-        "在已有的原会话里接着执行，不新建会话，原上下文不变。两种目标："
+        "在已有会话里接着执行，不新建任务。两种目标："
         "①本 MCP 派发的任务 ID（任务已结束才可续，运行/排队中拒绝，不打断）；"
         "②任意可读 Agent 名下空闲的历史会话 key（web:/task:/session: 原样传，或列表里的裸 conv ID；"
         "跨 Agent 须带该会话所属 agent_id，省略按 Vococo 开发校验归属）。"
@@ -155,7 +155,9 @@ def _register_tasks(server: FastMCP, call) -> None:
         "历史会话结果用 vococo_read_session 查询，通知沿用网页入口，不产生新任务或任务终态回调。"
         "只表示已入队，不代表执行完成。同一次续接必须使用同一个 idempotency_key，"
         "遇到状态不确定先查会话历史，不要换键重复发送。关系不明确或多个候选时先询问用户。"
-        "model 可选：给历史会话目标显式切换模型；已派发任务和 Antigravity 原生会话不允许换模型，会被拒绝。"))
+        "model 可选，仅在用户明确要求时传，省略沿用原模型。换模型不复用原 SDK 会话；"
+        "已派发任务指定模型请传裸任务 ID。换模型仅交接同来源的已完成正文，不带附件、工具记录或旧审批；"
+        "回执 context_handoff=text 表示已受理正文交接。"))
     async def vococo_continue_task(
         id: Annotated[str, Field(min_length=1, max_length=512)],
         instruction: Annotated[str, Field(min_length=1, max_length=60000)],
