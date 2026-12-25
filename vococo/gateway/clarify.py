@@ -33,6 +33,7 @@ class _Ctx:
     turn_id: int | None = None
     model: str = ""
     publish_key: str = ""
+    human_web: bool = False  # 仅网关登记当前真人提交，不从后台、补批或重启验证继承。
     # generate_image 在 Web 渠道已自动展示的文件。本轮内 send_image 不得重复发送。
     auto_sent_image_paths: set[str] = field(default_factory=set)
 
@@ -61,8 +62,8 @@ _by_session: dict[str, list[str]] = {}
 
 # ── 轮上下文(网关侧设置)──
 def set_current(session_key: str, adapter: object, chat_id: object,
-                turn_id: int | None = None, *, publish_key: str = "") -> contextvars.Token:
-    return _current.set(_Ctx(session_key, adapter, chat_id, turn_id, publish_key=publish_key))
+                turn_id: int | None = None, *, publish_key: str = "", human_web: bool = False) -> contextvars.Token:
+    return _current.set(_Ctx(session_key, adapter, chat_id, turn_id, publish_key=publish_key, human_web=human_web))
 
 
 def reset_current(token: contextvars.Token) -> None:
@@ -93,10 +94,12 @@ def bind_turn(session_key: str, turn_id: int, *, model: str = "") -> contextvars
     ctx = current()
     adapter = ctx.adapter if ctx and ctx.session_key == session_key else background_adapter()
     chat_id = ctx.chat_id if ctx and ctx.session_key == session_key else session_key
-    publish_key = ''
+    publish_key, human_web = '', False
     if ctx and ctx.session_key == session_key:
         publish_key, ctx.publish_key = ctx.publish_key, ''
-    return _source_current.set(_Ctx(session_key, adapter, chat_id, turn_id, model, publish_key=publish_key))
+        human_web = ctx.human_web
+    return _source_current.set(_Ctx(session_key, adapter, chat_id, turn_id, model,
+                                    publish_key=publish_key, human_web=human_web))
 
 
 def unbind_turn(session_key: str, turn_id: int, token: contextvars.Token) -> None:

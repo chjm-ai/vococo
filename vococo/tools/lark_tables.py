@@ -148,6 +148,49 @@ def _check_cell_write(options: dict) -> None:
         raise ValueError("writes 必须包含明确工作表、range 和二维 cells 数组。")
 
 
+def _batch_rows(command: str, payload) -> list[dict]:
+    updating = command == "base.record-batch-update"
+    field = "update_records" if updating else "create_records"
+    records = payload.get(field) if isinstance(payload, dict) else None
+    if updating:
+        if (not isinstance(records, dict) or not all(isinstance(key, str) and re.fullmatch(r"rec[A-Za-z0-9]{1,125}", key)
+                                                     for key in records)
+                or payload.keys() != {field}):
+            raise ValueError('批量更新须用 {"update_records":{"rec记录ID":{"字段名":"新值"}}}；'
+                             '不接受 field_id_list/data 矩阵。')
+        rows = list(records.values())
+    else:
+        if not isinstance(records, list) or payload.keys() != {field}:
+            raise ValueError('批量新增须用 {"create_records":[{"字段名":"新值"}]}。')
+        rows = records
+    if not 1 <= len(rows) <= 200 or not all(
+            isinstance(row, dict) and row and all(isinstance(name, str) and name.strip() for name in row)
+            for row in rows):
+        raise ValueError(f"{field} 每次 1 至 200 条，且每条必须有明确字段。")
+    return rows
+
+
+def _plain_value(value) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return bool(value) and all(isinstance(item, str) and item.strip() for item in value)
+    return type(value) in (int, float, bool)
+
+
+def is_routine_write(command: str, options: dict) -> bool:
+    """只对已校验且无清空、关系改写或结构变更的操作启用常规写入策略。"""
+    if command not in {"base.record-batch-create", "base.record-batch-update", "base.record-upload-attachment"}:
+        return False
+    if (not re.fullmatch(r"[A-Za-z0-9]{1,128}", options["base-token"])
+            or not re.fullmatch(r"tbl[A-Za-z0-9]{1,125}", options["table-id"])):
+        return False
+    if command == "base.record-upload-attachment":
+        return bool(re.fullmatch(r"rec[A-Za-z0-9]{1,125}", options["record-id"])
+                    and re.fullmatch(r"fld[A-Za-z0-9]{1,125}", options["field-id"]))
+    return all(_plain_value(value) for row in _batch_rows(command, options["json"]) for value in row.values())
+
+
 def _lookup(args: dict) -> tuple[str, dict, str]:
     command, options = args.get("table_command"), args.get("table_options")
     if set(args) - {"operation", "profile", "table_command", "table_options", "image_path"}:
@@ -172,11 +215,7 @@ def _lookup(args: dict) -> tuple[str, dict, str]:
         if len(options.keys() & {"sheet-id", "sheet-name"}) != 1:
             raise ValueError("必须明确指定一个工作表。")
     if command.startswith("base.record-batch-"):
-        payload = options.get("json")
-        field, kind = ("update_records", dict) if command.endswith("-update") else ("create_records", list)
-        records = payload.get(field) if isinstance(payload, dict) else None
-        if not isinstance(records, kind) or not 1 <= len(records) <= 200:
-            raise ValueError(f"json 必须提供非空的 {field}，每次最多 200 条。")
+        _batch_rows(command, options["json"])
     return command, options, mode
 
 

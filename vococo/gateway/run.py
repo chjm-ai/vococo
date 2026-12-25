@@ -464,7 +464,9 @@ class GatewayRunner:
                             "on_turn_started": lambda turn_id: adapter.start_outbox(inc, turn_id),
                             "outbox_id": delivery.id, "resend_of": delivery.recovery_of}
         # 设置本轮路由上下文(供 ask_user 工具反问时找到该发给谁),随 contextvar 传入工具
-        token = clarify.set_current(key, adapter, inc.chat_id, publish_key=inc.publish_key)
+        human_web = (inc.platform == "web" and inc.manual_web and not inc.source_access and not inc.retry_turn
+                     and not (inc.outbox and inc.outbox.recovery_of))
+        token = clarify.set_current(key, adapter, inc.chat_id, publish_key=inc.publish_key, human_web=human_web)
         clarify.mark_active(key)  # 全局登记"我在跑了",供 restart_self 等查"还有谁没结束"
         scope = anyio.CancelScope()
         finished = anyio.Event()

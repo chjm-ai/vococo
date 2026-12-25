@@ -68,6 +68,17 @@ def test_scoped_document_reads_and_block_patch_argv():
         lark.command_for({**replace, "content": '<source path="@secret.mp4"/>'})
 
 
+@pytest.mark.parametrize(("operation", "mode", "routine"), [
+    ("create", None, False), ("update", "append", True), ("update", "block_insert_after", True),
+    ("update", "overwrite", False), ("update", "str_replace", False),
+    ("update", "block_delete", False), ("update", "block_replace", False),
+    ("insert_image", None, True), ("insert_video", None, True),
+])
+def test_document_write_review_matrix(operation, mode, routine):
+    args = {"operation": operation, **({"mode": mode} if mode else {})}
+    assert lark._is_routine_write(args) is routine
+
+
 def test_content_is_stdin_not_cli_file_expansion():
     argv, content = lark.command_for({"operation": "create", "title": "标题", "content": "正文\n$(whoami)"})
     assert argv[:2] == ["docs", "+create"]

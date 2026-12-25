@@ -162,6 +162,39 @@ def select(rows: list[dict] | None, profile: str | None, *, write: bool) -> dict
     return account
 
 
+def allow_routine_write(key: str, account: dict) -> bool:
+    """可写绑定仅为真人网页轮和同 Agent 的真人持续目标免掉重复确认。"""
+    from .. import config
+    from ..gateway import clarify
+    from ..memory import agents, session_store
+    from ..tools import danger
+    from . import tasks
+
+    if not key or (key != config.SESSION_KEY and not key.startswith(("web:", "session:"))):
+        return False
+    ctx = clarify.current()
+    access = session_store.active_source_access(key)
+    if session_store.active_outbox_resend(key) or not danger._lark_policy_source_allowed(key, access):
+        return False
+    if ctx and ctx.session_key == key and ctx.human_web and not access:
+        return select(for_session(key), account["profile"], write=True) == account
+    task = tasks.task_for_session(key)
+    if (not task or task.get("kind") != "goal" or task.get("origin") != "chat"
+            or task.get("dispatch_platform") != "web" or task.get("status") != "running"):
+        return False
+    source = task.get("source_session_key") or ""
+    captured = tasks.automatic_access(task)
+    if ((source != config.SESSION_KEY and not source.startswith(("web:", "session:")))
+            or source == key or captured.get("session") != source
+            or not danger._lark_policy_source_allowed(key, access, captured)
+            or any(s.get(flag) for s in (access, captured) for flag in
+                   ("remote_brain", "cross_session_delivery", "agy_continuation", "denied"))):
+        return False
+    owner, author = agents.agent_for_session(key), agents.agent_for_session(source)
+    return bool(owner and author and owner["id"] == author["id"]
+                and select(for_session(source), account["profile"], write=True) == account)
+
+
 def verify(account: dict, binary: str) -> None:
     if _identity(account["profile"], binary) != account["identity"]:
         raise ValueError("绑定的飞书账号不可用或登录身份已变化，请在 Agent 设置中核对并重新绑定。")
