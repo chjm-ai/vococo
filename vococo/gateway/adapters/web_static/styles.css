@@ -940,7 +940,7 @@
   #noticePop .ntrow{padding:var(--sp-3) 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:var(--sp-1)}
   #noticePop .ntmeta{font-size:var(--fs-sm);color:var(--dim2)}
   #noticePop .ntstate.wait{color:var(--accent)}
-  #noticePop .nttitle{font-size:var(--fs-sm);font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #noticePop .nttitle{font-size:var(--fs-base);font-weight:600;color:var(--text);overflow:hidden;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2}
   #noticePop .ntprompt{font-size:var(--fs-sm);color:var(--text);max-height:120px;overflow:auto;word-break:break-word}
   #noticePop .ntprompt p{margin:0 0 var(--sp-1)}
   #noticePop .ntopts{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;margin-top:var(--sp-1)}

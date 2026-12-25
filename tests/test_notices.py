@@ -395,6 +395,31 @@ async def test_notice_routes(ntc_app, resumed):
 
 
 @pytest.mark.anyio
+async def test_notice_titles_distinguish_decisions_with_same_reply_target(ntc_app, resumed, monkeypatch):
+    from vococo.memory import agents, session_store
+
+    monkeypatch.setattr(agents, "agent_for_session", lambda key: {"name": "开发助手"})
+    target = "web:p1:main"
+    sources = {"web:p1:c1": "铃铛改版", "web:p1:c2": "工作台"}
+    ids = {}
+    for key, title in sources.items():
+        session_store.set_title(key, title)
+        ids[key] = notices.add(session_key=target, kind="decision", prompt=title, status="expired",
+                               options=["A", "B"], detail=title, source_session_key=key)
+    legacy = notices.add(session_key=target, kind="decision", prompt="旧卡", status="expired", detail="旧卡")
+    async with TestClient(TestServer(ntc_app)) as client:
+        rows = (await (await client.get("/notices")).json())["items"]
+        response = await client.post("/notices/act", json={"id": ids["web:p1:c1"], "label": "A"})
+        assert response.status == 200 and resumed[0][0] == target
+    items = {item["id"]: item for item in rows}
+    for key, nid in ids.items():
+        assert items[nid]["title"] == sources[key]
+        assert items[nid]["source"]["conv"] == notice_actions.conv_of(key)
+        assert items[nid]["conv"] == notice_actions.conv_of(target)
+    assert items[legacy]["title"] == "开发助手" and items[legacy]["source"] is None
+
+
+@pytest.mark.anyio
 async def test_dismiss_live_question_releases_tool_without_answer(ntc_app, resumed):
     from vococo.tools import builtin
 

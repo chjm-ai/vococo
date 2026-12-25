@@ -86,7 +86,7 @@ def _changed(change: dict | None = None) -> None:
 _COLS = (
     "id, ts, updated_at, session_key, kind, prompt, options, clarify_id, status, answer, "
     "reason, detail, tool, rule_kind, rule_scope, rule_label, source_turn_id, operation_key, "
-    "resume_model, resume_sdk"
+    "resume_model, resume_sdk, source_session_key"
 )
 
 
@@ -119,7 +119,7 @@ def add(
     nid = uuid.uuid4().hex[:10]
     now = time.time()
     c.execute(
-        f"INSERT INTO notices({_COLS},source_session_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        f"INSERT INTO notices({_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             nid, now, now, session_key, kind, prompt[:2000], encoded_options,
             clarify_id, status, None, reason, detail[:500], tool,

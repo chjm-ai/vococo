@@ -96,9 +96,10 @@ function noticeItemHtml(it){
   const opts = it.options.length
     ? it.options.map(lab=>`<button class="btn sm ghost" data-ntact="${esc(it.id)}" data-label="${esc(lab)}">${NTC_ICON[lab]?NTC_ICON[lab]+" ":""}${esc(lab)}</button>`).join("")
     : `<button class="btn sm ghost" data-ntgo="${esc(it.id)}">去会话里回答</button>`;
+  const title = esc(it.title || "会话");
   return `<div class="ntrow">
+    ${it.conv?`<a href="#" class="nttitle" title="${title}" data-ntgo="${esc(it.id)}">${title}</a>`:""}
     <div class="ntmeta">${kind} · ${state} · ${esc(fmtTime(it.ts))}</div>
-    ${it.conv?`<a href="#" class="nttitle" data-ntgo="${esc(it.id)}">${esc(it.title||"会话")}</a>`:""}
     <div class="ntprompt">${mdToHtml(it.prompt||"")}</div>
     <div class="ntopts">${opts}${it.status!=="pending" || it.kind==="ask" ? `<button class="miniact" data-ntdismiss="${esc(it.id)}">忽略</button>` : ""}</div>
   </div>`;
@@ -116,7 +117,7 @@ function renderNoticePop(){
       : '<div class="ntempty">没有待处理的事。提问或审批没来得及点,会留在这里,点选项就能让会话接着做。</div>'}</div>`;
   pop.querySelectorAll("[data-ntgo]").forEach(a=>a.onclick=e=>{
     e.preventDefault(); const it=items.find(item=>item.id===a.dataset.ntgo); if(!it?.conv) return;
-    pop.hidden=true; openNoticeConversation(it);
+    pop.hidden=true; openNoticeConversation(it.source || it);
   });
   pop.querySelectorAll("[data-ntact]").forEach(b=>b.onclick=()=>actNotice(b.dataset.ntact, b.dataset.label, b));
   pop.querySelectorAll("[data-ntdismiss]").forEach(b=>b.onclick=()=>dismissNotice(b.dataset.ntdismiss, b));
