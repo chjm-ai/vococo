@@ -192,6 +192,7 @@ def _conn() -> sqlite3.Connection:
             ("parent_execution_id", "parent_execution_id TEXT"),
             ("execution_profile", "execution_profile TEXT NOT NULL DEFAULT ''"),
             ("review_cwd", "review_cwd TEXT"),
+            ("goal_state", "goal_state TEXT"),
             ("research_delivered_at", "research_delivered_at REAL"),
             ("agy_delivery_ts", "agy_delivery_ts REAL"),
             # 所属 Agent(派发时从来源会话推出来,见 task_runner.dispatch)+ 最近一轮的运行指标
@@ -261,6 +262,7 @@ def create(
     source_access: dict | None = None,
     session_key: str | None = None,
     job_id: str | None = None,
+    goal: dict | None = None,
 ) -> dict:
     """落库一条 queued 任务,返回完整行。
 
@@ -286,11 +288,11 @@ def create(
     c.execute(
         "INSERT INTO tasks(id,title,prompt,cwd,cwd_explicit,status,progress_note,result_summary,"
         "result_full,dispatch_platform,dispatch_chat_id,origin,agent_id,kind,source_session_key,source_access,"
-        "session_key,job_id,created_at,updated_at) "
-        "VALUES (?,?,?,?,?,'queued','','','',?,?,?,?,?,?,?,?,?,?,?)",
+        "session_key,job_id,created_at,updated_at,goal_state) "
+        "VALUES (?,?,?,?,?,'queued','','','',?,?,?,?,?,?,?,?,?,?,?,?)",
         (tid, title, prompt, cwd, int(cwd_explicit), dispatch_platform, dispatch_chat_id, origin,
          agent_id, kind, source_session_key, json.dumps(source_access) if source_access else None,
-         key, job_id, now, now),
+         key, job_id, now, now, json.dumps(goal) if goal else None),
     )
     if commit:
         c.commit()
@@ -493,9 +495,48 @@ def list_running() -> list[dict]:
     return [_row(row) for row in _conn().execute("SELECT * FROM tasks WHERE status='running'")]
 
 
+def latest_goal(source: str) -> dict | None:
+    row = _conn().execute(
+        "SELECT * FROM tasks WHERE source_session_key=? AND kind='goal' "
+        "ORDER BY created_at DESC LIMIT 1", (source,)
+    ).fetchone()
+    return _row(row) if row else None
+
+
+def goal_state(row: dict) -> dict:
+    return json.loads(row.get('goal_state') or '{}')
+
+
+def finish_goal_segment(row: dict, goal: dict, status: str, result: str, note: str) -> bool:
+    """仅原运行者可提交：段结果、预算和队列游标要么一起落库，要么都不写。"""
+    c = _conn()
+    with c:
+        changed = c.execute(
+            "UPDATE tasks SET goal_state=?,status=?,progress_note=?,result_summary=?,result_full=?,updated_at=? "
+            "WHERE id=? AND kind='goal' AND status='running' AND run_version=?",
+            (json.dumps(goal), status, note, note, result, time.time(), row['id'], row['run_version']),
+        ).rowcount
+    return bool(changed)
+
+
+def cancel_waiting_goal(row: dict) -> bool:
+    state = goal_state(row)
+    if row['kind'] != 'goal' or row['status'] != 'failed' or not state.get('waiting'):
+        return False
+    state['waiting'] = False
+    c = _conn()
+    with c:
+        return bool(c.execute(
+            "UPDATE tasks SET goal_state=?, status='cancelled', result_summary='已取消', "
+            "progress_note='已取消', updated_at=? WHERE id=? AND status='failed' AND run_version=?",
+            (json.dumps(state), time.time(), row['id'], row['run_version']),
+        ).rowcount)
+
+
 def list_queued() -> list[dict]:
     rows = _conn().execute(
-        "SELECT * FROM tasks WHERE status='queued' ORDER BY created_at ASC"
+        "SELECT * FROM tasks WHERE status='queued' "
+        "ORDER BY CASE WHEN kind='goal' THEN updated_at ELSE created_at END ASC"
     ).fetchall()
     return [_row(r) for r in rows]
 
@@ -567,6 +608,8 @@ def finish(task_id: str, status: str, result_full: str, result_summary: str) -> 
     cur = get(task_id)
     if cur is None or status not in _ALLOWED_TRANSITIONS.get(cur["status"], frozenset()):
         return False
+    if cur['kind'] == 'goal' and status == 'done':
+        return False  # 持续目标只能由段末验收事务标记成功。
     c = _conn()
     c.execute(
         "UPDATE tasks SET status=?, result_full=?, result_summary=?, updated_at=? WHERE id=?",
@@ -627,7 +670,8 @@ def mark_orphans_failed(exclude_ids: set[str] | frozenset[str] = frozenset()) ->
     rows = c.execute(
         "SELECT * FROM tasks WHERE status IN ('queued','running')"
     ).fetchall()
-    orphans = [_row(r) for r in rows if r["id"] not in exclude_ids]
+    orphans = [_row(r) for r in rows if r["id"] not in exclude_ids
+               and not (r["kind"] == "goal" and r["status"] == "queued")]
     if orphans:
         now = time.time()
         c.executemany(

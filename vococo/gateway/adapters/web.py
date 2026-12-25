@@ -1459,6 +1459,9 @@ class WebAdapter:
             key = config.resolve_session_key("web", conv)
             text = str(body.get("text") or "").strip()
             command = is_command(text)
+            goal_command = command and text.split(None, 1)[0].lower() == '/goal'
+            if goal_command and (error := codex_native.validate_message(text, body, command=True)):
+                return web.json_response({'error': error}, status=400)
             save_queue = (body.get("persist_queue") is True and bool(body.get("client_request_id"))
                           and not command and not body.get("publish_reply"))
             selected = session_store.get_chosen_model(key)
@@ -1484,7 +1487,7 @@ class WebAdapter:
                 error = free_engine.message_error(text, attachments=any(body.get(k) for k in ("videos", "library_refs")))
                 if command and any(body.get(k) for k in ("files", "audios", "images")):
                     error = "命令和附件请分开发送，本轮未发送。"
-                elif command and text.split()[0] not in ("/clear", "/reset", "/new", "/history", "/status", "/help"):
+                elif command and not goal_command and text.split()[0] not in ("/clear", "/reset", "/new", "/history", "/status", "/help"):
                     error = "自研引擎试用版不支持这条命令，请使用网页控件或切回 Claude SDK。"
                 if error:
                     return web.json_response({"error": error}, status=400)
@@ -3046,7 +3049,9 @@ class WebAdapter:
         skills = [s for s in settings_store.list_skills() if s["enabled"]]
         return _compressed_json(
             {
-                "commands": [{"name": n, "desc": d} for n, d in COMMAND_LIST],
+                "commands": [{"name": n, "desc": d} for n, d in COMMAND_LIST] + [
+                    {"name": "goal", "desc": "启动持续任务；无参数查进度，cancel 取消"},
+                ],
                 "skills": [{"name": s["name"], "desc": s["description"]} for s in skills],
             }
         )

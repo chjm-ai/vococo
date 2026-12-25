@@ -286,6 +286,11 @@ class GatewayRunner:
             if error:
                 await adapter.send(inc.chat_id, f"跨会话续接未执行：{error}")
                 return f"未执行：{error}"
+        task = bg_tasks.task_for_session(key)
+        if task and task.get('kind') == 'goal':
+            reply = '持续任务会话只展示执行记录；请在来源会话使用 /goal 查看或取消。'
+            await adapter.send(inc.chat_id, reply)
+            return reply
         # 人工续聊链路:用户手动给这个会话发消息 = 重新激活它(归档只该滤掉静默
         # 会话)——自动取消归档,任何会话(web: 普通对话 / task: 后台任务)一视同仁,
         # 否则归档中的会话在侧边栏「工作中」过滤下不可见,续聊完也找不到
@@ -342,7 +347,19 @@ class GatewayRunner:
             return "当前会话不是普通网页任务，未重发。"
         compact_flag = False  # /compact 命令:不短路,走下方 converse 的压缩轮
         if core.is_command(inc.text):
-            outcome = core.handle_command(inc.text, key, model)
+            if inc.text.split(None, 1)[0].lower() == '/goal':
+                from ..core import goals
+
+                words = inc.text.split(None, 1)
+                if inc.platform != 'web' or not inc.manual_web:
+                    reply = '持续任务只支持在 Vococo 网页聊天中直接发起。'
+                elif inc.images or inc.audios or inc.files or inc.videos:
+                    reply = '`/goal` 和附件请分开发送。'
+                else:
+                    reply = goals.command(words[1] if len(words) == 2 else '', key, model, inc.chat_id)
+                outcome = core.CommandOutcome(reply=reply)
+            else:
+                outcome = core.handle_command(inc.text, key, model)
             compact_flag = outcome.compact
             # handled=False 且没回复 = 不是系统命令(比如 "/skill名"),原样当成
             # 普通消息往下走交给 agent;真正的未知命令仍带 reply,走下面短路分支。

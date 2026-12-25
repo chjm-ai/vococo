@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 from .. import config, providers
 from ..memory import agents, notices, session_store
 from ..tools import danger
-from . import delegation, research, task_events, tasks, worktree
+from . import delegation, goals, research, task_events, tasks, worktree
 from .repository_locks import checkout_lease, session_lease
 from .agent import (
     AgentReply,
@@ -223,7 +223,7 @@ class ApprovalRetry:
 
 
 def can_start_approval_retry(task: dict) -> bool:
-    return task.get("kind") != "research" and _owner_available(task)
+    return task.get('kind') not in ('goal', 'research') and _owner_available(task)
 
 
 def start_approval_retry(task: dict, retry: ApprovalRetry) -> None:
@@ -532,6 +532,13 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     tool_calls = 0  # 本轮顶层工具调用次数(子代理内部的不算),记进运行指标
     started_at = time.monotonic()
     token_budget, over_daily = _token_budget(row)
+    goal = tasks.goal_state(row)
+    evidence = goals.Evidence(goal['criterion']) if goal else None
+    if goal:
+        if dispatching.enabled() and (cap := dispatching.chain_budget(row['origin'])):
+            goal['budget'] = min(goal['budget'], cap)
+        remaining = max(0, goal['budget'] - goal['used'])
+        token_budget = min(token_budget or remaining, remaining)
     # 录过程时间线(工具调用 + 正文交错),跟普通文字对话(gateway/core.py converse())
     # 对齐——否则任务跑完侧边栏只看得到最后一句摘要,回溯不了 AI 到底做了什么。
     shared = SharedTurn(session_key, turn_id,
@@ -552,6 +559,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
         nonlocal draft_text, final_reply, budget_exceeded
         await shared.observe(ev)
+        if evidence:
+            evidence.observe(ev)
         draft_text = shared.draft
         sdk_session_id = shared.resume
         if isinstance(ev, ToolStarted) and ev.parent_id is None:
@@ -593,6 +602,9 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         # 空串,stream_turn 内部 providers.resolve(None,...) 自动落到全局默认。
         chosen_at_start = shared.chosen_model
         model = chosen_at_start or config.MODEL
+        if goal and goal.get('model') != model:
+            error_note = '持续目标的模型已变化，未执行。请重新发起目标。'
+            return
         # 起跑先记下本轮计划模型：running 期间回执不报上一轮的旧模型，收尾再用 SDK 回报覆盖。
         tasks.set_run_model(task_id, model)
         # 追加的标记指令只喂给模型,不进 turns 表(session_key.start_turn 存的是
@@ -612,6 +624,12 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         elif turn_text is not None and tasks.automatic_access(row).get("remote_brain") is True:
             execution["require_resume"] = True
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
+        if goal:
+            instruction += '\n\n' + goals.instruction(goal, row['prompt'])
+            execution['disallowed_tools'] = ['Agent', 'Task', 'mcp__vococo__dispatch_session',
+                                             'mcp__vococo__delegate_to_agent', 'mcp__vococo__continue_session',
+                                             'mcp__vococo__dispatch_task', 'mcp__vococo__run_subagent',
+                                             'mcp__vococo__add_cron_job', 'mcp__vococo__update_cron_job']
         if turn_text is not None and not approval_retry:
             if original := continuation_context(row, session_key, instruction):
                 execution["task_context"] = original
@@ -641,7 +659,13 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             project_root=row["cwd"] if effective_cwd != row["cwd"] else None,
         )
         timeout_min = _timeout_min(row)
-        if timeout_min > 0:
+        if goal:
+            remaining = goal['deadline'] - time.time()
+            if remaining <= 0 or token_budget <= 0:
+                error_note = '持续目标时限或 token 预算已用尽，未执行。'
+            else:
+                await asyncio.wait_for(_drive(), timeout=remaining)
+        elif timeout_min > 0:
             await asyncio.wait_for(_drive(), timeout=timeout_min * 60)
         else:
             await _drive()
@@ -649,7 +673,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     except asyncio.CancelledError:
         status = "cancelled"
     except asyncio.TimeoutError:
-        error_note = f"超时(超过 {timeout_min} 分钟)"
+        error_note = ('持续目标达到时限，未自动续跑。' if goal else f"超时(超过 {timeout_min} 分钟)")
     except Exception as exc:  # noqa: BLE001 —— 兜底:任何异常都要走到终态收尾,不留 running 僵尸
         error_note = f"执行出错:{exc}"
     finally:
@@ -702,7 +726,40 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     result_text = danger.redact_secrets(result_text)
     stored_text = result_text
-    if status == "cancelled":
+    if goal:
+        waiting = status != 'cancelled' and notices.turn_waiting(session_key, turn_id)
+        if approval_retry and replay and not replay.succeeded and status == 'done':
+            status = 'failed'
+            error_note = '原审批操作未确认执行，持续目标未自动续跑。'
+        if status != 'cancelled' and (waiting or (status == 'done' and final_reply is not None)):
+            status, note = goals.checkpoint(goal, evidence, effective_cwd, used_tokens, blocked=waiting)
+            goal['waiting'] = waiting
+        else:
+            status = 'cancelled' if status == 'cancelled' else 'failed'
+            goal['steps'] += 1
+            goal['used'] += used_tokens
+            goal['waiting'] = False
+            note = '已取消' if status == 'cancelled' else danger.redact_secrets(error_note or '本段执行中断')
+        clean_text, _ = _split_summary_tag(result_text)
+        stored_text = f'{clean_text}\n\n{note}' if clean_text else note
+        error_note = note if status == 'failed' else ''
+        if turn_id is not None:
+            session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key)
+        ok = tasks.finish_goal_segment(row, goal, status, stored_text, note)
+        if ok and status == 'queued':
+            shared.record_usage(final_reply)
+            final_reply.text = stored_text
+            await task_events.emit_checkpoint(task_id, sink, final_reply, turn_id)
+            if approval_retry:
+                approval_retry.finish('answered' if replay and replay.succeeded else 'verify_required')
+            if dispatching.enabled():
+                dispatching.finish(session_key, 'done')
+            if _running.get(task_id) is asyncio.current_task():
+                _running.pop(task_id, None)
+            _notify_activity(task_id)
+            _maybe_start_next()
+            return
+    elif status == "cancelled":
         stored_text = (result_text + "\n\n" if result_text else "") + "(任务已取消)"
         if turn_id is not None:
             session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key)
@@ -850,6 +907,7 @@ def dispatch(
     session_key: str | None = None,
     job_id: str | None = None,
     agent: str | None = None,
+    goal: dict | None = None,
 ) -> dict:
     """落库 + 尝试立即起跑(并发满则排队)。立即返回任务行,不等待执行。
 
@@ -882,11 +940,14 @@ def dispatch(
                "origin": origin, "task_id": task_id,
                "session_key": session_key, "job_id": job_id,
                "agent_id": target_id}
+    if goal and (access.get('chain_session') or access.get('remote_brain')):
+        raise ValueError('持续任务只支持由网页用户直接创建。')
     if access.get("chain_session"):
         task = delegation.create_related_task(context_session_key, title, prompt, **options)
     else:
+        extra = {'kind': 'goal', 'goal': goal} if goal else {}
         task = tasks.create(title, prompt, source_session_key=context_session_key,
-                            source_access=access, **options)
+                            source_access=access, **options, **extra)
     if model:
         session_store.set_chosen_model(tasks.session_key(task["id"]), model)
     _maybe_start_next()
@@ -915,6 +976,8 @@ async def append(task_id: str, instruction: str, *, fresh: bool = False) -> dict
 
     if row.get("kind") == "research":
         return {"ok": False, "message": "原生深度研究已移除，历史研究不支持续聊或恢复", "task": row}
+    if row.get('kind') == 'goal':
+        return {'ok': False, 'message': '持续目标不能从派发通道改写；请回来源会话使用 /goal。', 'task': row}
 
     if row["status"] == "queued":
         merged = f"{row['prompt']}\n\n--- 追加指令 ---\n{instruction}"
@@ -951,6 +1014,9 @@ def cancel(task_id: str) -> bool:
     from . import dispatch as dispatching
 
     stopped_children = dispatching.cancel_session(row["session_key"]) if dispatching.enabled() else False
+    if tasks.cancel_waiting_goal(row):
+        _notify_activity(task_id)
+        return True
     if row["status"] == "queued":
         # 排队中取消不会走 _run 的终态收尾(没有 on_task_terminal),
         # 但已是一个终态——需要通知离线用户(Web Push / 平台推送),

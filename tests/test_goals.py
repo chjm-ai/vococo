@@ -1,0 +1,180 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from vococo import config
+from vococo.core import goals, task_events, task_runner, tasks
+from vococo.core.agent import AgentReply, Done
+from vococo.gateway import core, notice_actions
+from vococo.memory import notices
+from vococo.gateway.adapters.web import WebAdapter
+from vococo.gateway.run import GatewayRunner
+
+
+@pytest.fixture
+def anyio_backend():
+    return 'asyncio'
+
+
+@pytest.fixture
+def env(isolated, monkeypatch):
+    monkeypatch.setattr(tasks, '_DB', None)
+    monkeypatch.setattr(task_runner, '_running', {})
+    monkeypatch.setattr(task_events, '_terminal_handlers', [])
+    monkeypatch.setattr(task_events, '_main_event_bridge', None)
+    monkeypatch.setattr(task_events, '_stream_sink_factory', None)
+    yield isolated
+    if tasks._DB:
+        tasks._DB.close()
+
+
+@pytest.mark.parametrize('suffix', ['', '\n限时：0', '\n限时：121', '\n预算：500001', '\n验收：文件 extra.md 包含 完成'])
+def test_parse_limits_and_requires_one_criterion(suffix):
+    raw = '检查导入\n验收：文件 report.md 包含 完成' + suffix
+    if suffix:
+        with pytest.raises(ValueError):
+            goals.parse(raw)
+    else:
+        title, state = goals.parse(raw)
+        assert title == '检查导入'
+        assert state['criterion'] == {'file': 'report.md', 'contains': '完成'}
+        assert (state['minutes'], state['budget']) == (90, 200000)
+
+
+@pytest.mark.parametrize('target', ['../outside', '.env', '/tmp/a', 'a/../b'])
+def test_file_verifier_rejects_unsafe_paths(target):
+    with pytest.raises(ValueError):
+        goals.parse(f'交付\n验收：文件 {target} 包含 完成')
+
+
+def test_verifier_rejects_symlinks_and_does_not_interpret_shell(tmp_path):
+    outside = tmp_path / 'other.md'
+    outside.write_text('完成')
+    (tmp_path / 'memo.md').symlink_to(outside)
+    assert not goals.Evidence({'file': 'memo.md', 'contains': '完成'}).verified(str(tmp_path))
+    assert goals.Evidence({'file': 'other.md', 'contains': '完成'}).verified(str(tmp_path))
+    with pytest.raises(ValueError):
+        goals.parse('检查导入\n验收：pytest tests/test_y.py')
+
+
+def test_recovery_keeps_only_committed_boundary_and_rejects_stale_run(env):
+    _, state = goals.parse('写报告\n验收：文件 report.md 包含 完成')
+    assert not tasks.latest_goal('web:owner')
+    safe = tasks.create('safe', '稿件', origin='chat', kind='goal', goal=state, source_session_key='web:owner')
+    unsafe = tasks.create('unsafe', '稿件', origin='chat', kind='goal', goal=state, source_session_key='web:other')
+    assert tasks.set_status(safe['id'], 'running') and tasks.set_status(unsafe['id'], 'running')
+    old = tasks.get(safe['id'])
+    state['steps'] = 1
+    assert tasks.finish_goal_segment(old, state, 'queued', '', '继续')
+    assert [row['id'] for row in tasks.mark_orphans_failed()] == [unsafe['id']]
+    assert tasks.goal_state(tasks.latest_goal('web:owner'))['steps'] == 1
+    assert tasks.set_status(safe['id'], 'running')
+    assert not tasks.finish_goal_segment(old, state, 'done', '', '错误的旧回执')
+
+
+async def _wait_for_task(task_id):
+    async with asyncio.timeout(4):
+        while task := task_runner._running.get(task_id):
+            await asyncio.shield(task)
+    return tasks.get(task_id)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('case, expected', [('verify', 'done'), ('stall', 'failed'), ('budget', 'failed'),
+                                            ('chain_cap', 'failed'), ('waiting', 'failed'), ('stop', 'cancelled')])
+async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monkeypatch, case, expected):
+    if case == 'chain_cap':
+        from vococo.core import dispatch
+
+        monkeypatch.setattr(dispatch, 'enabled', lambda: True)
+        monkeypatch.setenv('VOCOCO_TASK_CHAIN_TOKEN_BUDGET', '15')
+    calls = []
+    started = asyncio.Event()
+    terminal = []
+
+    async def record(task_id):
+        terminal.append(task_id)
+
+    async def stream(*args, cwd=None, **kwargs):
+        calls.append(kwargs['token_budget'])
+        if case == 'stop':
+            started.set()
+            await asyncio.Event().wait()
+        elif case == 'verify' and len(calls) == 2:
+            Path(cwd, 'report.md').write_text('核对完成')
+        turn_tokens = 15 if case == 'budget' else 10
+        yield Done(AgentReply('声称已经完成', [], None, False, turn_tokens=turn_tokens))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    monkeypatch.setattr(task_runner.notices, 'turn_waiting', lambda *_: case == 'waiting')
+    monkeypatch.setattr(task_events, '_terminal_handlers', [record])
+    owner = 'web:goal-test'
+    msg = goals.command('写报告\n验收：文件 report.md 包含 核对完成\n预算：15' if case == 'budget'
+                        else '写报告\n验收：文件 report.md 包含 核对完成', owner, config.MODEL, 'goal-test')
+    assert '已创建' in msg
+    row = tasks.latest_goal(owner)
+    if case == 'stop':
+        await asyncio.wait_for(started.wait(), 3)
+        assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
+    final = await _wait_for_task(row['id'])
+    assert final['status'] == expected, final['result_full']
+    assert calls == {'verify': [200000, 199990], 'stall': [200000, 199990], 'budget': [15],
+                     'chain_cap': [15, 5], 'waiting': [200000], 'stop': [200000]}[case]
+    assert terminal == [row['id']]
+    if case == 'waiting':
+        assert '等待处理' in goals.command('', owner, config.MODEL, 'goal-test')
+        assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
+        assert not task_runner.can_start_approval_retry(tasks.get(row['id']))
+
+
+@pytest.mark.anyio
+async def test_web_commands_and_send_route(env, monkeypatch):
+    monkeypatch.setattr(config, 'WEB_AUTH_TOKEN', 'goal-auth')
+    monkeypatch.setattr(config, 'TASK_MAX_CONCURRENCY', 0)
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    app = web.Application()
+    app.add_routes([web.get('/commands', adapter._handle_commands), web.post('/send', adapter._handle_send)])
+    monkeypatch.setattr(adapter, '_emit', lambda *_: None)
+    async with TestClient(TestServer(app), headers={'X-Auth-Token': 'goal-auth'}) as client:
+        menu = await client.get('/commands')
+        assert 'goal' in [c['name'] for c in (await menu.json())['commands']]
+        raw = '/goal 交付\n验收：文件 report.md 包含 完成'
+        rejected = await client.post('/send', json={'text': raw, 'files': [{'id': 'not-consumed'}]})
+        assert rejected.status == 400
+        response = await client.post('/send', json={'text': raw, 'client_request_id': 'goal-http'})
+        assert response.status == 200, await response.text()
+        incoming = await asyncio.wait_for(adapter._inbox.get(), 3)
+        await runner._dispatch_one(adapter, incoming)
+        goal = tasks.latest_goal(incoming.session_key)
+        assert goal and goal['status'] == 'queued'
+
+
+@pytest.mark.anyio
+async def test_goal_transcript_is_not_a_task_completion_channel(env):
+    _, state = goals.parse('交付\n验收：文件 report.md 包含 完成')
+    row = tasks.create('目标', '交付', origin='chat', kind='goal', goal=state)
+    assert tasks.set_status(row['id'], 'running')
+    assert not tasks.finish(row['id'], 'done', '模型说完成', '没有验收')
+    with pytest.raises(task_runner.ForegroundBusy):
+        await core.converse(row['session_key'], '进度如何？', None, None)
+    assert tasks.get(row['id'])['status'] == 'running'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('kind,label', [('approval', '允许一次'), ('ask', '继续')])
+async def test_goal_late_answer_does_not_issue_grant_or_consume_notice(env, monkeypatch, kind, label):
+    from vococo.tools import danger
+
+    _, state = goals.parse('交付\n验收：文件 report.md 包含 完成')
+    row = tasks.create('目标', '交付', origin='chat', kind='goal', goal=state)
+    granted = []
+    monkeypatch.setattr(danger, 'grant_once', lambda *args: granted.append(args))
+    notice_id = notices.add(session_key=row['session_key'], kind=kind, prompt='是否继续？',
+                            status='expired', options=[label])
+    result = await notice_actions.act(notice_id, label)
+    assert not result['ok'] and not granted
+    assert notices.get(notice_id)['status'] == 'expired'

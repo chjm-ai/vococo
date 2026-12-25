@@ -69,12 +69,16 @@ def usage_tokens(identifier: str) -> int:
                                 (identifier,)).fetchone()[0]
 
 
+def chain_budget(origin: str) -> int:
+    default = config.CHAT_TASK_TOKEN_BUDGET if origin == "chat" else config.TASK_TOKEN_BUDGET
+    return max(0, int(os.environ.get("VOCOCO_TASK_CHAIN_TOKEN_BUDGET", str(default))))
+
+
 def limit_budget(session: str, budget: int, origin: str) -> tuple[int, str]:
     row = current(session)
     if not row:
         return budget, ""
-    default = config.CHAT_TASK_TOKEN_BUDGET if origin == "chat" else config.TASK_TOKEN_BUDGET
-    cap = max(0, int(os.environ.get("VOCOCO_TASK_CHAIN_TOKEN_BUDGET", str(default))))
+    cap = chain_budget(origin)
     if not cap:
         return budget, ""
     remaining = cap - usage_tokens(row["root_id"])

@@ -285,6 +285,9 @@ async def converse(
 
     from ..tools import sessions
 
+    task = tasks.task_for_session(session_key)
+    if task and task.get('kind') == 'goal':
+        raise task_runner.ForegroundBusy('持续任务会话只展示执行记录；请在来源会话使用 /goal 查看或取消。')
     task_id = tasks.task_id_from_session_key(session_key) if not compact else None
     interrupt = allow_interrupt and not sessions.is_queued_instruction(session_key, user_text)
     async with session_lease(session_key), checkout_lease(cwd_override):

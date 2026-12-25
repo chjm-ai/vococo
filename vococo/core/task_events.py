@@ -180,6 +180,13 @@ async def _finish_stream(task: dict, sink, reply, turn_id: int | None) -> None:
                    "turn_id": turn_id, "is_error": task["status"] == "failed"})
 
 
+async def emit_checkpoint(task_id: str, sink: Sink | None, reply: AgentReply, turn_id: int | None) -> None:
+    """结束这一段的聊天流，不发送任务完成通知。"""
+    _started_tasks.discard(task_id)
+    if task := tasks.get(task_id):
+        await _finish_stream(task, sink, reply, turn_id)
+
+
 async def emit_terminal(
     task_id: str, *, sink: Sink | None = None,
     reply: AgentReply | None = None, turn_id: int | None = None,

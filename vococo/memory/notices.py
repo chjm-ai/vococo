@@ -192,6 +192,15 @@ def get(nid: str) -> dict | None:
     return _row(r) if r else None
 
 
+def turn_waiting(session_key: str, turn_id: int | None) -> bool:
+    if turn_id is None:
+        return False
+    return _conn().execute(
+        f"SELECT 1 FROM notices WHERE session_key=? AND source_turn_id=? AND status IN ({_OPEN_SQL}) LIMIT 1",
+        (session_key, turn_id),
+    ).fetchone() is not None
+
+
 def single_turn_approval(session_key: str, turn_id: int) -> dict | None:
     rows = _conn().execute(
         f"SELECT {_COLS} FROM notices WHERE session_key=? AND source_turn_id=? AND kind='approval' "

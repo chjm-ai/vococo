@@ -70,6 +70,8 @@ def _approval_scope(n: dict) -> tuple[dict | None, dict | None, bool]:
 
     key = n["session_key"]
     task = tasks.task_for_session(key)
+    if task and task.get('kind') == 'goal':
+        return task, None, True  # 持续目标不从通知重放已结束的操作或发放补批授权。
     origin = session_store.approval_origin(key, n["source_turn_id"], n["ts"])
     if n["source_turn_id"] is not None and origin is None:
         return task, None, True  # 来源已丢失，不能改用权限更宽的任务默认来源。
@@ -203,6 +205,12 @@ async def act(notice_id: str, label: str) -> dict:
 
     if n["status"] == "pending" and n["clarify_id"] and clarify.resolve(n["clarify_id"], label):
         return {"ok": True, "message": "已回答", "conv": conv}
+
+    from ..core import tasks
+
+    task = tasks.task_for_session(n['session_key'])
+    if task and task.get('kind') == 'goal' and not (n['kind'] == 'approval' and label == DENY_LABEL):
+        return {'ok': False, 'error': '持续目标的现场等待已结束，未发放授权或补答。请回来源会话核对后重新发起。'}
 
     if n["kind"] == "approval":
         if label == DENY_LABEL:
