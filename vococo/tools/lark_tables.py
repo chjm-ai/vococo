@@ -50,7 +50,7 @@ _INT = {"offset", "limit", "max-chars", "row-count", "col-count", "index", "coun
 class TableCommand:
     argv: tuple[str, ...]
     write: bool
-    approval_always: bool = False
+    remove_attachment: bool = False
     attachment: bytes | None = None
 
 
@@ -178,16 +178,42 @@ def _plain_value(value) -> bool:
     return type(value) in (int, float, bool)
 
 
+def _exact_base_table(options: dict) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9]{1,128}", options["base-token"])
+                and re.fullmatch(r"tbl[A-Za-z0-9]{1,125}", options["table-id"]))
+
+
+def _exact_attachment_cell(options: dict) -> bool:
+    return bool(_exact_base_table(options) and re.fullmatch(r"rec[A-Za-z0-9]{1,125}", options["record-id"])
+                and re.fullmatch(r"fld[A-Za-z0-9]{1,125}", options["field-id"]))
+
+
+def is_scoped_attachment_removal(options: dict) -> bool:
+    return _exact_attachment_cell(options) and all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", token)
+        for token in _option_values("file-token", options["file-token"])
+    )
+
+
+def scoped_attachment_removal_argv(options: dict) -> list[str]:
+    if not is_scoped_attachment_removal(options):
+        raise ValueError("免重复确认的附件移除必须使用明确 ID 和 file-token。")
+    # 通用快捷命令把 field-id 也当字段名查找；固定请求直接使用 ID，不做别名解析。
+    path = f"/open-apis/base/v3/bases/{options['base-token']}/tables/{options['table-id']}/remove_attachments"
+    items = [{"file_token": token} for token in dict.fromkeys(_option_values("file-token", options["file-token"]))]
+    body = {"attachments": {options["record-id"]: {options["field-id"]: items}}}
+    return ["api", "POST", path, "--as", "user", "--format=json",
+            "--data=" + json.dumps(body, ensure_ascii=False, separators=(",", ":"))]
+
+
 def is_routine_write(command: str, options: dict) -> bool:
     """只对已校验且无清空、关系改写或结构变更的操作启用常规写入策略。"""
     if command not in {"base.record-batch-create", "base.record-batch-update", "base.record-upload-attachment"}:
         return False
-    if (not re.fullmatch(r"[A-Za-z0-9]{1,128}", options["base-token"])
-            or not re.fullmatch(r"tbl[A-Za-z0-9]{1,125}", options["table-id"])):
-        return False
     if command == "base.record-upload-attachment":
-        return bool(re.fullmatch(r"rec[A-Za-z0-9]{1,125}", options["record-id"])
-                    and re.fullmatch(r"fld[A-Za-z0-9]{1,125}", options["field-id"]))
+        return _exact_attachment_cell(options)
+    if not _exact_base_table(options):
+        return False
     return all(_plain_value(value) for row in _batch_rows(command, options["json"]) for value in row.values())
 
 
@@ -233,7 +259,7 @@ def command_for(args: dict) -> TableCommand:
     if mode == "upload":
         argv.append("--file=./image.png" if domain == "base" else "--image=./image.png")
     if mode == "remove":
-        argv.append("--yes")  # 最终执行前必须经过不可免的移除审批。
+        argv.append("--yes")  # 只在宿主审批闸核对来源和目标后执行。
     return TableCommand(tuple(argv), bool(mode), mode == "remove")
 
 

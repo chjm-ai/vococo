@@ -117,14 +117,18 @@ async def test_managed_document_uses_selected_account_without_fallback(setup_lar
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("background", [False, True])
-async def test_delete_section_preserves_neighbours_and_requires_live_confirmation(setup_lark, monkeypatch, background):
+@pytest.mark.parametrize(("background", "trusted"), [(False, False), (False, True), (True, False), (True, True)])
+async def test_delete_section_preserves_neighbours_and_respects_source(setup_lark, monkeypatch, background, trusted):
     from vococo.gateway import clarify
 
     agent, _, _ = setup_lark
     key = danger.current_session_key()
     if background:
-        key = tasks.create("删除历史章节", "删除指定块", agent_id=agent["id"], source_session_key=key)["session_key"]
+        task = tasks.create("删除历史章节", "删除指定块", agent_id=agent["id"], source_session_key=key,
+                            source_access=tasks.capture_source_access(key), dispatch_platform="web",
+                            origin="chat" if trusted else "voice", kind="goal" if trusted else "chat")
+        assert tasks.set_status(task["id"], "running")
+        key = task["session_key"]
     target = "https://tenant.feishu.cn/docx/docA"
     args = {"operation": "update", "mode": "block_delete", "doc": target + "?next=/wiki/otherDoc", "revision_id": 29,
             "start_block_id": "oldTitle", "end_block_id": "oldVideo"}
@@ -156,17 +160,18 @@ async def test_delete_section_preserves_neighbours_and_requires_live_confirmatio
     change(agent, [binding("yue")])
     assert "只读" in (await lark_documents.execute(args))["content"][0]["text"]
     change(agent, [binding("yue", "write")])
-    permissions.set_session(key, "full")
+    permissions.set_session(key, "standard" if trusted else "full")
     adapter = SimpleNamespace(present_choice=present_choice)
     monkeypatch.setattr(config, "BG_APPROVAL_QUIET", "")
     monkeypatch.setattr(clarify, "background_adapter", lambda: adapter)
     task_session = danger.set_task_session(key) if background else None
-    front = None if background else clarify.set_current(key, adapter, key, turn_id=1)
+    front = None if background else clarify.set_current(key, adapter, key, turn_id=1, human_web=trusted)
     task_turn = clarify.bind_turn(key, 1) if background else None
     try:
         before = await lark_documents.execute({"operation": "fetch", "doc": "docA", "detail": "with-ids"})
         assert "oldVideo" in before["content"][0]["text"]
-        assert "未批准" in (await lark_documents.execute(args))["content"][0]["text"] and not writes
+        if not trusted:
+            assert "未批准" in (await lark_documents.execute(args))["content"][0]["text"] and not writes
         assert not (await lark_documents.execute(args))["isError"]
         after = await lark_documents.execute({"operation": "fetch", "doc": "docA", "detail": "with-ids"})
     finally:
@@ -175,7 +180,7 @@ async def test_delete_section_preserves_neighbours_and_requires_live_confirmatio
             danger.reset_task_session(task_session)
         if front is not None:
             clarify.reset_current(front)
-    assert len(writes) == 1 and len(prompts) == 2
+    assert len(writes) == 1 and len(prompts) == (0 if trusted else 2)
     assert json.loads(after["content"][0]["text"])["data"]["document"]["ids"] == ["keepBefore", "keepAfter"]
 
 
@@ -614,6 +619,45 @@ async def test_bound_video_respects_session_permission(setup_lark, monkeypatch, 
     else:
         assert "未批准" in result["content"][0]["text"]
         cli.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("manual", "field", "direct"), [
+    (True, "fldA", True), (True, "图片附件", False), (False, "fldA", False),
+])
+async def test_attachment_removal_uses_direct_policy_only_for_exact_targets(setup_lark, manual, field, direct):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    key = agents.main_session_key(agent)
+    args = table_call("base.record-remove-attachment", {
+        "base-token": "baseA", "table-id": "tblA", "record-id": "recA", "field-id": field, "file-token": ["fileA"],
+    })
+    change(agent, [binding("yue")])
+    assert "只读" in (await lark_documents.execute(args))["content"][0]["text"]
+    change(agent, [binding("yue", "write")])
+    prompts = []
+
+    async def present_choice(session_key, choice):
+        prompts.append(choice)
+        _, clarify_id, index = choice.options[-1][0].split()
+        assert clarify.resolve_current_button(session_key, clarify_id, index)
+
+    ctx = clarify.set_current(key, SimpleNamespace(present_choice=present_choice), key, turn_id=1, human_web=manual)
+    try:
+        result = await lark_documents.execute(args)
+    finally:
+        clarify.reset_current(ctx)
+    assert result["isError"] is not direct and len(prompts) == (0 if direct else 1)
+    assert calls.exists() is direct
+    if direct:
+        sent = json.loads(calls.read_text())
+        assert sent[:5] == ["--profile", "yue", "api", "POST",
+                            "/open-apis/base/v3/bases/baseA/tables/tblA/remove_attachments"]
+        assert sent[5:8] == ["--as", "user", "--format=json"]
+        assert json.loads(sent[8].removeprefix("--data=")) == {
+            "attachments": {"recA": {"fldA": [{"file_token": "fileA"}]}},
+        }
 
 
 @pytest.mark.anyio

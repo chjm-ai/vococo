@@ -387,16 +387,19 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False, sort_keys=True)
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
+        scoped_edit = bool(block_patch) or (remove and lark_tables.is_scoped_attachment_removal(args["table_options"]))
         if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch),
                                              immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch),
                                              receipt=approval,
-                                             routine_lark_account=account if _is_routine_write(args) else None):
+                                             direct_lark_account=account if scoped_edit or _is_routine_write(args) else None):
             if block_patch:
                 raise ValueError("未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。")
             raise ValueError("未批准，未写入飞书。")
     options = {} if video is None else {"video": video}
-    if approval.decision == danger.LARK_ROUTINE_DECISION:
+    if approval.decision in {danger.LARK_ROUTINE_DECISION, danger.LARK_SCOPED_EDIT_DECISION}:
         options["routine_write"] = True
+    if remove and approval.decision == danger.LARK_SCOPED_EDIT_DECISION:
+        argv = lark_tables.scoped_attachment_removal_argv(args["table_options"])
     result = await run_cli(argv, content, image, account=account, write=write, **options)
     verified = (result.get("ok") is True and (video is None or _has_video_receipt(result))
                 and (not block_patch or _has_block_patch_receipt(result)))
@@ -440,7 +443,7 @@ async def _execute_table(args: dict) -> dict:
         raise ValueError("表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
     image = await lark_tables.attachment_for(args)
     return await _run_bound(args, list(command.argv), "", image, account,
-                            write=command.write, remove=command.approval_always)
+                            write=command.write, remove=command.remove_attachment)
 
 
 def _table_capabilities(args: dict) -> dict:
@@ -547,7 +550,8 @@ lark_document = tool(
     "content 是直接提供的 Markdown；update 默认追加，支持 str_replace（空字符串删除匹配文字）、"
     "block_insert_after（需 block_id）。删除/替换指定块用 update 的 block_delete/ block_replace 模式，"
     "先用 fetch with-ids（section/range 可定位）拿最新 revision_id 和真实块 ID；指定单个 block_id，"
-    "或同父连续的 start_block_id 和 end_block_id。删除不传 content，替换只传 Markdown；两者需单次确认并读回核验。"
+    "或同父连续的 start_block_id 和 end_block_id。删除不传 content，替换只传 Markdown；写后必须读回核验。"
+    "明确的指定块删除/替换和指定附件移除在真人网页或其同 Agent 持续目标的可写绑定下直接通过；其他来源仍按原规则。"
     "局部编辑不要 overwrite，覆盖会丢失资源和评论。"
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"
