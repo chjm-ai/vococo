@@ -1742,6 +1742,7 @@ def _audit(tool: str, tier: str, reason: str, detail: str, decision: str) -> Non
 
 PUBLISH_REASON = "发布网站(SSH/上传/公开文件/覆盖站点)"
 LARK_BLOCK_PATCH_REASONS = {"block_delete": "删除飞书文档指定块", "block_replace": "替换飞书文档指定块"}
+LARK_ROUTINE_DECISION = "lark_bound_routine"
 _OPT_ONCE = "允许一次"
 _OPT_SESSION = "本次会话都允许"
 _OPT_TASK = "本轮任务都允许"
@@ -1885,6 +1886,7 @@ async def _approve(
     force_prompt: bool = False,
     once_only: bool = False,
     allow_task_confirmation: bool = False,
+    routine_lark_account: dict | None = None,
 ) -> bool:
     """审批底座:有交互通道 → 弹「允许一次 / 本次会话都允许 / [永远允许] / 拒绝」并阻塞等。
 
@@ -1931,6 +1933,16 @@ async def _approve(
         source_decision = await _approve_source_policy(reason, detail, tool, done, operation_key, receipt, lark_scoped)
         if source_decision is not None:
             return source_decision
+
+    if (routine_lark_account is not None and not scoped and not force_prompt
+            and redact_secrets(detail) == detail):
+        from ..core.lark_accounts import allow_routine_write
+
+        try:
+            if allow_routine_write(key, routine_lark_account):
+                return done(LARK_ROUTINE_DECISION, True)
+        except Exception:  # 账号或来源无法复核时不走免批路径。
+            return done("lark_binding_changed", False)
 
     # 完全访问档(会话或所属 Agent 开了,见 core/permissions.py):免批放行,照样留审批记录。
     # 前台/后台/cron 一视同仁——后台任务半夜卡在「待批」正是这个档位要解决的。
@@ -2177,6 +2189,7 @@ async def require_approval(
     reason: str, detail: str, *, restrict_noninteractive: bool = True, immutable_tool: str = "",
     receipt: ApprovalReceipt | None = None, force_prompt: bool = False, once_only: bool = False,
     allow_task_confirmation: bool = False,
+    routine_lark_account: dict | None = None,
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
@@ -2187,7 +2200,7 @@ async def require_approval(
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
                           operation_key=operation_key, receipt=receipt, force_prompt=force_prompt, once_only=once_only,
-                          allow_task_confirmation=allow_task_confirmation,
+                          allow_task_confirmation=allow_task_confirmation, routine_lark_account=routine_lark_account,
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 

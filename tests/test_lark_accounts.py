@@ -447,6 +447,67 @@ async def test_table_capability_menu_keeps_account_and_source_limits(setup_lark,
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("origin", "value", "allowed"), [
+    ("web", "原厂链接", True), ("web-auto", "原厂链接", False),
+    ("goal", "原厂链接", True), ("goal", ["已核对"], True), ("goal-main", "原厂链接", True),
+    ("goal", None, False), ("goal", [], False), ("goal", "   ", False),
+    ("goal", [{"id": "recRelation"}], False), ("cron", "原厂链接", False), ("other-agent", "原厂链接", False),
+])
+async def test_routine_table_write_obeys_binding_and_source_matrix(setup_lark, monkeypatch, origin, value, allowed):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    if origin == "goal-main":
+        agent = agents.get(agents.GENERAL_ID)
+    change(agent, [binding("yue", "write")])
+    source = config.SESSION_KEY if origin == "goal-main" else agents.main_session_key(agent)
+    if origin == "other-agent":
+        foreign = agents.create("其他 Agent")
+        change(foreign, [binding("yue", "write")])
+        source = agents.main_session_key(foreign)
+    if origin.startswith("web"):
+        key = source
+    else:
+        task = tasks.create("回填", "补规格资料", origin="cron" if origin == "cron" else "chat",
+                            dispatch_platform="web", kind="goal", source_session_key=source,
+                            source_access=tasks.capture_source_access(source), agent_id=agent["id"])
+        assert tasks.set_status(task["id"], "running")
+        key = task["session_key"]
+    permissions.set_session(key, "standard")
+    monkeypatch.setattr(clarify, "background_adapter", lambda: None)
+    token = danger.set_task_session(key)
+    front = (clarify.set_current(key, SimpleNamespace(platform="web"), key, human_web=origin == "web")
+             if origin.startswith("web") else None)
+    try:
+        args = table_call("base.record-batch-update", {"base-token": "baseA", "table-id": "tblA",
+                          "json": {"update_records": {"recA": {"规格": value}}}})
+        result = await lark_documents.execute(args)
+        assert result["isError"] is not allowed
+        assert calls.exists() is allowed
+    finally:
+        if front is not None:
+            clarify.reset_current(front)
+        danger.reset_task_session(token)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("payload", "hint"), [
+    ({"field_id_list": ["fldA"], "update_records": {"data": [["内容"]]}}, "rec记录ID"),
+    ({"update_records": {"recA": {"": "内容"}}}, "每条必须有明确字段"),
+])
+async def test_invalid_base_batch_is_rejected_before_approval(setup_lark, monkeypatch, payload, hint):
+    agent, _, calls = setup_lark
+    change(agent, [binding("yue", "write")])
+    approval = AsyncMock()
+    monkeypatch.setattr(danger, "require_approval", approval)
+    args = table_call("base.record-batch-update", {"base-token": "baseA", "table-id": "tblA", "json": payload})
+    result = await lark_documents.execute(args)
+    assert result["isError"] and hint in result["content"][0]["text"]
+    approval.assert_not_awaited()
+    assert not calls.exists()
+
+
+@pytest.mark.anyio
 async def test_dispatched_table_attachment_keeps_workspace_and_approval_checks(setup_lark, monkeypatch):
     from vococo.gateway import clarify
 

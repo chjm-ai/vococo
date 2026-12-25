@@ -283,7 +283,7 @@ async def _invoke(binary: str, argv: list[str], content: str, directory: str) ->
 
 
 async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, account: dict | None = None,
-                  write: bool = False, video: bytes | None = None) -> dict:
+                  write: bool = False, video: bytes | None = None, routine_write: bool = False) -> dict:
     binary = shutil.which("lark-cli")
     if not binary:
         raise ValueError("宿主未安装 lark-cli")
@@ -293,6 +293,8 @@ async def run_cli(argv: list[str], content: str, image: bytes | None = None, *, 
             await asyncio.to_thread(lark_accounts.verify, account, binary)
             if _managed_account(account["profile"], write=write) != account:
                 raise ValueError("飞书账号绑定在执行前已变化，请重新选择。")
+            if routine_write and not lark_accounts.allow_routine_write(danger.current_session_key(), account):
+                raise ValueError("飞书常规写入权限在执行前已变化，未写入。")
             argv = ["--profile", account["profile"], *argv]
         elif lark_accounts.for_session(lark_accounts.session_key()) is not None:
             raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
@@ -360,10 +362,20 @@ def _write_details(args: dict) -> dict:
     return details
 
 
+def _is_routine_write(args: dict) -> bool:
+    operation = args["operation"]
+    if operation == "table":
+        return lark_tables.is_routine_write(args["table_command"], args["table_options"])
+    return operation in {"insert_image", "insert_video"} or (
+        operation == "update" and args.get("mode", "append") in {"append", "block_insert_after"}
+    )
+
+
 async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
                      account: dict, *, write: bool, remove: bool = False, video: bytes | None = None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     block_patch = _BLOCK_PATCHES.get(args.get("mode")) if operation == "update" else None
+    approval = danger.ApprovalReceipt()
     if write:
         reason = block_patch or ("移除飞书表格附件" if remove else
                                  "写入飞书表格" if "table_command" in args else "写入飞书文档")
@@ -376,12 +388,16 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
         if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch),
-                                             immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch)):
+                                             immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch),
+                                             receipt=approval,
+                                             routine_lark_account=account if _is_routine_write(args) else None):
             if block_patch:
                 raise ValueError("未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。")
             raise ValueError("未批准，未写入飞书。")
-    media = {} if video is None else {"video": video}
-    result = await run_cli(argv, content, image, account=account, write=write, **media)
+    options = {} if video is None else {"video": video}
+    if approval.decision == danger.LARK_ROUTINE_DECISION:
+        options["routine_write"] = True
+    result = await run_cli(argv, content, image, account=account, write=write, **options)
     verified = (result.get("ok") is True and (video is None or _has_video_receipt(result))
                 and (not block_patch or _has_block_patch_receipt(result)))
     danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {args.get('mode', operation)}",
@@ -518,11 +534,13 @@ lark_document = tool(
     "lark_document",
     "飞书文档便捷工具（不代表飞书完整能力）。查文档用 search（query），读正文用 fetch（doc）。"
     "Agent 启用账号绑定后，本工具仅使用绑定账号；多账号时通过 profile 指定，目标不明确就问用户，"
-    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定仍走原有审批。"
+    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定下，真人网页或其同 Agent 持续目标的"
+    "普通追加、媒体上传和 Base 非空常规回填不重复审批，其他写操作仍按原权限档。"
     "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
     "不清楚当前支持的表格操作或参数时，用 operation=table_capabilities 查看实时菜单；只需提供绑定账号。"
     "多维表格链接先用 base.url-resolve（url），再用 base.table-list、base.field-list 或 base.record-list 核对目标。"
-    "新增/更新记录用 base.record-batch-create / base.record-batch-update，传 base-token、table-id、json 对象；"
+    '更新已有记录的 json 用 {"update_records":{"rec记录ID":{"字段名":"新值"}}}，不要传 field_id_list/data 矩阵；'
+    "更新用 base.record-batch-update、新增用 base.record-batch-create，传 base-token、table-id、json，写后读回；"
     "sheets.cells-set 传 url 或 spreadsheet-token、"
     "sheet-name 或 sheet-id、range、cells 数组。上传图片传 image_path，由系统授权并快照，不传 --file 或 --image 参数。"
     "旧 Agent 未迁移到绑定规则时，仍走现有 CLI 及审批规则。"
