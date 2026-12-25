@@ -36,6 +36,38 @@ def test_rejects_commands_files_and_invalid_parameters(args):
         lark.command_for(args)
 
 
+@pytest.mark.parametrize("invalid", [
+    {"block_id": "0"}, {"block_id": "-1"}, {"block_id": "doc123"}, {"block_id": "blkA,blkB"},
+    {"start_block_id": "blkA", "end_block_id": "-1"}, {"start_block_id": "blkA"},
+    {"start_block_id": "blkA", "end_block_id": "blkB", "block_id": "blkA"},
+    {"block_id": "blkA", "revision_id": -1}, {"block_id": "blkA", "revision_id": 0},
+    {"block_id": "blkA", "content": ""}, {"block_id": "blkA", "pattern": "旧内容"},
+])
+def test_block_delete_rejects_implicit_ranges_roots_and_content(invalid):
+    with pytest.raises(ValueError):
+        lark.command_for({"operation": "update", "doc": "doc123", "mode": "block_delete",
+                          "revision_id": 9, **invalid})
+
+
+def test_scoped_document_reads_and_block_patch_argv():
+    argv, _ = lark.command_for({"operation": "fetch", "doc": "doc123", "scope": "section", "detail": "with-ids",
+                                "start_block_id": "blkA", "context_before": 1, "context_after": 2})
+    assert argv[argv.index("--context-before") + 1:] == ["1", "--context-after", "2", "--max-depth", "-1"]
+    update = {"operation": "update", "doc": "doc123", "start_block_id": "blkA", "end_block_id": "blkB"}
+    with pytest.raises(ValueError, match="revision_id"):
+        lark.command_for({**update, "mode": "block_delete"})
+    argv, content = lark.command_for({**update, "mode": "block_delete", "revision_id": 9})
+    assert argv == ["docs", "+update", "--as", "user", "--doc", "doc123", "--command", "block_delete",
+                    "--end-block-id", "blkB", "--start-block-id", "blkA", "--revision-id", "9"]
+    assert content == ""
+    replace = {**update, "mode": "block_replace", "revision_id": 9}
+    argv, content = lark.command_for({**replace, "content": "## 改过的段落"})
+    assert argv[-4:] == ["--doc-format", "markdown", "--content", "-"]
+    assert content == "## 改过的段落"
+    with pytest.raises(ValueError, match="纯 Markdown"):
+        lark.command_for({**replace, "content": '<source path="@secret.mp4"/>'})
+
+
 def test_content_is_stdin_not_cli_file_expansion():
     argv, content = lark.command_for({"operation": "create", "title": "标题", "content": "正文\n$(whoami)"})
     assert argv[:2] == ["docs", "+create"]
@@ -69,6 +101,20 @@ async def test_search_uses_fixed_read_command_without_general_cli_approval(isola
 
 
 @pytest.mark.anyio
+async def test_block_edit_partial_result_preserves_upstream_evidence(monkeypatch):
+    data = {"result": "partial_success", "document": {"revision_id": 10}, "updated_blocks_count": 1,
+            "warnings": ["只删除了部分块"]}
+    monkeypatch.setattr(lark, "_managed_account", lambda profile, *, write: {"profile": "work"})
+    monkeypatch.setattr(lark.danger, "require_approval", AsyncMock(return_value=True))
+    run = AsyncMock(return_value={"ok": True, "data": data})
+    monkeypatch.setattr(lark, "run_cli", run)
+    result = await lark.execute({"operation": "update", "mode": "block_delete", "doc": "docA",
+                                 "start_block_id": "blkA", "end_block_id": "blkB", "revision_id": 9})
+    assert result["isError"] and json.loads(result["content"][0]["text"])["data"] == data
+    run.assert_awaited_once()
+
+
+@pytest.mark.anyio
 async def test_write_denial_never_launches_cli(monkeypatch):
     approve = AsyncMock(return_value=False)
     run = AsyncMock()
@@ -85,10 +131,14 @@ async def test_write_approval_is_bound_to_target_and_content(monkeypatch):
     run = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(lark.danger, "require_approval", approve)
     monkeypatch.setattr(lark, "run_cli", run)
-    await lark.execute({"operation": "update", "doc": "abc", "content": "新增内容", "mode": "append"})
-    assert "abc" in approve.call_args.args[1]
-    assert "新增内容" in approve.call_args.args[1]
+    target = "https://tenant.feishu.cn/docx/docA"
+    await lark.execute({"operation": "update", "doc": target + "#next=/wiki/otherDoc",
+                        "content": "新增内容", "mode": "append"})
+    detail = json.loads(approve.call_args.args[1])
+    assert detail["doc"] == target and detail["content"] == "新增内容"
     run.assert_awaited_once()
+    argv = run.call_args.args[0]
+    assert argv[argv.index("--doc") + 1] == target
 
 
 @pytest.mark.anyio

@@ -218,6 +218,10 @@ async def act(notice_id: str, label: str) -> dict:
             return {"ok": True, "message": "已拒绝", "conv": conv}
         if label not in APPROVE_LABELS:
             return {"ok": False, "error": "选项不存在"}
+        from ..tools import danger
+
+        if n["reason"] in danger.LARK_BLOCK_PATCH_REASONS.values():
+            return {"ok": False, "error": "指定块操作的现场确认已结束，请在原会话读回后重新发起。", "conv": conv}
         if session_store.is_deleted_web_session(n["session_key"]):
             return {"ok": False, "error": "原会话已删除"}
         if session_store.get_chat_engine(n["session_key"]) == "free":
@@ -237,7 +241,6 @@ async def act(notice_id: str, label: str) -> dict:
             if not task or access is None:
                 return {"ok": False, "error": "不能核对可恢复的原任务，未发放补批授权。请回原会话核对后继续。"}
             return _act_task_approval(n, task, access, label, conv)
-        from ..tools import danger
 
         if danger._category(n["reason"]) == "lark_data":
             danger.grant_once(n["session_key"], n["reason"], n["operation_key"])

@@ -1568,7 +1568,8 @@ def _category(reason: str) -> str:
     """把审批原因归一成稳定类别键(供「本次会话都允许」按类记忆)。"""
     if reason.startswith("写工作目录外的文件"):
         return "write_outside_cwd"
-    if reason in {"写入飞书文档", "写入飞书表格", "飞书原生 CLI 操作(可能读取、发送或修改数据)"}:
+    if reason in {"写入飞书文档", "写入飞书表格", "飞书原生 CLI 操作(可能读取、发送或修改数据)",
+                  *LARK_BLOCK_PATCH_REASONS.values()}:
         return "lark_data"
     return reason
 
@@ -1739,6 +1740,7 @@ def _audit(tool: str, tier: str, reason: str, detail: str, decision: str) -> Non
 
 
 PUBLISH_REASON = "发布网站(SSH/上传/公开文件/覆盖站点)"
+LARK_BLOCK_PATCH_REASONS = {"block_delete": "删除飞书文档指定块", "block_replace": "替换飞书文档指定块"}
 _OPT_ONCE = "允许一次"
 _OPT_SESSION = "本次会话都允许"
 _OPT_TASK = "本轮任务都允许"
@@ -1818,11 +1820,18 @@ def _lark_policy_source_allowed(key: str, *sources: dict) -> bool:
 
 
 async def _approve_continuation(reason: str, detail: str, tool: str, operation_key, done,
-                                *, heading: str = "跨会话续接需要单次批准") -> bool:
+                                *, heading: str = "跨会话续接需要单次批准", allow_task_confirmation: bool = False) -> bool:
     from ..gateway import clarify
     from ..gateway.core import Choice
 
     ctx = clarify.current()
+    timeout = config.CLARIFY_TIMEOUT
+    if ctx is None and allow_task_confirmation:
+        # 只向仍在执行此操作的任务会话发卡，不复用来源会话或事后许可。
+        task_turn = clarify.get_context()
+        if (task_turn and task_turn.session_key == _task_session_var.get()
+                and task_turn.adapter is not None and not _in_quiet_hours()):
+            ctx, timeout = task_turn, config.BG_APPROVAL_WAIT_SEC
     if not ctx or ctx.turn_id is None or _is_group_session(ctx.session_key):
         return done("scoped_no_approval", False)
     choices = [_OPT_ONCE, _OPT_DENY]
@@ -1834,7 +1843,7 @@ async def _approve_continuation(reason: str, detail: str, tool: str, operation_k
     except Exception:
         clarify.abandon(p.clarify_id)
         return done("error", False)
-    answer = await clarify.wait(p.clarify_id, config.CLARIFY_TIMEOUT)
+    answer = await clarify.wait(p.clarify_id, timeout)
     return done("approved_once", True) if answer == _OPT_ONCE else done("timeout" if answer is None else "denied", False)
 
 
@@ -1874,6 +1883,7 @@ async def _approve(
     lark_scoped: bool = False,
     force_prompt: bool = False,
     once_only: bool = False,
+    allow_task_confirmation: bool = False,
 ) -> bool:
     """审批底座:有交互通道 → 弹「允许一次 / 本次会话都允许 / [永远允许] / 拒绝」并阻塞等。
 
@@ -1906,7 +1916,7 @@ async def _approve(
         return done("remote_check_error", False)
     if once_only:
         return await _approve_continuation(reason, detail, tool, operation_key, done,
-                                           heading="此操作需要单次确认")
+                                           heading="此操作需要单次确认", allow_task_confirmation=allow_task_confirmation)
     if resent:
         if reason == PUBLISH_REASON and operation_key and not scoped and not access.get("remote_brain"):
             from ..gateway import clarify
@@ -2165,6 +2175,7 @@ async def _ask_approval(
 async def require_approval(
     reason: str, detail: str, *, restrict_noninteractive: bool = True, immutable_tool: str = "",
     receipt: ApprovalReceipt | None = None, force_prompt: bool = False, once_only: bool = False,
+    allow_task_confirmation: bool = False,
 ) -> bool:
     """供 MCP 工具(如 cron 启用/删除)复用的审批。默认非交互通道拒绝(持久化类操作
     不该在 cron 上下文里被 agent 静默改动)。不给「永远允许」。"""
@@ -2175,6 +2186,7 @@ async def require_approval(
     operation_key = hashlib.sha256(f"{immutable_tool}\0{reason}\0{detail}".encode()).hexdigest() if immutable_tool else None
     return await _approve(reason, detail, restrict_noninteractive, tool="(内置工具)",
                           operation_key=operation_key, receipt=receipt, force_prompt=force_prompt, once_only=once_only,
+                          allow_task_confirmation=allow_task_confirmation,
                           lark_scoped=immutable_tool == "lark_document" and reason == "写入飞书文档")
 
 

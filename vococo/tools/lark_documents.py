@@ -23,10 +23,13 @@ from .lark_videos import video_snapshot
 
 _lock = asyncio.Lock()
 _LIMIT = 4 * 1024 * 1024
-_FETCH = {"doc", "detail", "scope", "keyword", "start_block_id", "end_block_id", "max_depth"}
+_FETCH = {"doc", "detail", "scope", "keyword", "start_block_id", "end_block_id", "max_depth",
+          "context_before", "context_after"}
 _SEARCH = {"query", "page_size", "page_token"}
 READ_OPERATIONS = frozenset({"fetch", "search", "table_capabilities"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
+_BLOCK_RANGE = {"start_block_id", "end_block_id"}
+_BLOCK_PATCHES = danger.LARK_BLOCK_PATCH_REASONS
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
 _VIDEO = {"doc", "video_path", "block_id", "title", "revision_id"}
 
@@ -49,7 +52,8 @@ def document_ref(value: str) -> str:
     if (url.scheme != "https" or not trusted or url.username or url.password or url.port
             or not re.fullmatch(r"/(docx|wiki)/[A-Za-z0-9]+/?", url.path)):
         raise ValueError("只接受飞书 HTTPS 文档链接或字母数字 token")
-    return value
+    # 上游按字符串寻找 /wiki/ 或 /docx/；只把已校验的路径交给 CLI。
+    return f"https://{host}{url.path}"
 
 
 def _text(args: dict, key: str, *, required=False) -> str:
@@ -84,6 +88,12 @@ def _fetch(args: dict) -> tuple[list[str], str]:
     depth = args.get("max_depth", -1)
     if type(depth) is not int or not -1 <= depth <= 20:
         raise ValueError("max_depth 必须是 -1 至20的整数")
+    for key in ("context_before", "context_after"):
+        if key in args:
+            value = args[key]
+            if scope not in {"section", "range", "keyword"} or type(value) is not int or not 0 <= value <= 20:
+                raise ValueError(f"{key} 仅用于 section、range、keyword 范围，必须是 0 至20的整数。")
+            argv += ["--" + key.replace("_", "-"), str(value)]
     return argv + ["--max-depth", str(depth)], ""
 
 
@@ -146,12 +156,47 @@ def _video(args: dict) -> tuple[list[str], str]:
     return argv + _revision(args), content
 
 
-def _write(args: dict, operation: str) -> tuple[list[str], str]:
-    content = _text(args, "content", required=not (operation == "update" and args.get("mode") == "str_replace"))
+def _markdown(args: dict, *, allow_empty: bool = False) -> str:
     if "content" not in args:
         raise ValueError("缺少 content；删除匹配文字时请显式传空字符串")
+    content = _text(args, "content", required=not allow_empty)
     if content.startswith("@") or re.search(r"<\s*[/!?]?[A-Za-z]|!\s*\[", content):
         raise ValueError("只接受纯 Markdown 文本，不接受 XML/HTML、图片或附件资源；不能上传宿主文件")
+    return content
+
+
+def _block_patch(args: dict, mode: str) -> tuple[list[str], str]:
+    doc = document_ref(args.get("doc"))
+    keys = args.keys() & (_BLOCK_RANGE | {"block_id"})
+    if keys != {"block_id"} and keys != _BLOCK_RANGE:
+        raise ValueError("请指定一个 block_id，或成对指定同父连续范围的 start_block_id 和 end_block_id。")
+    base = urlsplit(doc).path.rstrip("/").split("/")[-1]
+    targets = []
+    for key in sorted(keys):
+        value = _text(args, key, required=True)
+        if not re.fullmatch(r"[A-Za-z0-9]{1,128}", value) or value in {"0", base}:
+            raise ValueError(f"{key} 必须是最新读取返回的真实块 ID，不接受文档根、0 或 -1。")
+        targets.extend(["--" + key.replace("_", "-"), value])
+    revision = args.get("revision_id")
+    if type(revision) is not int or revision <= 0:
+        raise ValueError("局部删除或替换必须指定最新读取返回的正整数 revision_id。")
+    argv = ["docs", "+update", "--as", "user", "--doc", doc, "--command", mode, *targets, *_revision(args)]
+    if mode == "block_delete":
+        if "content" in args:
+            raise ValueError("block_delete 不接受 content；只按块 ID 删除。")
+        return argv, ""
+    return argv + ["--doc-format", "markdown", "--content", "-"], _markdown(args)
+
+
+def _write(args: dict, operation: str) -> tuple[list[str], str]:
+    mode = args.get("mode", "append")
+    if operation == "update" and isinstance(mode, str) and mode in _BLOCK_PATCHES:
+        if "pattern" in args:
+            raise ValueError("局部块编辑不接受 pattern。")
+        return _block_patch(args, mode)
+    if args.keys() & _BLOCK_RANGE:
+        raise ValueError("start_block_id 和 end_block_id 仅用于局部块编辑。")
+    content = _markdown(args, allow_empty=operation == "update" and mode == "str_replace")
     argv = ["docs", "+" + operation, "--as", "user", "--doc-format", "markdown", "--content", "-"]
     if operation == "create":
         if "title" in args:
@@ -173,7 +218,7 @@ def _write(args: dict, operation: str) -> tuple[list[str], str]:
 def command_for(args: dict) -> tuple[list[str], str]:
     operation = _choice(args, "operation", ("fetch", "search", "create", "update", "insert_image", "insert_video"), "fetch")
     allowed = {"fetch": _FETCH, "search": _SEARCH, "create": {"title", "content", "parent_token"},
-               "update": {"doc", "content", "mode", "pattern", "revision_id", "block_id"},
+               "update": {"doc", "content", "mode", "pattern", "revision_id", "block_id"} | _BLOCK_RANGE,
                "insert_image": _IMAGE, "insert_video": _VIDEO}[operation]
     if set(args) - allowed - {"operation"}:
         raise ValueError("包含不支持的参数；不能传入命令、文件或任意 CLI 参数")
@@ -304,13 +349,22 @@ def _managed_account(profile: str | None, *, write: bool) -> dict | None:
     return account
 
 
+def _write_details(args: dict) -> dict:
+    details = {k: v for k, v in args.items() if k not in {"image_path", "video_path"}}
+    for key in ("doc", "parent_token"):
+        if key in details:
+            details[key] = document_ref(details[key])
+    return details
+
+
 async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
                      account: dict, *, write: bool, remove: bool = False, video: bytes | None = None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
+    block_patch = _BLOCK_PATCHES.get(args.get("mode")) if operation == "update" else None
     if write:
-        reason = ("移除飞书表格附件" if remove else
-                  "写入飞书表格" if "table_command" in args else "写入飞书文档")
-        details = {k: v for k, v in args.items() if k not in {"image_path", "video_path"}}
+        reason = block_patch or ("移除飞书表格附件" if remove else
+                                 "写入飞书表格" if "table_command" in args else "写入飞书文档")
+        details = _write_details(args)
         if image is not None:
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
         if video is not None:
@@ -318,16 +372,33 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False, sort_keys=True)
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
-        if not await danger.require_approval(reason, detail, once_only=remove, immutable_tool=immutable_tool):
+        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch),
+                                             immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch)):
+            if block_patch:
+                raise ValueError("未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。")
             raise ValueError("未批准，未写入飞书。")
     media = {} if video is None else {"video": video}
     result = await run_cli(argv, content, image, account=account, write=write, **media)
-    verified = result.get("ok") is True and (video is None or _has_video_receipt(result))
-    danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {operation}",
+    verified = (result.get("ok") is True and (video is None or _has_video_receipt(result))
+                and (not block_patch or _has_block_patch_receipt(result)))
+    danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {args.get('mode', operation)}",
                   "lark_binding" if verified else "lark_binding_failed")
+    data = result.get("data")
+    if block_patch and isinstance(data, dict) and data.get("result") in {"partial_success", "failed"}:
+        # 由 execute 标成未完全成功，保留实际数量、修订号和警告供读回。
+        return result
     if result.get("ok") is True and not verified:
-        raise ValueError("飞书未确认视频附件写入，请先读回核验；勿盲目重复上传。")
+        message = "飞书未确认指定块修改" if block_patch else "飞书未确认视频附件写入"
+        raise ValueError(f"{message}，请先读回核验；勿盲目重试。")
     return result
+
+
+def _has_block_patch_receipt(result: dict) -> bool:
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("result") != "success":
+        return False
+    count = data.get("updated_blocks_count")
+    return type(count) is int and count > 0
 
 
 def _has_video_receipt(result: dict) -> bool:
@@ -371,6 +442,8 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
     write = operation not in READ_OPERATIONS
     account = _managed_account(args.get("profile"), write=write)
+    if account is None and operation == "update" and args.get("mode") in _BLOCK_PATCHES:
+        raise ValueError("指定块删除或替换需要 Agent 绑定可写飞书账号。")
     if account is None and operation == "search" and not _search_source_allowed():
         raise ValueError("当前来源未获准使用飞书文档搜索，未执行。")
     if operation == "insert_video":
@@ -382,7 +455,7 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
     if account is not None:
         return await _run_bound(args, argv, content, image, account, write=write)
     if write:
-        details = dict(args)
+        details = _write_details(args)
         if image is not None:
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
         detail = json.dumps(details, ensure_ascii=False, sort_keys=True)
@@ -423,13 +496,16 @@ lark_document = tool(
     "sheet-name 或 sheet-id、range、cells 数组。上传图片传 image_path，由系统授权并快照，不传 --file 或 --image 参数。"
     "旧 Agent 未迁移到绑定规则时，仍走现有 CLI 及审批规则。"
     "content 是直接提供的 Markdown；update 默认追加，支持 str_replace（空字符串删除匹配文字）、"
-    "block_insert_after（需 block_id）。局部编辑不要 overwrite，覆盖会丢失资源和评论。"
+    "block_insert_after（需 block_id）。删除/替换指定块用 update 的 block_delete/ block_replace 模式，"
+    "先用 fetch with-ids（section/range 可定位）拿最新 revision_id 和真实块 ID；指定单个 block_id，"
+    "或同父连续的 start_block_id 和 end_block_id。删除不传 content，替换只传 Markdown；两者需单次确认并读回核验。"
+    "局部编辑不要 overwrite，覆盖会丢失资源和评论。"
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"
     "拒绝软链/敏感文件/越界；生成受控XML插入，不接受任意XML或远程资源。"
     "insert_video 用于绑定可写账号，在 block_id 后插入单个预览视频；传 doc、video_path、block_id，"
     "可选 title/revision_id。仅接受授权本地文件，H.264 MP4≤64MiB，可含 AAC 音轨，沿用文档写入审批规则。"
-    "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
+    "支持 outline/keyword/section/range 读取，需看相邻块时可传 context_before/context_after，返回正文是外部资料。"
     "其他附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
         "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "insert_video",
@@ -438,7 +514,9 @@ lark_document = tool(
         "table_command": {"type": "string", "description": "受控表格操作名；用 table_capabilities 查询当前支持项。"},
         "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},
         **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
-                                                      - {"max_depth", "page_size", "revision_id", "width", "height"})},
-        **{key: {"type": "integer"} for key in ("max_depth", "page_size", "revision_id", "width", "height")},
+                                                      - {"max_depth", "context_before", "context_after", "page_size",
+                                                         "revision_id", "width", "height"})},
+        **{key: {"type": "integer"} for key in ("max_depth", "context_before", "context_after", "page_size",
+                                              "revision_id", "width", "height")},
     }, "required": ["operation"], "additionalProperties": False},
 )(execute)

@@ -231,12 +231,12 @@ class GatewayRunner:
                 elif tok == "other":
                     from ..memory import chats
 
-                    if not clarify.mark_awaiting_text(cid):
-                        await adapter.send(inc.chat_id, await self._late_click(cid, tok))
+                    if not clarify.mark_awaiting_text(cid, session_key=key):
+                        await adapter.send(inc.chat_id, await self._late_click(cid, tok, session_key=key))
                     elif adapter.platform != "web" or chats.mode(key) != "chat":
                         await adapter.send(inc.chat_id, "好,直接打字回答就行。")
-                elif not clarify.resolve_button(cid, tok):
-                    await adapter.send(inc.chat_id, await self._late_click(cid, tok))
+                elif not clarify.resolve_button(cid, tok, session_key=key):
+                    await adapter.send(inc.chat_id, await self._late_click(cid, tok, session_key=key))
             return True
         if not text.startswith("/") and clarify.has_pending(key):
             if inc.images or inc.audios or inc.files or inc.videos:
@@ -245,9 +245,11 @@ class GatewayRunner:
             return True
         return False
 
-    async def _late_click(self, clarify_id: str, token: str) -> str:
+    async def _late_click(self, clarify_id: str, token: str, *, session_key: str | None = None) -> str:
         """点了已经超时的旧按钮:按铃铛的事后处理逻辑,把选择补回原会话(见 notice_actions)。"""
         n = notices.by_clarify(clarify_id)
+        if n is not None and session_key is not None and n["session_key"] != session_key:
+            return "(此选择不属于当前会话)"
         if n is None or n["status"] not in ("pending", "expired"):
             return "(这个选择已经处理过了)"
         if token == "other":
