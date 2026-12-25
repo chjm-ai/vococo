@@ -316,9 +316,13 @@ def _task_view(task: dict, data: dict) -> dict:
                     if task["status"] in tasks.TERMINAL_STATUSES else "")
     end = offset + length
     agent_id = task.get("agent_id") or ""
+    key = tasks.session_key(task["id"])
+    # 实际执行模型：已跑过的任务优先取 SDK 最近一轮真实回报的模型，网页端事后切换
+    # 会话模型不会重写它；queued 或还没执行过时退回会话选定模型/全局默认。
+    actual = session_store.get_actual_model(key) if task["status"] != "queued" else ""
+    model = actual or session_store.get_chosen_model(key) or config.MODEL
     return {"id": task["id"], "title": _clean(task["title"]), "status": task["status"],
-            # 实际执行模型：任务会话显式选过就用它，否则是全局默认。
-            "model": session_store.get_chosen_model(tasks.session_key(task["id"])) or config.MODEL,
+            "model": model,
             "agent_id": agent_id, "agent": (_light_meta(agent_id) if agent_id else {}).get("name", ""),
             "progress": _clean(task.get("progress_note", ""))[:8000], "result": result[offset:end],
             "next_offset": end if end < len(result) else None,

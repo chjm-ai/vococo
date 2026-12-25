@@ -122,6 +122,26 @@ async def test_create_task_model_choice_and_default_receipt(client):
     assert session_store.get_chosen_model(tasks.session_key(default["id"])) == ""
 
 
+async def test_task_receipt_keeps_executed_model_after_later_session_model_switch(client):
+    """网页端事后打开/切换任务会话模型(只改 chosen_model)不能让回执改写历史执行模型。"""
+    register_gpt_models()
+    picked = await create(client, model="gpt-6.2-sol")
+    key = tasks.session_key(picked["id"])
+    assert tasks.set_status(picked["id"], "running") and tasks.set_status(picked["id"], "done")
+    session_store.update_context(key, 10, 200000, "gpt-6.2-sol")
+    session_store.set_chosen_model(key, "gpt-6.2-astra")
+    result = await post(client, "get_task", {"id": picked["id"]})
+    assert result["model"] == "gpt-6.2-sol"
+    assert session_store.get_chosen_model(key) == "gpt-6.2-astra"
+
+    default = await create(client, idempotency_key="request-0003")
+    dkey = tasks.session_key(default["id"])
+    assert tasks.set_status(default["id"], "running") and tasks.set_status(default["id"], "done")
+    session_store.update_context(dkey, 10, 200000, config.MODEL)
+    session_store.set_chosen_model(dkey, "gpt-6.2-sol")
+    assert (await post(client, "get_task", {"id": default["id"]}))["model"] == config.MODEL
+
+
 async def test_create_task_invalid_or_ambiguous_model_creates_nothing(client):
     register_gpt_models()
     ambiguous = await post(client, "create_task", {**CREATE, "model": "gpt"}, 400)
