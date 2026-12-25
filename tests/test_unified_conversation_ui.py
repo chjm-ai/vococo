@@ -477,7 +477,6 @@ def test_recent_rows_carry_agent_avatar():
 
 
 @pytest.mark.parametrize(("tab", "label", "field", "key"), [
-    ("recent", "recentMainFilter", "recentShowMain", "vococo_recent_show_main"),
     ("agents", "agentAllFilter", "agentShowAll", "vococo_agent_show_all"),
 ])
 def test_sidebar_filter_is_persistent_and_only_visible_on_own_tab(tab, label, field, key):
@@ -495,71 +494,61 @@ def test_sidebar_filter_is_persistent_and_only_visible_on_own_tab(tab, label, fi
     assert f'localStorage.setItem("{key}", S.{field}?"1":"0")' in sidebar
 
 
-def test_recent_main_filter_uses_ids_before_pagination_and_toggle_restores_rows():
-    """执行真实筛选/分页函数，主会话同名的子会话和语音任务不得被过滤。"""
+def test_recent_shows_active_agent_mains_once_by_name_before_pagination():
     node = shutil.which("node")
     if not node:
         pytest.skip("需要 Node 执行侧栏筛选函数")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     agents = STATIC_AGENTS.read_text(encoding="utf-8")
-    lookup = re.search(r"function agentByMainConv\(conv\)\{[^\n]+", agents).group(0)
-    source = sidebar[sidebar.index('$("#recentShowMain").onchange=') : sidebar.index("function buildCronGroupHeader")]
-    script = f"""
-const assert = require('node:assert/strict');
-const checkbox = {{}};
-const isChildTask=item=>item?.relation==='child';
-const stored = {{}};
-const localStorage = {{setItem:(key, value)=>stored[key]=value}};
-const TAB_PAGE_SIZE = 20;
-const S = {{recentShowMain:false, convFilter:'active', tabShown:{{recent:20}},
-  agents:[{{main_conv:'agent:alpha'}}, {{main_conv:'agent:beta'}}],
-  voiceSidebar:{{tasks:[{{conv:'task:1', title:'主会话', last_ts:500}},
-    {{conv:'task:later', pinned:true, last_ts:2000}}]}},
-  convs:[{{conv:'later', pinned:true, last_ts:2001}},
-    {{conv:'main', title:'主会话', pinned:true, last_ts:1000}},
-    {{conv:'agent:alpha', title:'Alpha', last_ts:999}},
-    {{conv:'agent:beta', title:'Beta', last_ts:998}},
-    {{conv:'child', title:'主会话', last_ts:997}},
-    {{conv:'same-name', title:'Alpha', last_ts:996}},
-    {{conv:'archived', archived:true, last_ts:995}},
-    ...Array.from({{length:20}}, (_,i)=>({{conv:'child-'+i, last_ts:100-i}}))]}};
-const $ = ()=>checkbox;
-const el = (tag, cls)=>({{cls, append(){{}}}});
-const buildConvRow = c=>({{conv:c.conv}});
-const buildVoiceTaskRow = buildConvRow;
-const sideTabEmpty = text=>({{text}});
-let rows;
-function renderConvs(){{ rows=[]; renderRecentTab({{append:r=>rows.push(r)}}, false); }}
-{lookup}
-{source}
+    source = "\n".join([
+        sidebar[sidebar.index("function buildConvRow("):sidebar.index("const CONV_SHOW_MAX")],
+        sidebar[sidebar.index("function isChatConversation("):sidebar.index("function buildCronGroupHeader")],
+        agents[agents.index("function agentTasks("):agents.index("function agentKey(")],
+        agents[agents.index("function agentHasActivity("):agents.index("function renderAgentsTab(")],
+    ])
+    script = source + r"""
+const assert=require('node:assert/strict');
+const general={id:'general',main_conv:'main',name:'总助理'};
+const alpha={id:'alpha',main_conv:'alpha-main',name:'活跃助理'};
+const beta={id:'beta',main_conv:'beta-main',name:'空闲助理'};
+const alphaMain={conv:alpha.main_conv,last_ts:999,pending_review:true,archived:false};
+const S={convFilter:'active',agentShowAll:true,tabShown:{recent:20},live:{},pendingReview:{},
+  voiceSidebar:{tasks:[{conv:'task:1',title:'主会话',last_ts:500}]},
+  convs:[{conv:'main',title:'历史聊天',pinned:true,last_ts:1000},
+    {conv:'beta-main',title:'旧标题',last_ts:998},
+    {conv:'same-name',title:'活跃助理',last_ts:997},
+    {conv:'later',pinned:true,last_ts:2000},
+    {conv:'archived',archived:true,last_ts:996},
+    ...Array.from({length:20},(_,i)=>({conv:'child-'+i,last_ts:100-i}))],
+  sidebarPages:{conversations:{head:{agent_summary:{alpha:{main:alphaMain,unread:1,working:[]}}}}}};
+const TAB_PAGE_SIZE=20, withConvLookupIndex=fn=>fn(), sidebarAgents=()=>[general,alpha,beta];
+const sidebarAgentById=id=>sidebarAgents().find(a=>a.id===id), agentById=sidebarAgentById;
+const agentOwnsConv=(a,conv)=>a.id==='general' && !['main','alpha-main','beta-main'].includes(conv);
+const isChildTask=()=>false, sidebarConvLive=conv=>!!S.live[conv], fmtTime=()=>'';
+const el=(_,cls)=>({cls,dataset:{},children:[],classList:{contains:()=>false},append(n){this.children.push(n);}});
+const buildVoiceTaskRow=t=>({dataset:{conv:t.conv}}), convAgentAvatar=()=>el('span','avatar');
+const fillSidebarScope=()=>22, bindRowSwipeActions=()=>{}, sideTabEmpty=text=>({text});
+let rows, opened;
+const openConv=conv=>{opened=conv;};
+function renderConvs(){rows=[];renderRecentTab({append:r=>rows.push(r)},false);}
+const ids=()=>rows.map(r=>r.dataset?.conv).filter(Boolean);
 renderConvs();
-const ids = ()=>rows.filter(r=>r.conv).map(r=>r.conv);
-assert.equal(ids().length, 20);
-assert.deepEqual(ids().slice(0,3), ['child','same-name','task:1']);
-assert.ok(!ids().some(id=>['main','agent:alpha','agent:beta','archived'].includes(id)));
-assert.equal(ids().at(-1), 'child-16');
-assert.ok(rows.at(-1).cls.includes('convmore'));
-rows.at(-1).onclick();
-assert.equal(ids().length, 23);
-assert.ok(!ids().includes('later') && !ids().includes('task:later'));
-S.convs.find(c=>c.conv==='later').pinned=false;
-S.voiceSidebar.tasks.find(t=>t.conv==='task:later').pinned=false;
-renderConvs();
-assert.deepEqual(ids().slice(0,2), ['later','task:later']);
-S.convs.find(c=>c.conv==='later').pinned=true;
-S.voiceSidebar.tasks.find(t=>t.conv==='task:later').pinned=true;
-checkbox.onchange({{target:{{checked:true}}}});
-assert.equal(stored.vococo_recent_show_main, '1');
-assert.equal(S.tabShown.recent, 20);
-assert.deepEqual(ids().slice(0,5), ['main','agent:alpha','agent:beta','child','same-name']);
-checkbox.onchange({{target:{{checked:false}}}});
-assert.equal(stored.vococo_recent_show_main, '0');
-S.convFilter='archived'; renderConvs();
-assert.deepEqual(ids(), ['archived','task:1']);
-S.convs=[]; S.voiceSidebar=null; renderConvs();
-assert.equal(rows[0].text, '暂无最近会话');
+assert.deepEqual(ids().slice(0,3),['alpha-main','same-name','task:1']);
+assert.equal(ids().length,20);
+assert.equal(rows[0].children[0].children.find(n=>n.cls==='ct').textContent,alpha.name);
+assert.ok(!rows[0].children[0].children.some(n=>n.cls==='more'));
+rows[0].onclick();assert.equal(opened,alpha.main_conv);
+rows.at(-1).onclick();assert.equal(ids().length,23);
+assert.ok(!ids().some(id=>['main','beta-main','later','archived'].includes(id)));
+S.convs.push({...alphaMain});renderConvs();
+assert.equal(ids().filter(id=>id==='alpha-main').length,1);
+S.convs.pop();alphaMain.pinned=true;renderConvs();assert.ok(!ids().includes('alpha-main'));
+alphaMain.pinned=false;S.live.main=true;renderConvs();assert.equal(ids()[0],'main');
+S.convFilter='archived';renderConvs();assert.deepEqual(ids(),['archived']);
+S.convFilter='active';S.sidebarPages=null;S.voiceSidebar.tasks.push({conv:'task:2',agent_id:'alpha',task_status:'running'});
+renderConvs();assert.ok(!ids().includes('alpha-main'),'旧接口未返回的主会话不能假定未归档');
 """
-    subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    subprocess.run([node, "-e", script], check=True)
 
 
 def test_sidebar_task_rows_never_show_stop_button():
@@ -610,7 +599,7 @@ def test_agent_tab_hides_pinned_children_and_their_unread_badges():
     items = source[source.index("function agentTasks(") : source.index("function agentKey(")]
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
     live = sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")]
-    chat_filter = sidebar[sidebar.index("function isChatConversation(") : sidebar.index("function isRecentMainConv(")]
+    chat_filter = sidebar[sidebar.index("function isChatConversation(") : sidebar.index("function renderRecentTab(")]
     script = f"""
 const assert=require('node:assert/strict');
 const a={{id:'general',main_conv:'main'}};
@@ -652,7 +641,7 @@ def test_agent_status_uses_known_rows_without_searching_the_sidebar_again():
         sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")],
         js[js.index("function agentById("):js.index("// Agent 主会话在")],
         js[js.index("function agentOwnsConv("):js.index("function agentKey(")],
-        js[js.index("function renderAgentsTab("):js.index("function renderAgentGroup(")],
+        js[js.index("function agentHasActivity("):js.index("function renderAgentGroup(")],
         sidebar[sidebar.index("function convProject("):sidebar.index("function pinnedConvs(")],
         sidebar[sidebar.index("function convLookupLists("):sidebar.index("async function delConv(")],
         """

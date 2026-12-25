@@ -30,14 +30,17 @@ from urllib.parse import urlparse
 from .. import config, providers
 from ..memory import agents, notices, session_store
 from ..tools import danger
-from . import delegation, research, task_events, tasks, worktree
+from . import delegation, engine_replay, free_provider, research, task_events, tasks, worktree
 from .repository_locks import checkout_lease, session_lease
 from .agent import (
     AgentReply,
     BudgetWarning,
+    ContextUsage,
     Done,
+    SessionStarted,
     ToolInput,
     ToolStarted,
+    sdk_route_fingerprint,
     stream_turn,
 )
 from .session_execution import SharedTurn, stream_run
@@ -235,13 +238,68 @@ def start_approval_retry(task: dict, retry: ApprovalRetry) -> None:
         raise
 
 
-def start_claimed(task: dict, turn_text: str, *, approval_retry: ApprovalRetry | None = None) -> None:
+@dataclass(frozen=True)
+class ModelHandoff:
+    previous: str
+    target: str
+    route: str
+    previous_sdk: str | None
+    previous_segment: str | None
+
+    @classmethod
+    def prepare(cls, task: dict, model: str) -> ModelHandoff:
+        key = tasks.session_key(task["id"])
+        previous = session_store.get_chosen_model(key) or config.MODEL
+        route = cls._eligible_route(key, previous, model)
+        engine_replay.remote_task_handoff(key, task)
+        return cls(previous, model, route, session_store.get_sdk_session_id(key),
+                   session_store.engine_context(key).get("segment"))
+
+    @staticmethod
+    def _eligible_route(key: str, previous: str, target: str) -> str:
+        native = ("agy-native:", "agy-trial:", "codex-native:")
+        if previous.startswith(native) or target.startswith(native) or session_store.get_chat_engine(key) != "sdk":
+            raise ValueError("该任务的执行通道不能通过 MCP 换模型，请在网页处理")
+        resolved = providers.resolve(target, config.MODEL)
+        api = free_provider.resolve(target)
+        if ((api and not api.profile.sdk_compatible)
+                or not providers.accepts_portable_history(target, endpoint=resolved[1].get("ANTHROPIC_BASE_URL", ""))):
+            raise ValueError("指定模型没有可用的 SDK 历史交接通道，未切换模型")
+        return sdk_route_fingerprint(target, resolved)
+
+    def matches(self, key: str) -> bool:
+        return ((session_store.get_chosen_model(key) or config.MODEL) == self.previous
+                and session_store.get_sdk_session_id(key) == self.previous_sdk
+                and session_store.engine_context(key).get("segment") == self.previous_segment
+                and not session_store.is_deleted_web_session(key))
+
+    def promote(self, key: str, sdk_session: str | None) -> None:
+        if not sdk_session or sdk_session == self.previous_sdk:
+            raise ValueError("目标模型没有确认新的 SDK 会话，保留原模型")
+        if not self.matches(key) or self._eligible_route(key, self.previous, self.target) != self.route:
+            raise ValueError("会话或目标通道已变化，未保存模型切换，请核对本轮结果")
+        # 上游确认新会话后才提交切换；连接失败不丢旧续接点。
+        session_store.set_chosen_model(key, self.target, handoff="isolated", new_sdk_session=sdk_session,
+                                       task_handoff_route=self.route)
+
+
+def remote_task_resume_route(key: str, model: str) -> str:
+    route = session_store.engine_context(key).get("task_handoff_route", "")
+    if route and sdk_route_fingerprint(model) != route:
+        raise ValueError("该 SDK 会话绑定的模型通道已变化，不能续接；请恢复原配置或显式指定不同模型")
+    return route
+
+
+def start_claimed(task: dict, turn_text: str, *, approval_retry: ApprovalRetry | None = None,
+                  model_handoff: ModelHandoff | None = None) -> None:
     """启动已由调用方原子抢占为 running 的任务，启动失败时释放并发槽。"""
     task_id = task["id"]
     try:
         session_store.set_conv_archived(tasks.session_key(task_id), False)
         _notify_activity(task_id)
         opts = {"approval_retry": approval_retry} if approval_retry else {}
+        if model_handoff:
+            opts["model_handoff"] = model_handoff
         _running[task_id] = _spawn(task_id, turn_text, **opts)
     except Exception:
         tasks.finish(task_id, "failed", "", "续接启动失败，未执行")
@@ -250,7 +308,7 @@ def start_claimed(task: dict, turn_text: str, *, approval_retry: ApprovalRetry |
 
 
 def _spawn(task_id: str, turn_text: str | None = None, *, fresh: bool = False,
-           approval_retry: ApprovalRetry | None = None) -> asyncio.Task:
+           approval_retry: ApprovalRetry | None = None, model_handoff: ModelHandoff | None = None) -> asyncio.Task:
     """起跑一轮任务,用【全新的】contextvars 上下文。
 
     asyncio.create_task 默认复制调用方的上下文:网页会话里调 dispatch_session 派出的任务,
@@ -263,6 +321,8 @@ def _spawn(task_id: str, turn_text: str | None = None, *, fresh: bool = False,
     opts = {"fresh": True} if fresh else {}
     if approval_retry:
         opts["approval_retry"] = approval_retry
+    if model_handoff:
+        opts["model_handoff"] = model_handoff
     run = _run(task_id, turn_text, **opts)
     spawned = asyncio.create_task(run, context=contextvars.Context())
     spawned.add_done_callback(lambda finished: _ordinary_run_done(
@@ -450,7 +510,7 @@ def _timeout_min(row: dict) -> int:
 
 
 async def _run(task_id: str, turn_text: str | None = None, *, fresh: bool = False,
-               approval_retry: ApprovalRetry | None = None) -> None:
+               approval_retry: ApprovalRetry | None = None, model_handoff: ModelHandoff | None = None) -> None:
     key = tasks.session_key(task_id)
     row = tasks.get(task_id) or {}
     review_cwd = row.get("review_cwd") if row.get("execution_profile") == "review" else None
@@ -459,6 +519,8 @@ async def _run(task_id: str, turn_text: str | None = None, *, fresh: bool = Fals
             raise ValueError("待评审的工作树已不可用")
         if not session_store.is_deleted_web_session(key):
             opts = {"approval_retry": approval_retry} if approval_retry else {}
+            if model_handoff:
+                opts["model_handoff"] = model_handoff
             await _run_with_workspace(task_id, turn_text, fresh=fresh, **opts)
 
 
@@ -491,7 +553,8 @@ def _retry_matches(retry: ApprovalRetry, shared: SharedTurn, previous_turn: int 
 
 
 async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: bool,
-                              approval_retry: ApprovalRetry | None = None) -> None:
+                              approval_retry: ApprovalRetry | None = None,
+                              model_handoff: ModelHandoff | None = None) -> None:
     """跑一个任务的一轮对话。turn_text 为 None(首次派发)用 row['prompt'];
     非 None(追问/cron 再次触发)则是这一轮实际发给模型的文本——历史靠 resume 接,
     不用每次都把全部历史重新拼进 prompt(见 append())。"""
@@ -511,6 +574,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     # result_full 摘要)——这样任务完成后用户能在侧边栏"后台任务"分组里看到完整对话,
     # 并且能继续用文字追问(续聊直接走 web 发消息路径的 converse(),见 web.py)。
     source_access = approval_retry.source_access if approval_retry else tasks.automatic_access(row)
+    handoff_text = engine_replay.remote_task_handoff(session_key, row) if model_handoff else ""
     turn_id = session_store.start_turn(session_key, prompt_text, source_access=source_access)
     from . import dispatch as dispatching
 
@@ -535,7 +599,9 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     # 录过程时间线(工具调用 + 正文交错),跟普通文字对话(gateway/core.py converse())
     # 对齐——否则任务跑完侧边栏只看得到最后一句摘要,回溯不了 AI 到底做了什么。
     shared = SharedTurn(session_key, turn_id,
-                        fresh=fresh or (row.get("origin") == "cron" and turn_text is None))
+                        fresh=fresh or model_handoff is not None or (row.get("origin") == "cron" and turn_text is None))
+    if model_handoff:
+        shared.chosen_model = model_handoff.target
     retry_matches = not approval_retry or _retry_matches(approval_retry, shared, previous_turn)
     if approval_retry and not approval_retry.resume:
         # 新 SDK 会话仍用原任务历史交接，但绝不复用旧 transcript 或许可。
@@ -551,7 +617,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     async def _observe(ev) -> None:
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
         nonlocal draft_text, final_reply, budget_exceeded
-        await shared.observe(ev)
+        if not model_handoff or not isinstance(ev, (SessionStarted, ContextUsage, Done)):
+            await shared.observe(ev)
         draft_text = shared.draft
         sdk_session_id = shared.resume
         if isinstance(ev, ToolStarted) and ev.parent_id is None:
@@ -607,14 +674,23 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                     raise ValueError(refused)
 
         execution = {"token_budget": token_budget, "usage_callback": track_usage}
-        if approval_retry:
-            execution["require_resume"] = bool(approval_retry.resume)
-        elif turn_text is not None and tasks.automatic_access(row).get("remote_brain") is True:
-            execution["require_resume"] = True
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
-        if turn_text is not None and not approval_retry:
-            if original := continuation_context(row, session_key, instruction):
-                execution["task_context"] = original
+        if model_handoff:
+            if not (shared.alive() and model_handoff.matches(session_key)
+                    and session_store.active_source_access(session_key) == source_access):
+                raise ValueError("任务模型或会话已在另一处变化，未发送交接正文")
+            execution.update(expected_route=model_handoff.route, task_context=handoff_text, include_external_context=False)
+        elif approval_retry:
+            execution["require_resume"] = bool(approval_retry.resume)
+        elif turn_text is not None:
+            remote = source_access.get("remote_brain") is True
+            if remote:
+                execution["require_resume"] = True
+            if route := (remote_task_resume_route(session_key, model) if remote else ""):
+                # 新 SDK 已持有经筛选的正文，不再补发旧首轮或迟到的网页回执。
+                execution.update(expected_route=route, include_external_context=False)
+            elif original := continuation_context(row, session_key, instruction):
+                execution["task_context"] = engine_replay.remote_task_text(original) if remote else original
         async for ev in stream_run(
             shared, instruction + _SUMMARY_TAG_INSTRUCTION, stream_fn=stream_turn, model=model, cwd=effective_cwd,
             allow_precompact=not approval_retry,
@@ -624,7 +700,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             await _observe(ev)
 
     # 登记本轮属于哪个任务会话:审批闸据此把要批的操作推到 Web 任务会话、记审批记录/待批队列
-    task_session_token = danger.set_task_session(session_key, inherit_pending=not approval_retry)
+    task_session_token = danger.set_task_session(session_key, inherit_pending=not (approval_retry or model_handoff))
     replay_token = danger.approval_replay.set(replay) if replay else None
     retry_token = danger.approval_retry_active.set(bool(approval_retry))
     from ..gateway import clarify
@@ -645,6 +721,10 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             await asyncio.wait_for(_drive(), timeout=timeout_min * 60)
         else:
             await _drive()
+        if model_handoff and not (error_note or budget_exceeded):
+            if not shared.alive() or session_store.active_source_access(session_key) != source_access:
+                raise ValueError("原会话已变化，未保存模型切换，请核对本轮结果")
+            model_handoff.promote(session_key, final_reply.sdk_session_id if final_reply else None)
         status = "failed" if error_note else "done"
     except asyncio.CancelledError:
         status = "cancelled"
@@ -705,7 +785,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     if status == "cancelled":
         stored_text = (result_text + "\n\n" if result_text else "") + "(任务已取消)"
         if turn_id is not None:
-            session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key)
+            session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key, failed=True)
         ok = tasks.set_status(task_id, "cancelled", progress_note="已取消")
     elif status == "done":
         clean_text, tag_summary = _split_summary_tag(result_text)
@@ -718,7 +798,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         if turn_id is not None:
             session_store.finish_turn(
                 turn_id, stored_text, events=timeline.blocks,
-                session_key=session_key,
+                session_key=session_key, failed=True,
             )
         ok = tasks.finish(task_id, "failed", result_text, _humanize_error(error_note) if error_note else "执行失败")
     if approval_retry:
@@ -740,7 +820,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             flush=True,
         )
 
-    if final_reply is not None:
+    if final_reply is not None and (not model_handoff or status == "done"):
         shared.record_usage(final_reply)
     _record_agent_run(task_id, status, turn_id)
     # 终态真正落库后才交出所有权；收尾异常仍由本轮 done callback 兜底。

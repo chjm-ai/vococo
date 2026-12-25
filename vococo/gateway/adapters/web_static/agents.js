@@ -185,6 +185,10 @@ function agentKey(a){ return "agent:"+a.id; }
 // 展开后默认只露 5 行:主会话 1 行 + 子会话 4 行,其余折进「展开更多」(2026-10-01 主人定:原来 1+7 行太长)。
 // 「项目」Tab 的分组仍用 sidebar.js 的 CONV_SHOW_MAX。
 const AGENT_CONV_SHOW_MAX = 4;
+function agentHasActivity(a, working=agentWorking(a), unread=agentUnread(a)){
+  // 「稍后处理」仍独立展示，但有活跃或未读时不隐藏所属 Agent。
+  return working || unread || agentWorking(a, true) || agentUnread(a, true);
+}
 function renderAgentsTab(box, inCall){
   const agents=sidebarAgents();
   if(!agents.length){ box.append(sideTabEmpty("加载中…")); return; }
@@ -192,8 +196,7 @@ function renderAgentsTab(box, inCall){
   withConvLookupIndex(()=>{
     for(const a of agents){
       const working=agentWorking(a), unread=agentUnread(a);
-      // 「稍后处理」仍独立展示，但有活跃或未读时不隐藏所属 Agent。
-      if(S.agentShowAll || working || unread || agentWorking(a, true) || agentUnread(a, true)){
+      if(S.agentShowAll || agentHasActivity(a, working, unread)){
         renderAgentGroup(box, a, inCall, cached, working, unread);
       }
     }
@@ -255,8 +258,8 @@ function renderAgentGroup(box, a, inCall, cached, working, unread){
 }
 // 「最近」Tab 每行前面的 Agent 头像(sidebar.js renderRecentTab):结构同 Agent 行,工作中蹦跳 + 「···」气泡;
 // 找不到归属(无项目的普通会话、无主任务、Agent 已删)一律算总助理,和 Agent Tab 的归属口径一致
-function convAgentAvatar(row, conv, busy){
-  const a=agentForConv(conv) || sidebarAgentById(findConv(conv)?.agent_id) || sidebarAgentById("general");
+function convAgentAvatar(row, conv, busy, mainAgent){
+  const a=mainAgent || agentForConv(conv) || sidebarAgentById(findConv(conv)?.agent_id) || sidebarAgentById("general");
   const av=el("span","agavwrap");
   av.innerHTML='<span class="agjump">'+avatarSvg(a&&a.avatar)+(busy?'<span class="agbub"><i></i><i></i><i></i></span>':'')+'</span>';
   const waiting=!busy && sidebarPendingSends.has(conv);
