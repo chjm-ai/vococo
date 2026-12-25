@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -6,10 +7,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import goals, task_events, task_runner, tasks
-from vococo.core.agent import AgentReply, Done
+from vococo.core import goal_review, goals, task_events, task_runner, tasks
+from vococo.core.agent import AgentReply, Done, ToolFinished, ToolInput
 from vococo.gateway import core, notice_actions
-from vococo.memory import notices
+from vococo.memory import notices, session_store
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
 
@@ -142,7 +143,7 @@ async def test_web_commands_and_send_route(env, monkeypatch):
     async with TestClient(TestServer(app), headers={'X-Auth-Token': 'goal-auth'}) as client:
         menu = await client.get('/commands')
         assert 'goal' in [c['name'] for c in (await menu.json())['commands']]
-        raw = '/goal 交付\n验收：文件 report.md 包含 完成'
+        raw = '/goal 把所有产品的图片和字段都补齐完整'
         rejected = await client.post('/send', json={'text': raw, 'files': [{'id': 'not-consumed'}]})
         assert rejected.status == 400
         response = await client.post('/send', json={'text': raw, 'client_request_id': 'goal-http'})
@@ -151,6 +152,54 @@ async def test_web_commands_and_send_route(env, monkeypatch):
         await runner._dispatch_one(adapter, incoming)
         goal = tasks.latest_goal(incoming.session_key)
         assert goal and goal['status'] == 'queued'
+        state = tasks.goal_state(goal)
+        assert state['criterion'] == {'auto': True}
+        assert (state['minutes'], state['budget']) == (90, 200000)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('case', ['verified', 'rejected', 'partial', 'no_read', 'write_after_read'])
+async def test_one_line_goal_requires_independent_review_of_fresh_receipts(env, monkeypatch, case):
+    owner = 'web:auto-goal'
+    session_store.append(owner, '目标是春季产品表，图片和型号必填', '表的范围已确认')
+    session_store.append(owner, 'https://demo.feishu.cn/base/BascnExample?table=tblSpring', '收到')
+    session_store.append(owner, '秘密 api_key: abcdefghi123456', '不转交凭据')
+    checks = []
+    runner_calls = []
+
+    async def stream(_history, prompt, **kwargs):
+        if kwargs.get('tool_guard'):
+            checks.append(prompt)
+            assert (await kwargs['tool_guard']({}, None, None))['hookSpecificOutput']['permissionDecision'] == 'deny'
+            assert kwargs['expected_route'] and kwargs['include_external_context'] is False
+            grade = '{"verified":true,"receipts":[1]}' if case in ('verified', 'partial') else '{"verified":false,"receipts":[]}'
+            yield Done(AgentReply(grade, [], None, False, turn_tokens=5))
+            return
+        runner_calls.append(prompt)
+        if case != 'no_read':
+            yield ToolInput('mcp__vococo__lark_document', 'read',
+                            {'operation': 'table', 'table_command': 'base.record-list',
+                             'table_options': {'base-token': 'BascnExample', 'table-id': 'tblSpring'}})
+            data = {'ok': True, 'data': {'has_more': case == 'partial', 'records': [{'image': ['图'], '型号': 'A1'}]}}
+            yield ToolFinished('mcp__vococo__lark_document', True, json.dumps(data), 'read')
+        if case == 'write_after_read':
+            yield ToolInput('Write', 'write', {'file_path': 'other.md', 'content': '变动'})
+            yield ToolFinished('Write', True, '已写入', 'write')
+        yield Done(AgentReply('自报完成\n' + goal_review.READY, [], None, False, turn_tokens=10))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    assert '已创建' in goals.command('把产品的图片和字段都补齐', owner, config.MODEL, 'auto-goal')
+    row = await _wait_for_task(tasks.latest_goal(owner)['id'])
+    assert '春季产品表' in runner_calls[0] and 'abcdefghi123456' not in runner_calls[0]
+    assert 'https://demo.feishu.cn/base/BascnExample?table=tblSpring' in runner_calls[0]
+    assert (row['status'] == 'done') == (case == 'verified')
+    assert tasks.goal_state(row)['used'] == len(checks) * 5 + len(runner_calls) * 10
+    assert bool(checks) == (case in ('verified', 'rejected', 'partial'))
+    if checks:
+        receipt = json.loads(checks[0].split('\n', 1)[1])['sdk_receipts'][0]
+        assert receipt['whole_table'] == (case != 'partial')
+        assert 'BascnExample' in receipt['request'] and '自报完成' not in checks[0]
+    assert goal_review.READY not in row['result_full']
 
 
 @pytest.mark.anyio

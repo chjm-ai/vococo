@@ -1661,7 +1661,7 @@ _HANDOFF_CREDENTIAL = re.compile(
 _HANDOFF_CREDENTIAL_URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/?#@]+@", re.I)
 
 
-def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
+def engine_handoff(session_key: str, context: dict, *, keep_lark_links: bool = False) -> list[tuple[str, str]]:
     """只交接切换时点之前的近期聊天正文，不携带附件或工具记录。"""
     if not context.get("carry"):
         return []
@@ -1683,7 +1683,12 @@ def engine_handoff(session_key: str, context: dict) -> list[tuple[str, str]]:
         if redact_secrets(text) != text or _HANDOFF_CREDENTIAL.search(text) or _HANDOFF_CREDENTIAL_URL.search(text):
             continue
         # 作品库的网站引用作为独立 URL 行追加到用户消息；旧轮次也没有单独的附件字段。
-        user = "\n".join(line for line in user.splitlines() if not re.fullmatch(r"https?://\S+", line.strip(), re.I))
+        user = "\n".join(line for line in user.splitlines()
+                         if not re.fullmatch(r"https?://\S+", line.strip(), re.I)
+                         or (keep_lark_links and re.fullmatch(
+                             r"https://(?:[A-Za-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)"
+                             r"/(?:base|wiki|sheets)/[A-Za-z0-9]+/?(?:\?(?:table|view|sheet)=[A-Za-z0-9]+"
+                             r"(?:&(?:table|view|sheet)=[A-Za-z0-9]+)*)?", line.strip())))
         if user.strip():
             result.append((user[:300], assistant[:600]))
     return result

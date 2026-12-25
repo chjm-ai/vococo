@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 from .. import config, providers
 from ..memory import agents, notices, session_store
 from ..tools import danger
-from . import delegation, engine_replay, free_provider, goals, research, task_events, tasks, worktree
+from . import delegation, engine_replay, free_provider, goal_review, goals, research, task_events, tasks, worktree
 from .repository_locks import checkout_lease, session_lease
 from .agent import (
     AgentReply,
@@ -598,6 +598,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     token_budget, over_daily = _token_budget(row)
     goal = tasks.goal_state(row)
     evidence = goals.Evidence(goal['criterion']) if goal else None
+    reviewed = False
     if goal:
         if dispatching.enabled() and (cap := dispatching.chain_budget(row['origin'])):
             goal['budget'] = min(goal['budget'], cap)
@@ -657,7 +658,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     async def _drive() -> None:
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
-        nonlocal chosen_at_start
+        nonlocal chosen_at_start, reviewed
         if not retry_matches:
             error_note = "任务的模型或历史已变化，未执行，请重新确认"
             return
@@ -689,6 +690,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
         if goal:
             instruction += '\n\n' + goals.instruction(goal, row['prompt'])
+            if goal.get('route'):
+                execution['expected_route'] = goal['route']
             execution['disallowed_tools'] = ['Agent', 'Task', 'mcp__vococo__dispatch_session',
                                              'mcp__vococo__delegate_to_agent', 'mcp__vococo__continue_session',
                                              'mcp__vococo__dispatch_task', 'mcp__vococo__run_subagent',
@@ -716,6 +719,14 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             max_turns=config.TASK_MAX_TURNS, **execution,
         ):
             await _observe(ev)
+        if (goal and goal.get('route') and evidence.receipts and not evidence.pending and final_reply
+                and not (error_note or budget_exceeded) and goal_review.review_candidate(result_text)
+                and not notices.turn_waiting(session_key, turn_id)):
+            base = used_tokens
+            reviewed = await goal_review.review(
+                row['prompt'], goal.get('scope', ''), evidence.receipts, stream=stream_turn, model=model,
+                route=goal['route'], budget=token_budget - base, track=lambda n: track_usage(base + n),
+            )
 
     # 登记本轮属于哪个任务会话:审批闸据此把要批的操作推到 Web 任务会话、记审批记录/待批队列
     task_session_token = danger.set_task_session(session_key, inherit_pending=not (approval_retry or model_handoff))
@@ -812,7 +823,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             status = 'failed'
             error_note = '原审批操作未确认执行，持续目标未自动续跑。'
         if status != 'cancelled' and (waiting or (status == 'done' and final_reply is not None)):
-            status, note = goals.checkpoint(goal, evidence, effective_cwd, used_tokens, blocked=waiting)
+            status, note = goals.checkpoint(goal, evidence, effective_cwd, used_tokens,
+                                            blocked=waiting, reviewed=reviewed)
             goal['waiting'] = waiting
         else:
             status = 'cancelled' if status == 'cancelled' else 'failed'
@@ -821,6 +833,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             goal['waiting'] = False
             note = '已取消' if status == 'cancelled' else danger.redact_secrets(error_note or '本段执行中断')
         clean_text, _ = _split_summary_tag(result_text)
+        clean_text = goal_review.strip_marker(clean_text)
         stored_text = f'{clean_text}\n\n{note}' if clean_text else note
         error_note = note if status == 'failed' else ''
         if turn_id is not None:
