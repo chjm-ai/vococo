@@ -318,9 +318,12 @@ _ESCALATE_BASH: list[tuple[re.Pattern, str, bool]] = [
 # 完全访问档也照样问(core/permissions.KEEP_ASKING),堵住「AI 自己给自己提权」。
 # Bash 这条是启发式:命令里提到 agent.json 且带写入动作,或用 sqlite3/UPDATE 改 perm_mode/perm_until。
 PERMISSION_CONFIG_REASON = "改 Agent/实例配置或会话权限(agent.json / instance_config.json / perm_mode)"
-_AGENT_JSON_RE = re.compile(r"\b(?:agent|instance_config)\.json\b", re.IGNORECASE)
+_INSTANCE_CONFIG_FILES = ("instance_config.json", config.LARK_TABLE_EXTENSIONS_FILE)
+_PROTECTED_JSON_RE = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, ("agent.json", *_INSTANCE_CONFIG_FILES))) + r")\b", re.IGNORECASE
+)
 _WRITE_ACTION_RE = re.compile(
-    r">|\btee\b|\bsed\b[^\n]*\s-i|\bjq\b|\bpython3?\b|\bnode\b|\bperl\b|\bruby\b|\bmv\b|\bcp\b|\bln\b"
+    r">|\bsed\b[^\n]*\s-i|\b(?:tee|jq|python3?|node|perl|ruby|mv|cp|ln|rm|unlink|touch|truncate)\b"
 )
 _PERM_FIELD_RE = re.compile(r"\bperm_(mode|until)\b")
 _SQL_WRITE_RE = re.compile(r"\bsqlite3\b|\b(UPDATE|INSERT|REPLACE)\b", re.IGNORECASE)
@@ -329,11 +332,11 @@ _SQL_WRITE_RE = re.compile(r"\bsqlite3\b|\b(UPDATE|INSERT|REPLACE)\b", re.IGNORE
 def _bash_edits_permission_config(cmd: str) -> bool:
     if _PERM_FIELD_RE.search(cmd) and _SQL_WRITE_RE.search(cmd):
         return True
-    return bool(_AGENT_JSON_RE.search(cmd) and _WRITE_ACTION_RE.search(cmd))
+    return bool(_PROTECTED_JSON_RE.search(cmd) and _WRITE_ACTION_RE.search(cmd))
 
 
 def _is_agent_config(path: str, cwd: str | None) -> bool:
-    """目标是不是某个 Agent 家目录下的 agent.json。
+    """目标是不是受保护的 Agent 或实例配置。
 
     先解析软链接再比文件名,且不分大小写——macOS 文件名不分大小写(AGENT.JSON 就是
     agent.json),软链(ln -s …/agent.json /tmp/a)也能绕过字面比较。"""
@@ -341,7 +344,7 @@ def _is_agent_config(path: str, cwd: str | None) -> bool:
         target = os.path.realpath(os.path.join(cwd or "", os.path.expanduser(path)))
     except (ValueError, OSError):
         return False
-    if target.lower() == os.path.realpath(config.DATA_DIR / "instance_config.json").lower():
+    if any(target.lower() == os.path.realpath(config.DATA_DIR / name).lower() for name in _INSTANCE_CONFIG_FILES):
         return True
     if os.path.basename(target).lower() != "agent.json":
         return False

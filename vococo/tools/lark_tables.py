@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from . import lark_table_switches
 from .lark_images import MAX_BYTES, image_snapshot
 
 _BASE = "base-token table-id"
@@ -18,10 +19,10 @@ _TABLE = {
     "base.table-list": ("base-token", "", ""),
     "base.record-list": (_BASE, "field-id view-id filter-json sort-json offset limit", ""),
     "base.record-get": (f"{_BASE} record-id", "", ""),
-    "base.record-batch-update": (_BASE, "json", "write"),
-    "base.record-batch-create": (_BASE, "json", "write"),
+    "base.record-batch-update": (f"{_BASE} json", "", "write"),
+    "base.record-batch-create": (f"{_BASE} json", "", "write"),
     "base.record-upload-attachment": (_ATTACHMENT, "", "upload"),
-    "base.record-remove-attachment": (_ATTACHMENT, "file-token", "remove"),
+    "base.record-remove-attachment": (f"{_ATTACHMENT} file-token", "", "remove"),
     "sheets.workbook-info": ("", _SHEET, ""),
     "sheets.sheet-info": ("", _TAB, ""),
     "sheets.cells-get": ("range", f"{_TAB} include max-chars skip-hidden", ""),
@@ -33,7 +34,12 @@ _TABLE = {
     "sheets.sheet-create": ("title", f"{_SHEET} row-count col-count index", "write"),
     "sheets.dim-insert": ("position count", f"{_TAB} inherit-style", "write"),
 }
-COMMANDS = tuple(_TABLE)
+# 只读扩展的底层命令、参数和权限由代码固定；配置只能选开哪项。
+_OPTIONAL_READS = {
+    "base.view-list": (_BASE, "", ""),
+    "base.view-get": (f"{_BASE} view-id", "", ""),
+}
+_SWITCHES = frozenset(_OPTIONAL_READS)
 _JSON = {"json", "cells", "writes", "styles", "filter-json", "sort-json", "values", "sheets"}
 _LIST = {"file-token", "field-id"}
 _BOOL = {"skip-hidden", "allow-overwrite", "include-row-prefix"}
@@ -88,8 +94,34 @@ def _option_values(name: str, value) -> list[str]:
     return values
 
 
+def capabilities() -> dict:
+    enabled, status = lark_table_switches.enabled(_SWITCHES)
+    commands = {**_TABLE, **{name: _OPTIONAL_READS[name] for name in sorted(enabled)}}
+    return {
+        "extension_status": status,
+        "sheets_note": "除新建外需指定 spreadsheet-token 或 url；需指定工作表时用 sheet-id 或 sheet-name。",
+        "table_commands": {
+            name: {"required": required.split(), "optional": optional.split(), "access": mode or "read"}
+            for name, (required, optional, mode) in commands.items()
+        },
+    }
+
+
+def _definition(command):
+    if not isinstance(command, str):
+        return None
+    if command in _TABLE:
+        return _TABLE[command]
+    if command in _OPTIONAL_READS and command in lark_table_switches.enabled(_SWITCHES)[0]:
+        return _OPTIONAL_READS[command]
+    return None
+
+
 def is_read(command) -> bool:
-    return isinstance(command, str) and command in _TABLE and _TABLE[command][2] == ""
+    # 关闭的只读操作仍是读请求，由执行器拒绝，不应占用写请求额度。
+    return isinstance(command, str) and (
+        command in _OPTIONAL_READS or (command in _TABLE and _TABLE[command][2] == "")
+    )
 
 
 def _cells(value) -> bool:
@@ -120,9 +152,10 @@ def _lookup(args: dict) -> tuple[str, dict, str]:
     command, options = args.get("table_command"), args.get("table_options")
     if set(args) - {"operation", "profile", "table_command", "table_options", "image_path"}:
         raise ValueError("表格工具收到不支持的字段。")
-    if not isinstance(command, str) or command not in _TABLE or not isinstance(options, dict):
-        raise ValueError("请指定受支持的 table_command 和 table_options 对象。")
-    required, optional, mode = _TABLE[command]
+    definition = _definition(command)
+    if definition is None or not isinstance(options, dict):
+        raise ValueError("请指定受支持的 table_command 和 table_options 对象；用 table_capabilities 查看当前菜单。")
+    required, optional, mode = definition
     need, allowed = set(required.split()), set((required + " " + optional).split())
     if not need <= options.keys() or options.keys() - allowed:
         raise ValueError(f"{command} 参数不匹配：必填 {required or '无'}；可选 {optional or '无'}。")
@@ -131,8 +164,6 @@ def _lookup(args: dict) -> tuple[str, dict, str]:
         raise ValueError("请明确指定 spreadsheet-token 或 url。")
     if (mode == "upload") != ("image_path" in args):
         raise ValueError("只有表格图片上传操作需要 image_path。")
-    if mode == "remove" and "file-token" not in options:
-        raise ValueError("请明确指定要移除的 file-token。")
     if mode in {"upload", "remove"} and isinstance(options.get("field-id"), list):
         raise ValueError("附件操作必须指定一个 field-id。")
     if command == "sheets.cells-set":

@@ -267,6 +267,77 @@ def test_base_resolve_rejects_unsupported_url(url):
 
 
 @pytest.mark.anyio
+async def test_table_capability_menu_and_execution_refresh_in_same_session(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    switches = config.DATA_DIR / "lark-table-extensions.json"
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, "require_approval", approve)
+    change(agent, [binding("yue")])
+    tool = lark_documents.lark_document
+    menu = {"operation": "table_capabilities", "profile": "yue"}
+    target = {"base-token": "baseA", "table-id": "tblA"}
+    view = table_call("base.view-list", target)
+
+    async def capabilities():
+        result = await tool.handler(menu)
+        assert not result["isError"]
+        return json.loads(result["content"][0]["text"])["data"]
+
+    assert lark_documents.is_read_request(menu)
+    assert "enum" not in tool.input_schema["properties"]["table_command"]
+    assert "base.view-list" not in (await capabilities())["table_commands"]
+    assert (await tool.handler(view))["isError"] and not calls.exists()
+    switches.write_text('["base.view-list", "base.view-get"]')
+    current = await capabilities()
+    assert current["account_access"] == "read" and current["extension_status"] == "active"
+    assert current["table_commands"]["base.view-list"] == {
+        "required": ["base-token", "table-id"], "optional": [], "access": "read",
+    }
+    assert "json" in current["table_commands"]["base.record-batch-create"]["required"]
+    assert "file-token" in current["table_commands"]["base.record-remove-attachment"]["required"]
+    assert lark_documents.is_read_request(view)
+    assert not (await tool.handler(view))["isError"]
+    assert json.loads(calls.read_text()) == [
+        "--profile", "yue", "base", "+view-list", "--as", "user", "--format=json",
+        "--base-token=baseA", "--table-id=tblA",
+    ]
+    detail = table_call("base.view-get", {**target, "view-id": "vewA"})
+    assert not (await tool.handler(detail))["isError"]
+    assert "--view-id=vewA" in json.loads(calls.read_text().splitlines()[-1])
+
+    switches.write_text('["base.record-batch-create"]')
+    fallback = await capabilities()
+    assert fallback["extension_status"] == "invalid_using_previous"
+    assert fallback["table_commands"]["base.view-list"] == current["table_commands"]["base.view-list"]
+    write = table_call("base.record-batch-create", {**target, "json": {"create_records": [{"标题": "测试"}]}})
+    assert "只读" in (await tool.handler(write))["content"][0]["text"]
+    approve.assert_not_awaited()
+    change(agent, [binding("yue", "write")])
+    assert "未批准" in (await tool.handler(write))["content"][0]["text"]
+    approve.assert_awaited_once()
+    assert len(calls.read_text().splitlines()) == 2
+
+    switches.write_text('[]')
+    assert "base.view-list" not in (await capabilities())["table_commands"]
+    assert lark_documents.is_read_request(view)
+    assert (await tool.handler(view))["isError"]
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.anyio
+async def test_table_capability_menu_keeps_account_and_source_limits(setup_lark, monkeypatch):
+    agent, _, calls = setup_lark
+    menu = {"operation": "table_capabilities"}
+    assert "没有绑定" in (await lark_documents.execute(menu))["content"][0]["text"]
+    change(agent, [binding("yue"), binding("other")])
+    assert "多个飞书账号" in (await lark_documents.execute(menu))["content"][0]["text"]
+    assert "未绑定" in (await lark_documents.execute({**menu, "profile": "unbound"}))["content"][0]["text"]
+    monkeypatch.setattr(session_store, "active_source_access", lambda key: {"cross_session_delivery": True})
+    assert "不能借用" in (await lark_documents.execute({**menu, "profile": "yue"}))["content"][0]["text"]
+    assert not calls.exists()
+
+
+@pytest.mark.anyio
 async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monkeypatch):
     agent, _, calls = setup_lark
     change(agent, [binding("yue", "write")])

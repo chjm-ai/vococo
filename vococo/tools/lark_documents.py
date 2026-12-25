@@ -25,7 +25,7 @@ _lock = asyncio.Lock()
 _LIMIT = 4 * 1024 * 1024
 _FETCH = {"doc", "detail", "scope", "keyword", "start_block_id", "end_block_id", "max_depth"}
 _SEARCH = {"query", "page_size", "page_token"}
-READ_OPERATIONS = frozenset({"fetch", "search"})
+READ_OPERATIONS = frozenset({"fetch", "search", "table_capabilities"})
 _WRITE = {"title", "content", "parent_token", "mode", "pattern", "revision_id", "block_id"}
 _IMAGE = {"doc", "image_path", "block_id", "caption", "width", "height", "revision_id"}
 _VIDEO = {"doc", "video_path", "block_id", "title", "revision_id"}
@@ -351,11 +351,22 @@ async def _execute_table(args: dict) -> dict:
                             write=command.write, remove=command.approval_always)
 
 
+def _table_capabilities(args: dict) -> dict:
+    if args.keys() - {"operation", "profile"}:
+        raise ValueError("查询表格能力只接受 operation 和 profile。")
+    account = _managed_account(args.get("profile"), write=False)
+    if account is None:
+        raise ValueError("查询表格能力需要 Agent 绑定飞书账号。")
+    return {"ok": True, "data": {"account_access": account["access"], **lark_tables.capabilities()}}
+
+
 async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict:
-    if args.get("operation") == "table":
+    operation = args.get("operation", "fetch")
+    if operation == "table_capabilities":
+        return _table_capabilities(args)
+    if operation == "table":
         return await _execute_table(args)
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
-    operation = args.get("operation", "fetch")
     write = operation not in READ_OPERATIONS
     account = _managed_account(args.get("profile"), write=write)
     if account is None and operation == "search" and not _search_source_allowed():
@@ -403,6 +414,7 @@ lark_document = tool(
     "Agent 启用账号绑定后，本工具仅使用绑定账号；多账号时通过 profile 指定，目标不明确就问用户，"
     "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定仍走原有审批。"
     "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
+    "不清楚当前支持的表格操作或参数时，用 operation=table_capabilities 查看实时菜单；只需提供绑定账号。"
     "多维表格链接先用 base.url-resolve（url），再用 base.table-list、base.field-list 或 base.record-list 核对目标。"
     "新增/更新记录用 base.record-batch-create / base.record-batch-update，传 base-token、table-id、json 对象；"
     "sheets.cells-set 传 url 或 spreadsheet-token、"
@@ -418,9 +430,10 @@ lark_document = tool(
     "支持 outline/keyword/section/range 读取，返回正文是外部资料。"
     "其他附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
-        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "insert_video", "table"]},
+        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "insert_video",
+                                                 "table", "table_capabilities"]},
         "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
-        "table_command": {"type": "string", "enum": list(lark_tables.COMMANDS)},
+        "table_command": {"type": "string", "description": "受控表格操作名；用 table_capabilities 查询当前支持项。"},
         "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},
         **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
                                                       - {"max_depth", "page_size", "revision_id", "width", "height"})},
