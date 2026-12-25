@@ -373,7 +373,6 @@ function sidebarPageUrl(kind, scope="all", cursor=null, agent=""){
   if(scope!=="all") q.set("scope",scope);
   if(cursor){ q.set("cursor",cursor); q.set("summary","0"); }
   if(agent) q.set("agent_id",agent);
-  if(scope==="recent" && S.recentShowMain) q.set("show_main","1");
   return (kind==="tasks"?"/voice/sidebar":"/conversations")+"?"+q;
 }
 // 请求记住发起时的序号；同一帧内的已读、完成也有严格先后，不靠时钟精度。
@@ -478,15 +477,15 @@ function fillSidebarScope(scope,want,agent="",retry=false){
   let total=0;
   for(const kind of ["conversations","tasks"]){
     const state=S.sidebarPages?.[kind]; if(!state || state.head.filter!==S.convFilter) continue;
-    const d=state.head, key=JSON.stringify([scope,agent,scope==="recent" && S.recentShowMain]);
-    const count=scope==="agent" ? (d.agent_summary[agent]?.children||0) : d.totals[scope==="recent" && S.recentShowMain?"recent_main":scope];
+    const d=state.head, key=JSON.stringify([scope,agent]);
+    const count=scope==="agent" ? (d.agent_summary[agent]?.children||0) : d.totals[scope];
     total+=count;
     let part=state.parts.get(key);
     if(!part){
-      const group=scope==="agent" ? "agent:"+agent : scope==="recent" && S.recentShowMain ? "recent_main" : scope;
+      const group=scope==="agent" ? "agent:"+agent : scope;
       part={group,rows:[],cursor:d.next_cursor}; state.parts.set(key,part);
     }
-    const matches=r=>scope==="pinned" ? r.pinned : !r.pinned && (scope==="agent" ? r.agent_id===agent && !r.is_agent_main : S.recentShowMain || !r.is_agent_main);
+    const matches=r=>scope==="pinned" ? r.pinned : !r.pinned && !r.is_agent_main && (scope!=="agent" || r.agent_id===agent);
     if(!part.cursor || part.busy || d[kind].filter(matches).length+part.rows.length>=Math.min(count,want) || (part.failed && !retry)) continue;
     part.busy=true; part.failed=false;
     const url=sidebarPageUrl(kind,scope,part.cursor,agent), startedAt=S.sidebarRevision||0;
@@ -790,16 +789,16 @@ function buildVoiceTaskRow(t, inCall, withAvatar){
 }
 // 单条会话行(主会话与普通会话/置顶会话通用)。主会话混在「最近」列表里时长相跟别的会话一样,
 // 标题显示总助理的名字(同其他 Agent 主会话显示 Agent 名),只是不能归档/删除,所以不给菜单/滑动手势。
-function buildConvRow(c, inCall, withAvatar){
-  const isMain=c.conv==="main";
+function buildConvRow(c, inCall, withAvatar, mainAgent){
+  const isMain=c.conv==="main" || !!mainAgent;
   const e=el("div","conv ingroup"+(!inCall && c.conv===S.conv?" active":""));
   e.dataset.conv=c.conv;
   const body=el("div","cvbody");
   const busy=sidebarConvLive(c.conv);
-  if(withAvatar) body.append(convAgentAvatar(e, c.conv, busy));
+  if(withAvatar) body.append(convAgentAvatar(e, c.conv, busy, mainAgent));
   if(busy){ if(!withAvatar){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); } }   // 带头像时由头像动效代替
   else if(c.pending_review || S.pendingReview[c.conv]){ const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }   // 完成未读:灰色圆点
-  const ct=el("div","ct"); ct.textContent=(isMain && agentById("general")?.name) || c.title || "新任务"; body.append(ct);
+  const ct=el("div","ct"); ct.textContent=mainAgent?.name || (isMain && agentById("general")?.name) || c.title || "新任务"; body.append(ct);
   const tm=fmtTime(c.last_ts); if(tm){ const tmEl=el("span","ctime"); tmEl.textContent=tm; body.append(tmEl); }   // 会话时刻:名称右侧
   if(!isMain){ const more=el("button","more"); more.textContent="⋯"; more.title="更多"; more.onclick=ev=>{ev.stopPropagation();openConvMenu(more,c.conv);}; body.append(more); }
   e.append(body);
@@ -878,26 +877,25 @@ function renderPinnedTab(box, inCall){
 // 「最近」Tab:汇总所有项目(含语音任务)的会话,按最后活跃时间混排,不看归属项目、数量不封顶,
 // 默认 20 条,点「更多」每次 +20;已加入「稍后处理」的会话不在这里重复显示。
 // 每行最前面挂所属 Agent 的头像(withAvatar),在跑时头像蹦跳 + 「···」气泡,替代橙色闪点(2026-10-03)
-// 默认隐藏总助理与各 Agent 主会话,仍可从 Agent Tab 进入。
-$("#recentShowMain").onchange=e=>{
-  S.recentShowMain=e.target.checked;
-  try{ localStorage.setItem("vococo_recent_show_main", S.recentShowMain?"1":"0"); }catch(e){}
-  S.tabShown.recent=TAB_PAGE_SIZE;
-  renderConvs();
-};
 // 聊天元数据仍供当前详情使用，但记录只在聊天历史浮层展示。
 function isChatConversation(c){
   return c.conversation_mode==="chat";
 }
-function isRecentMainConv(c){
-  return c.conv==="main" || !!agentByMainConv(c.conv);
-}
 function renderRecentTab(box, inCall){
   const passesArchFilter = arch => !(S.convFilter==="archived"&&!arch) && !(S.convFilter==="active"&&arch);
-  const taskItems = ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned).map(t=>({ts:t.last_ts||0, build:()=>buildVoiceTaskRow(t, inCall, true)}));
-  const convItems = S.convs.filter(c=>!isChatConversation(c) && !isChildTask(c) && (c.conv==="main" || !c.pinned) && passesArchFilter(!!c.archived) && (S.recentShowMain || !isRecentMainConv(c))).map(c=>({ts:c.last_ts||0, build:()=>buildConvRow(c, inCall, true)}));
-  const rows = [...taskItems, ...convItems].sort((a,b)=>(b.ts||0)-(a.ts||0));
-  const total=S.sidebarPages ? fillSidebarScope("recent",S.tabShown.recent) : rows.length;
+  const agents=sidebarAgents(), mains=new Set(["main", ...agents.map(a=>a.main_conv)]);
+  // 主会话走 Agent 摘要，不依赖普通会话翻到哪一页。
+  const mainItems=withConvLookupIndex(()=>agents.flatMap(a=>{
+    const c=agentMainItem(a);
+    // 旧接口不返回归档主会话，未加载到的行不能当成未归档。
+    if(S.convFilter==="active" && !S.sidebarPages?.conversations && c.archived==null) return [];
+    if((a.id!=="general" && c.pinned) || !passesArchFilter(!!c.archived) || !agentHasActivity(a)) return [];
+    return [{ts:c.last_ts||0, build:()=>buildConvRow(c, inCall, true, a)}];
+  }));
+  const taskItems = ((S.voiceSidebar&&S.voiceSidebar.tasks)||[]).filter(t=>!isChildTask(t) && !t.pinned && passesArchFilter(!!t.archived)).map(t=>({ts:t.last_ts||0, build:()=>buildVoiceTaskRow(t, inCall, true)}));
+  const convItems = S.convs.filter(c=>!isChatConversation(c) && !isChildTask(c) && !c.pinned && passesArchFilter(!!c.archived) && !c.is_agent_main && !mains.has(c.conv)).map(c=>({ts:c.last_ts||0, build:()=>buildConvRow(c, inCall, true)}));
+  const rows = [...taskItems, ...convItems, ...mainItems].sort((a,b)=>(b.ts||0)-(a.ts||0));
+  const total=S.sidebarPages ? fillSidebarScope("recent",S.tabShown.recent)+mainItems.length : rows.length;
   if(!rows.length && !total){ box.append(sideTabEmpty("暂无最近会话")); return; }
   const shownN=Math.min(S.tabShown.recent, rows.length);
   for(const it of rows.slice(0, shownN)){ const r=it.build(); if(r) box.append(r); }
@@ -985,8 +983,6 @@ function renderConvs(){
   const tabs=$("#sideTabs"); tabs.innerHTML=""; renderSideTabs(tabs);
   $("#agentAllFilter").hidden=S.sideTab!=="agents";
   $("#agentShowAll").checked=S.agentShowAll;
-  $("#recentMainFilter").hidden=S.sideTab!=="recent";
-  $("#recentShowMain").checked=S.recentShowMain;
   const box=$("#convBody"); box.innerHTML="";
   box.classList.toggle("flat-list",S.sideTab==="pinned" || S.sideTab==="recent");
   if(S.sideTab==="cron") box.append(buildCronOverviewRow());

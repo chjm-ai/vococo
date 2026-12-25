@@ -148,11 +148,12 @@ def read_page(query, *, voice, cron_keys, live, metadata):
     ):
         summary[aid] = {"unread": unread, "children": children, "working_count": busy_count, "working": [],
                         "pinned_unread": pinned_unread}
-    for key, aid, archived, pending, busy in db.execute(
-        "SELECT key,aid,archived,pending,busy FROM sidebar WHERE main"
+    for key, aid, ts, archived, pending, busy, pinned in db.execute(
+        "SELECT key,aid,ts,archived,pending,busy,pinned FROM sidebar WHERE main"
     ):
         summary[aid]["main"] = {"conv": "main" if key == config.SESSION_KEY else config.conversation_id_for_key(key),
-                                "archived": bool(archived), "pending_review": bool(pending),
+                                "last_ts": ts, "archived": bool(archived), "pending_review": bool(pending),
+                                "pinned": bool(pinned) or key == config.SESSION_KEY,
                                 "badge_unread": bool(pending and not archived and not busy)}
     for key, aid, status, tid, updated, archived, pending, pinned in db.execute(
         "SELECT key,aid,task_status,task_id,task_updated_at,archived,pending,pinned AND NOT main FROM sidebar "
