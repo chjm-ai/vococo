@@ -99,7 +99,8 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
         if not task_runner.resume_goal(row, model):
             return '当前目标已超限或执行环境已变化，未重新执行。'
         return '继续原目标。只核对和推进未完成项；需要确认的写入会现场重新申请。'
-    if row and (row['status'] in ('queued', 'running') or tasks.goal_state(row).get('waiting')):
+    # 旧版失败目标可能留有 waiting 标记，但已不能续接，不应占住会话。
+    if row and row['status'] in ('queued', 'running', 'paused'):
         return '当前会话已有目标。用 `/goal` 查看，或用 `/goal cancel` 停止后再设新目标。'
     if tasks.task_for_session(key) or model_for_session(key) is not None:
         return '请在普通网页会话中开启持续模式。'
@@ -139,11 +140,13 @@ def _control(row, cancel, cancel_task) -> str:
         if (row['status'] in ('queued', 'running') or waiting) and cancel_task(row['id']):
             return '已请求取消，保留现有产出。'
         return '当前目标未在排队、运行或等待审批，无需取消。'
-    status = '等待处理' if waiting else tasks.status_word(row['status'])
+    status = '等待处理' if row['status'] == 'paused' else tasks.status_word(row['status'])
+    note = row['result_summary'] or row['progress_note'] or '等待执行'
+    if row['status'] == 'failed' and waiting:
+        note += '\n旧目标已结束，旧审批不可续接；可直接发起新目标。'
     return (f"当前目标：{status}\n"
             f"验收：{describe(state['criterion'])}\n"
-            f"已记账 {state['used']:,} / {state['budget']:,} token。\n"
-            f"{row['result_summary'] or row['progress_note'] or '等待执行'}")
+            f"已记账 {state['used']:,} / {state['budget']:,} token。\n{note}")
 
 
 def instruction(state: dict, objective: str) -> str:

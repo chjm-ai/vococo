@@ -151,6 +151,8 @@ async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monk
     assert all(t['user'] == '' for t in session_store.load_history(owner))
     if case == 'waiting':
         assert '等待处理' in goals.command('', owner, config.MODEL, 'goal-test')
+        assert '当前会话已有目标' in goals.command('再写一份报告', owner, config.MODEL, 'goal-test')
+        assert tasks.latest_goal(owner)['id'] == row['id']
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
         await asyncio.sleep(0)
         assert not session_store.load_history(owner)[-1]['pending']
@@ -287,6 +289,44 @@ async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(en
     assert len(replies) == 1 and replies[0].get('ai_images')
     text = replies[0]['assistant']
     assert all(part in text for part in ('已开启持续模式', '第一部分已核对', '完成第 2 段', '独立验收通过'))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('legacy_waiting', [False, True])
+async def test_new_goal_can_start_after_previous_goal_ended(env, monkeypatch, legacy_waiting):
+    runner = GatewayRunner([adapter := WebAdapter()])
+    conv = 'goal-successive'
+    key = config.resolve_session_key('web', conv)
+
+    async def stream(*_args, cwd, **_kwargs):
+        step = tasks.active_inline_goal(key)['prompt']
+        Path(cwd, 'report.md').write_text(step)
+        yield Done(AgentReply(step, [], 'fixture-sdk', False))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+
+    async def run_goal(objective):
+        reply = await runner._handle(adapter, Incoming(
+            'web', conv, f'/goal {objective}\n验收：文件 report.md 包含 {objective}', manual_web=True))
+        assert reply == goals.STARTED
+        return await _wait_for_task(tasks.latest_goal(key)['id'])
+
+    if legacy_waiting:
+        first, state = goals.parse('第一目标\n验收：文件 report.md 包含 第一目标')
+        state.update(inline=True, model=config.MODEL, waiting=True)
+        row = tasks.create('第一目标', first, origin='chat', kind='goal', goal=state, source_session_key=key)
+        assert tasks.set_status(row['id'], 'running')
+        assert tasks.finish_goal_segment(tasks.get(row['id']), state, 'failed', '', '旧审批已超时')
+        status = goals.command('', key, config.MODEL, conv)
+        assert '旧审批已超时' in status and '旧审批不可续接；可直接发起新目标' in status
+    else:
+        row = await run_goal('第一目标')
+        assert row['status'] == 'done'
+
+    next_row = await run_goal('第二目标')
+    assert next_row['id'] != row['id'] and next_row['session_key'] == key and next_row['status'] == 'done'
+    assert tasks.get(row['id'])['status'] == ('failed' if legacy_waiting else 'done')
+    assert not tasks.task_for_session(key)
 
 
 @pytest.mark.anyio
