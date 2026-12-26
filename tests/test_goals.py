@@ -132,8 +132,8 @@ async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monk
     owner = 'web:goal-test'
     msg = goals.command('写报告\n验收：文件 report.md 包含 核对完成\n预算：15' if case == 'budget'
                         else '写报告\n验收：文件 report.md 包含 核对完成', owner, config.MODEL, 'goal-test')
-    assert '已创建' in msg
     row = tasks.latest_goal(owner)
+    assert '会在当前会话继续做' in msg and row['id'] not in msg
     if case == 'stop':
         await asyncio.wait_for(started.wait(), 3)
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
@@ -212,7 +212,7 @@ async def test_one_line_goal_requires_independent_review_of_fresh_receipts(env, 
         yield Done(AgentReply('自报完成\n' + goal_review.READY, [], None, False, turn_tokens=10))
 
     monkeypatch.setattr(task_runner, 'stream_turn', stream)
-    assert '已创建' in goals.command('把产品的图片和字段都补齐', owner, config.MODEL, 'auto-goal')
+    assert '已开启持续模式' in goals.command('把产品的图片和字段都补齐', owner, config.MODEL, 'auto-goal')
     row = await _wait_for_task(tasks.latest_goal(owner)['id'])
     assert '春季产品表' in runner_calls[0] and 'abcdefghi123456' not in runner_calls[0]
     assert 'https://demo.feishu.cn/base/BascnExample?table=tblSpring' in runner_calls[0]

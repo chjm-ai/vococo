@@ -93,15 +93,15 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
     if not arg or arg == 'cancel':
         return _control(row, arg == 'cancel', task_runner.cancel)
     if row and (row['status'] in ('queued', 'running') or tasks.goal_state(row).get('waiting')):
-        return '当前会话已有持续任务。用 `/goal` 查看，或用 `/goal cancel` 取消后再启动。'
+        return '当前会话已有目标。用 `/goal` 查看，或用 `/goal cancel` 停止后再设新目标。'
     if tasks.task_for_session(key) or model_for_session(key) is not None:
-        return '请在普通网页会话中创建持续任务。'
+        return '请在普通网页会话中开启持续模式。'
     if session_store.get_chat_engine(key) != 'sdk' or agy_trial.is_trial_model(model) or codex_native.is_native_model(model):
-        return '持续任务首版只支持能用于后台任务的 Claude SDK 模型。'
+        return '持续模式目前只支持兼容 Claude SDK 的模型。'
     if (route := free_provider.resolve(model)) and not route.profile.sdk_compatible:
-        return '当前模型不支持 Claude SDK 后台任务。'
+        return '当前模型不支持持续模式。'
     if danger.redact_secrets(arg) != arg:
-        return '目标可能包含凭据，未创建任务。'
+        return '目标可能包含凭据，未开始执行。'
     try:
         objective, state = parse(arg)
         state.update(model=model, inline=True)
@@ -110,17 +110,17 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
 
             state['scope'] = _scope(key)
             state['route'] = sdk_route_fingerprint(model)
-        task = task_runner.dispatch(f'目标：{objective.splitlines()[0]}'[:36], objective, model=model,
-                                    origin='chat', dispatch_platform='web', dispatch_chat_id=chat_id,
-                                    context_session_key=key, goal=state)
+        task_runner.dispatch(f'目标：{objective.splitlines()[0]}'[:36], objective, model=model,
+                             origin='chat', dispatch_platform='web', dispatch_chat_id=chat_id,
+                             context_session_key=key, goal=state)
     except ValueError as exc:
         return str(exc)
-    return f"已创建持续任务 `{task['id']}`。用 `/goal` 查看进度。"
+    return '已开启持续模式，会在当前会话继续做。用 `/goal` 查看进度。'
 
 
 def _control(row, cancel, cancel_task) -> str:
     if not row:
-        return '当前会话没有持续任务。\n' + _HELP
+        return '当前会话尚未开启持续模式。\n' + _HELP
     state = tasks.goal_state(row)
     waiting = row['status'] == 'failed' and state.get('waiting')
     if cancel:
@@ -128,7 +128,7 @@ def _control(row, cancel, cancel_task) -> str:
             return '已请求取消，保留现有产出。'
         return '当前目标未在排队、运行或等待审批，无需取消。'
     status = '等待处理' if waiting else tasks.status_word(row['status'])
-    return (f"持续任务 `{row['id']}` · {status}\n"
+    return (f"当前目标：{status}\n"
             f"验收：{describe(state['criterion'])}\n已执行 {state['steps']} 段，"
             f"已记账 {state['used']:,} / {state['budget']:,} token。\n"
             f"{row['result_summary'] or row['progress_note'] or '等待执行'}")

@@ -3078,7 +3078,7 @@ class WebAdapter:
         return _compressed_json(
             {
                 "commands": [{"name": n, "desc": d} for n, d in COMMAND_LIST] + [
-                    {"name": "goal", "desc": "启动持续任务；无参数查进度，cancel 取消"},
+                    {"name": "goal", "desc": "在当前会话持续执行；无参数查进度，cancel 停止"},
                 ],
                 "skills": [{"name": s["name"], "desc": s["description"]} for s in skills],
             }
