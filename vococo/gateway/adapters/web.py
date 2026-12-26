@@ -1521,6 +1521,12 @@ class WebAdapter:
                 return web.json_response({'error': error}, status=400)
             save_queue = (body.get("persist_queue") is True and bool(body.get("client_request_id"))
                           and not command and not body.get("publish_reply"))
+            if (save_queue and text and request.headers.get('X-Vococo-Chat-Retry') != '1'
+                    and not any(body.get(field) for field in ('images', 'audios', 'files', 'videos', 'library_refs'))):
+                from ...core import goals, tasks
+
+                if goals.wants_resume(text) and tasks.paused_inline_goal(key):
+                    save_queue = False  # 目标控制不是可回放的普通消息。
             selected = session_store.get_chosen_model(key)
             segment = session_store.engine_context(key).get("segment")
             effective = selected or settings_store.get_web_default_model() or config.MODEL

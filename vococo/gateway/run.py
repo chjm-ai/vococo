@@ -297,20 +297,33 @@ class GatewayRunner:
 
         key = inc.session_key
         words = inc.text.split(None, 1)
-        reply = ('持续目标已暂停。用 `/goal resume` 接续，或用 `/goal cancel` 停止。'
-                 if active['status'] == 'paused' else
+        paused = active['status'] == 'paused'
+        reply = ('持续目标已暂停，回复「继续」即可接着做；要停止可用 `/goal cancel`。' if paused else
                  '持续目标仍在执行。用 `/goal` 查看，或用 `/goal cancel` 停止后继续聊天。')
-        if (inc.platform == 'web' and inc.manual_web and not inc.source_access and words
-                and words[0].lower() == '/goal' and not (inc.images or inc.audios or inc.files or inc.videos)):
-            arg = words[1].strip() if len(words) == 2 else ''
-            if arg in ('', 'cancel', 'resume'):
+        offers = []
+        if inc.outbox and paused and goals.wants_resume(inc.text):
+            inc.outbox.error = '队列里的旧消息不会恢复任务；请在当前会话回复「继续」。'
+        if (inc.platform == 'web' and inc.manual_web and not inc.source_access and not inc.retry_turn
+                and not inc.outbox and not (inc.images or inc.audios or inc.files or inc.videos)):
+            arg = None
+            if words and words[0].lower() == '/goal':
+                arg = words[1].strip() if len(words) == 2 else ''
+            elif paused and goals.wants_resume(inc.text):
+                arg = 'resume'
+            if arg in ('', 'cancel', 'resume') or (paused and arg is not None
+                    and (goals.wants_resume(arg) or goals.scope_confirmation(arg))):
                 model = session_store.get_chosen_model(key) or config.MODEL
-                reply = goals.command(arg, key, model, inc.chat_id)
+                reply = goals.command(arg, key, model, inc.chat_id, offer_scope=offers.append)
         if parallel := getattr(adapter, 'send_parallel_reply', None):
             session_store.append(key, inc.text, reply, replay_excluded=True)
             parallel(inc.chat_id, reply)
         else:
             await adapter.send(inc.chat_id, reply)
+        if offers:
+            offer = offers[0]
+            await adapter.present_choice(inc.chat_id, core.Choice(
+                prompt=offer.prompt, options=[(offer.command, '继续此目标'), ('/goal', '暂不继续')],
+            ))
         return reply
 
     async def _handle_with_workspace(self, adapter: Adapter, inc: Incoming) -> str | None:

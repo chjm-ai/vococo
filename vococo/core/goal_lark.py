@@ -109,7 +109,14 @@ def _can_probe(key: str, url: str, profile: str | None) -> bool:
             or task['run_version'] != access.get('inline_goal_run')):
         return False
     goal = tasks.goal_state(task)
-    return goal.get('lark_base') == url and goal.get('lark_profile') == profile
+    if goal.get('lark_base') != url or goal.get('lark_profile') != profile:
+        return False
+    if identity := goal.get('lark_resume_identity'):
+        from . import lark_accounts
+
+        account = lark_accounts.select(lark_accounts.for_session(key), profile, write=True)
+        return bool(account and account['identity'] == identity)
+    return True
 
 
 async def probe(key: str, url: str, profile: str | None = None) -> dict:

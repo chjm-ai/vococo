@@ -105,6 +105,7 @@ class Guard:
     changes: dict
     image_digest: str = ''
     before_attachments: set[str] = field(default_factory=set)
+    empty_attachment_only: bool = False
 
     @property
     def operation(self) -> str:
@@ -162,7 +163,8 @@ class Guard:
                              else {n for n in names if n != '布号' and n in self.objective})
                 if (named_fields or specified) and any(aliases.get(k, k) not in specified for k in fields):
                     raise ValueError('不是目标指定的单格字段，未写入飞书。')
-            if any(field not in row or (not self.image_digest and not _empty(row[field])) for field in fields):
+            if any(field not in row or ((not self.image_digest or self.empty_attachment_only)
+                                         and not _empty(row[field])) for field in fields):
                 raise ValueError('字段无法核验或现值非空；持续回填不会覆盖。')
             if self.image_digest:
                 self.before_attachments.update(_attachment_tokens(row[next(iter(fields))]))
@@ -263,7 +265,13 @@ def _active_task(key: str, expected: str | None = None) -> dict | None:
     return task
 
 
-def for_write(key: str, args: dict, image: bytes | None) -> Guard | None:
+def reject_document_write(key: str) -> None:
+    task = _active_task(key)
+    if task and tasks.goal_state(task).get('lark_resume_commands'):
+        raise ValueError('当前续办只允许核实的表格操作，不能写入其他飞书文档。')
+
+
+def for_write(key: str, args: dict, image: bytes | None, *, account: dict | None = None) -> Guard | None:
     if not (task := _active_task(key)):
         return None
     state = tasks.goal_state(task)
@@ -278,6 +286,9 @@ def for_write(key: str, args: dict, image: bytes | None) -> Guard | None:
     if not re.search(r'补|填写|填入|写入|更新|上传|追加', task['prompt']):
         raise ValueError('原目标没有明确要求回填或上传，未写入飞书。')
     command = args.get('table_command')
+    if resumed := state.get('lark_resume_commands'):
+        if command not in resumed or (account or {}).get('identity') != state.get('lark_resume_identity'):
+            raise ValueError('当前账号或操作超出续办时核实的范围，未写入飞书。')
     if command == 'base.record-batch-update':
         changes = opt['json']['update_records']
         if any(_empty(value) or isinstance(value, str) and not value.strip()
@@ -290,5 +301,5 @@ def for_write(key: str, args: dict, image: bytes | None) -> Guard | None:
     if single_field(task['prompt']) and (image or sum(map(len, changes.values())) != 1):
         raise ValueError('这个目标只允许回填一个字段。')
     return Guard(task['id'], int(state.get('resume_generation', 0)), task['run_version'], task['prompt'], base, table,
-                 changes,
-                 hashlib.sha256(image).hexdigest() if image else '')
+                 changes, hashlib.sha256(image).hexdigest() if image else '',
+                 empty_attachment_only=bool(resumed))

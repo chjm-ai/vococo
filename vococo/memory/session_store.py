@@ -552,13 +552,15 @@ def load_document_events(session_key: str, limit: int = 10_000) -> list[dict]:
 
 
 def recent_manual_tool_inputs(session_key: str, name: str, limit: int = 12, *, floor: int = 0,
-                              accept_result=None) -> list[dict]:
+                              before_id: int | None = None, accept_result=None) -> list[dict]:
     """只读本会话真人轮的工具实参，不携带正文、外部回执或自动轮授权。"""
     c = _conn()
     rows = c.execute(
         "SELECT events FROM turns WHERE session_key=? AND id>? AND user_text<>'' AND in_progress=0 "
-        "AND COALESCE(source_access,'{}')='{}' AND COALESCE(replay_excluded,0)=0 AND events LIKE ? "
-        "ORDER BY id DESC LIMIT ?", (session_key, max(floor, _watermark(c, session_key)), f'%"name": "{name}"%', limit),
+        "AND COALESCE(source_access,'{}')='{}' AND COALESCE(replay_excluded,0)=0 "
+        "AND COALESCE(outbox_attempt,0)=0 AND events LIKE ? "
+        "AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+        (session_key, max(floor, _watermark(c, session_key)), f'%"name": "{name}"%', before_id, before_id, limit),
     ).fetchall()
     inputs = []
     for (raw,) in rows:

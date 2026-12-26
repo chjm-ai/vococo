@@ -477,7 +477,7 @@ async def _execute_table(args: dict) -> dict:
     if command.write:
         from ..core import goal_lark_writes
 
-        if guard := goal_lark_writes.for_write(lark_accounts.session_key(), args, image):
+        if guard := goal_lark_writes.for_write(lark_accounts.session_key(), args, image, account=account):
             return await _run_bound(args, list(command.argv), '', image, account, write=True, goal_guard=guard)
     result = await _run_bound(args, list(command.argv), "", image, account,
                               write=command.write, remove=command.remove_attachment)
@@ -529,6 +529,10 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
         raise ValueError(_BASE_HINT)
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
     write = operation not in READ_OPERATIONS
+    if write:
+        from ..core.goal_lark_writes import reject_document_write
+
+        reject_document_write(lark_accounts.session_key())
     account = _managed_account(args.get("profile"), write=write)
     if account is None and operation == "update" and args.get("mode") in _BLOCK_PATCHES:
         raise ValueError("指定块删除或替换需要 Agent 绑定可写飞书账号。")

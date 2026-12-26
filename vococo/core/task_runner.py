@@ -744,7 +744,10 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                     await _observe(ToolInput(name=goal_lark.TOOL, tool_id=probe_id,
                                              tool_input=goal_lark.args_for(base_url, profile)))
                     try:
-                        goal['lark_resolved'] = await goal_lark.probe(session_key, base_url, profile)
+                        resolved_base = await goal_lark.probe(session_key, base_url, profile)
+                        if goal.get('lark_resume_base') and resolved_base['base-token'] != goal['lark_resume_base']:
+                            raise ValueError('飞书返回的工作簿与已确认的续办范围不同，未继续。')
+                        goal['lark_resolved'] = resolved_base
                     except ValueError as exc:
                         await _observe(ToolFinished(goal_lark.TOOL, False, str(exc), probe_id))
                         error_note = str(exc)
@@ -1194,7 +1197,7 @@ def dispatch(
     return task
 
 
-def resume_goal(row: dict, model: str) -> bool:
+def resume_goal(row: dict, model: str, *, scope_confirmation: str | None = None) -> bool:
     goal = tasks.goal_state(row)
     key = row['session_key']
     sdk_session = session_store.get_sdk_session_id(key)
@@ -1205,7 +1208,14 @@ def resume_goal(row: dict, model: str) -> bool:
         return False
     if goal.get('route') and goal['route'] != sdk_route_fingerprint(model):
         return False
-    if not tasks.resume_paused_goal(row):
+    from . import goal_lark_resume
+
+    recovered = goal_lark_resume.recover(row, goal)
+    if recovered:
+        goal_lark_resume.confirm(row, recovered, scope_confirmation)
+    elif scope_confirmation:
+        return False  # 旧按钮不能启动后来暂停的另一个目标。
+    if not tasks.resume_paused_goal(row, recovered_scope=recovered):
         return False
     _maybe_start_next()
     return True
@@ -1332,7 +1342,7 @@ def pause_interrupted_goal_writes() -> None:
             continue
         state.update(waiting=True, paused_sdk=sdk_session, paused_base_sdk=base_sdk)
         tasks.finish_goal_segment(row, state, 'paused', row.get('result_full') or '',
-                                  '服务重启，待核对飞书回执。用 `/goal resume` 接续。')
+                                  '服务重启，待核对飞书回执。回复「继续」即可接续。')
 
 
 async def heal_after_restart() -> None:

@@ -83,7 +83,17 @@ def _scope(key: str) -> str:
     return '\n'.join(f'用户：{user}\n助手：{assistant}' for user, assistant in recent)[:2400]
 
 
-def command(arg: str, key: str, model: str, chat_id) -> str:
+def wants_resume(text: str) -> bool:
+    return text.strip().rstrip('。！.!').strip() in {'继续', '接着做', '继续补齐', '继续补图', '补齐'}
+
+
+def scope_confirmation(arg: str) -> str | None:
+    if match := re.fullmatch(r'scope-confirm ([a-f0-9]{64})', arg):
+        return match[1]
+    return None
+
+
+def command(arg: str, key: str, model: str, chat_id, *, offer_scope=None) -> str:
     from ..cron.scheduler import model_for_session
     from ..gateway import agy_trial, codex_native
     from ..memory import session_store
@@ -93,12 +103,23 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
     row = tasks.latest_goal(key)
     if not arg or arg == 'cancel':
         return _control(row, arg == 'cancel', task_runner.cancel)
-    if arg == 'resume':
+    confirmation = scope_confirmation(arg)
+    if arg == 'resume' or confirmation or (row and row['status'] == 'paused' and wants_resume(arg)):
         if not row or row['status'] != 'paused':
             return '当前没有可继续的暂停目标；旧版结束的目标不会自动重跑。'
-        if not task_runner.resume_goal(row, model):
+        from . import goal_lark_resume
+
+        try:
+            resumed = task_runner.resume_goal(row, model, scope_confirmation=confirmation)
+        except goal_lark_resume.ScopeOffer as offer:
+            if offer_scope is not None:
+                offer_scope(offer)
+            return offer.prompt + '请点本会话的「继续此目标」。'
+        except ValueError as exc:
+            return str(exc)
+        if not resumed:
             return '当前目标已超限或执行环境已变化，未重新执行。'
-        return '继续原目标。只核对和推进未完成项；需要确认的写入会现场重新申请。'
+        return '继续原目标。已完成的内容保留，只核对和推进未完成项。'
     # 旧版失败目标可能留有 waiting 标记，但已不能续接，不应占住会话。
     if row and row['status'] in ('queued', 'running', 'paused'):
         return '当前会话已有目标。用 `/goal` 查看，或用 `/goal cancel` 停止后再设新目标。'
@@ -341,7 +362,7 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
         return 'failed', f"持续目标达到 token 上限（累计 {state['used']:,} / {state['budget']:,}），未自动续跑。"
     if blocked:
         if state.get('inline') and state.get('turn_id'):
-            return 'paused', '有待确认的操作，已保留原目标。用 `/goal resume` 接续；旧审批不复用。'
+            return 'paused', '有待确认的操作，已保留原目标。回复「继续」即可接续；旧审批不复用。'
         return 'failed', '本段有待处理的审批或提问，持续目标已暂停。请查看任务会话和铃铛。'
     if state['criterion'].get('auto'):
         if resolved := state.get('lark_resolved'):
@@ -352,7 +373,7 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
                          else '没有拿到目标表成功的记录回读')
                 if state['lark_missed'] >= 2:
                     if parked:
-                        return 'paused', '还有未确认的回填，当前没有新的读回证据。用 `/goal resume` 接续。'
+                        return 'paused', '还有未确认的回填，当前没有新的读回证据。回复「继续」即可接续。'
                     return 'failed', f'表格已定位，两段仍未完成回读（本段{issue}）；已停止，未通过验收。'
                 return 'queued', f'表格已定位，本段{issue}；只再安排一段核验。'
             state['lark_missed'] = 0
@@ -365,7 +386,7 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
     state['seen'] = sorted(seen | evidence.actions)
     if state['idle'] >= 2:
         if parked:
-            return 'paused', '可自动推进的部分已停在当前进度。仍有待确认的操作；用 `/goal resume` 接续。'
+            return 'paused', '可自动推进的部分已停在当前进度。仍有待确认的操作；回复「继续」即可接续。'
         return 'failed', '验收未通过：没有新的有效进展，已停止空转。'
     return 'queued', ('继续推进，目标尚未验收。' if state.get('inline')
                       else f"第 {state['steps']} 段已保存；验收未通过，排队继续。")

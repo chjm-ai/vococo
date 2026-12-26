@@ -551,10 +551,15 @@ def recoverable_goal_replies() -> list[dict]:
         f"SELECT * FROM tasks WHERE {_INLINE_GOAL_SQL} AND status IN ('queued','paused')")]
 
 
-def resume_paused_goal(row: dict) -> bool:
+def resume_paused_goal(row: dict, *, recovered_scope: dict | None = None) -> bool:
     state = goal_state(row)
     if not is_inline_goal(row) or row['status'] != 'paused' or time.time() >= state['deadline']:
         return False
+    if recovered_scope:
+        if state.get('lark_base'):
+            return False  # 已锁定的表不能在续办时换掉。
+        for key in ('lark_base', 'lark_profile', 'lark_resume_base', 'lark_resume_commands', 'lark_resume_identity'):
+            state[key] = recovered_scope[key]
     state['waiting'] = False
     state['idle'] = state['lark_missed'] = 0
     state['resume_generation'] = int(state.get('resume_generation', 0)) + 1
@@ -563,8 +568,8 @@ def resume_paused_goal(row: dict) -> bool:
     with c:
         return bool(c.execute(
             "UPDATE tasks SET goal_state=?,status='queued',progress_note='准备继续',updated_at=? "
-            "WHERE id=? AND status='paused' AND run_version=?",
-            (json.dumps(state), time.time(), row['id'], row['run_version']),
+            "WHERE id=? AND status='paused' AND run_version=? AND updated_at=?",
+            (json.dumps(state), time.time(), row['id'], row['run_version'], row['updated_at']),
         ).rowcount)
 
 
