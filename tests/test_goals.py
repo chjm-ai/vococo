@@ -288,6 +288,35 @@ async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(en
 
 
 @pytest.mark.anyio
+async def test_inline_goal_probes_bound_table_once_and_stops_if_model_never_calls_it(env, monkeypatch):
+    from vococo.gateway import settings_store
+    from vococo.tools import danger, lark_documents
+
+    key = 'web:goal-base-probe'
+    url = 'https://team.feishu.cn/base/BaseA?table=tblA'
+    probes, prompts = [], []
+
+    async def resolve(args):
+        assert danger.current_session_key() == key and session_store.active_source_access(key)['inline_goal_id']
+        probes.append(args)
+        return {'content': [{'text': '{"ok":true,"data":{"base_token":"BaseA","table_id":"tblA"}}'}]}
+
+    async def stream(_history, prompt, **_):
+        prompts.append(prompt)
+        assert 'base.record-list' in prompt and '已用本会话绑定账号实际解析' in prompt
+        yield Done(AgentReply('工具不可用，没写入', [], 'test-sdk-id', False))
+
+    monkeypatch.setattr(settings_store, 'vococo_enabled', lambda: True)
+    monkeypatch.setattr(lark_documents, 'execute', resolve)
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    assert goals.command(f'补齐飞书表 {url}', key, config.MODEL, 'goal-base-probe') == goals.STARTED
+    finished = await _wait_for_task(tasks.latest_goal(key)['id'])
+    assert finished['status'] == 'failed' and len(prompts) == 2, (finished['result_full'], probes, prompts)
+    assert '没有向目标表发起记录调用' in finished['result_full'] and '工具不可用' not in finished['result_full']
+    assert probes == [{'operation': 'table', 'table_command': 'base.url-resolve', 'table_options': {'url': url}}]
+
+
+@pytest.mark.anyio
 async def test_goal_does_not_resume_a_write_without_a_tool_receipt(env, monkeypatch):
     calls = 0
 

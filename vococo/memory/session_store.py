@@ -551,6 +551,27 @@ def load_document_events(session_key: str, limit: int = 10_000) -> list[dict]:
     return out
 
 
+def recent_manual_tool_inputs(session_key: str, name: str, limit: int = 12, *, floor: int = 0,
+                              accept_result=None) -> list[dict]:
+    """只读本会话真人轮的工具实参，不携带正文、外部回执或自动轮授权。"""
+    c = _conn()
+    rows = c.execute(
+        "SELECT events FROM turns WHERE session_key=? AND id>? AND user_text<>'' AND in_progress=0 "
+        "AND COALESCE(source_access,'{}')='{}' AND COALESCE(replay_excluded,0)=0 AND events LIKE ? "
+        "ORDER BY id DESC LIMIT ?", (session_key, max(floor, _watermark(c, session_key)), f'%"name": "{name}"%', limit),
+    ).fetchall()
+    inputs = []
+    for (raw,) in rows:
+        try:
+            events = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        inputs.extend(event['input'] for event in events if isinstance(event, dict) and event.get('name') == name
+                      and event.get('type') == 'tool' and not event.get('parent_id')
+                      and isinstance(event.get('input'), dict) and (accept_result is None or accept_result(event)))
+    return inputs
+
+
 def load_turn_events(session_key: str, turn_id: int) -> list | None:
     """按 id 精确取某一轮的完整过程时间线(懒加载工具卡详情用)。
 

@@ -16,6 +16,7 @@ worktree、resume、通知这些主体逻辑完全共用,不因触发方分叉�
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import contextvars
 from contextlib import asynccontextmanager
@@ -30,7 +31,7 @@ from urllib.parse import urlparse
 from .. import config, providers
 from ..memory import agents, notices, session_store
 from ..tools import danger
-from . import delegation, engine_replay, free_provider, goal_review, goals, research, task_events, tasks, worktree
+from . import delegation, engine_replay, free_provider, goal_lark, goal_review, goals, research, task_events, tasks, worktree
 from .repository_locks import checkout_lease, session_lease
 from .agent import (
     AgentReply,
@@ -38,6 +39,8 @@ from .agent import (
     ContextUsage,
     Done,
     SessionStarted,
+    TextDelta,
+    ToolFinished,
     ToolInput,
     ToolStarted,
     sdk_route_fingerprint,
@@ -642,10 +645,16 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     async def _observe(ev) -> None:
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
         nonlocal draft_text, final_reply, budget_exceeded
-        if not model_handoff or not isinstance(ev, (SessionStarted, ContextUsage, Done)):
-            await shared.observe(ev)
         if evidence:
             evidence.observe(ev)
+            if evidence.lark_target and not evidence.lark_readback_ok:
+                # 表格任务先以真实工具卡说明状态，不能把未调用时的模型猜测写入用户回复。
+                if isinstance(ev, TextDelta):
+                    return
+                if isinstance(ev, Done):
+                    ev.reply.text = ''
+        if not model_handoff or not isinstance(ev, (SessionStarted, ContextUsage, Done)):
+            await shared.observe(ev)
         draft_text = shared.draft[draft_start:]
         sdk_session_id = shared.resume
         if isinstance(ev, ToolStarted) and ev.parent_id is None:
@@ -707,6 +716,24 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
         if goal:
             if inline_goal:
+                if (base_url := goal.get('lark_base')) and not goal.get('lark_resolved'):
+                    probe_id = f'goal-base-{task_id}'
+                    await _observe(ToolStarted(goal_lark.TOOL, probe_id))
+                    profile = goal.get('lark_profile')
+                    await _observe(ToolInput(name=goal_lark.TOOL, tool_id=probe_id,
+                                             tool_input=goal_lark.args_for(base_url, profile)))
+                    try:
+                        goal['lark_resolved'] = await goal_lark.probe(session_key, base_url, profile)
+                    except ValueError as exc:
+                        await _observe(ToolFinished(goal_lark.TOOL, False, str(exc), probe_id))
+                        error_note = str(exc)
+                        return
+                    await _observe(ToolFinished(goal_lark.TOOL, True, '已定位目标表（未读写记录）', probe_id,
+                                                detail=json.dumps(goal['lark_resolved'], ensure_ascii=False)))
+                if resolved := goal.get('lark_resolved'):
+                    evidence.lark_target = (resolved['base-token'], resolved['table-id'])
+                    evidence.lark_profile = goal.get('lark_profile')
+                    evidence.lark_field_only = bool(goal.get('lark_field_only'))
                 instruction = goals.instruction(goal, row['prompt'])
                 if goal['steps']:
                     execution['require_resume'] = True  # SDK 会话丢失时不盲目重放外部操作。
