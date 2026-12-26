@@ -8,7 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
 from vococo.core import goal_review, goals, task_events, task_runner, tasks
-from vococo.core.agent import AgentReply, Done, ToolFinished, ToolInput
+from vococo.core.agent import AgentReply, Done, TextDelta, ToolFinished, ToolInput, ToolStarted
 from vococo.gateway import clarify, core, notice_actions
 from vococo.gateway.adapters.base import Incoming
 from vococo.memory import notices, session_store
@@ -241,7 +241,10 @@ async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(en
         calls += 1
         ctx = clarify.current()
         assert ctx.session_key == owner == session_key and ctx.chat_id == 'goal-inline'
+        assert callable(_kwargs['goal_stop_hook'])
         if calls == 1:
+            yield TextDelta('第一部分已核对。')
+            yield ToolStarted('Read', 'step')
             yield ToolInput('Read', 'step', {'file_path': 'input.md'})
             yield ToolFinished('Read', True, '第一段核对', 'step')
             started.set()
@@ -260,8 +263,10 @@ async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(en
     row = tasks.latest_goal(owner)
     assert row['session_key'] == owner and not tasks.task_for_session(owner)
     assert row['id'] not in {r['id'] for r in tasks.list_recent_for_source()}
-    assert '已执行' in await asyncio.wait_for(runner._handle(
+    assert '当前目标' in await asyncio.wait_for(runner._handle(
         adapter, Incoming('web', 'goal-inline', '/goal', manual_web=True)), .5)
+    assert adapter._live['goal-inline']['frames']
+    await adapter.send('goal-inline', '并行到达的通知', notify=False)
     assert adapter._live['goal-inline']['frames']
     go.set()
     assert (await _wait_for_task(row['id']))['status'] == 'done'
@@ -269,13 +274,101 @@ async def test_inline_goal_streams_in_source_and_controls_do_not_interrupt_it(en
     assert not any(e['type'] == 'task_update' for e in events)
     for name in ('start', 'tool_end', 'done'):
         assert {e['conv'] for e in events if e['type'] == name} == {'goal-inline'}
-    assert len([e for e in events if e['type'] == 'done']) == 2
+    for kind in ('start', 'done'):
+        assert len([e for e in events if e['type'] == kind]) == 1
+    assert not any('排队继续' in e.get('text', '') for e in events)
     assert 'goal-inline' not in adapter._live
     hist = session_store.load_history(owner)
     assert [t['user'] for t in hist if t['user']] == ['/goal 写报告\n验收：文件 report.md 包含 核对完成', '/goal']
     assert any('独立验收通过' in e.get('text', '') for e in events if e['type'] == 'text')
-    assert any('独立验收通过' in t['assistant'] for t in hist)
-    assert [t['user'] for t in hist if t.get('ai_images')] == ['']
+    replies = [t for t in hist if t['assistant'] and not t['user']]
+    assert len(replies) == 1 and replies[0].get('ai_images')
+    text = replies[0]['assistant']
+    assert all(part in text for part in ('已开启持续模式', '第一部分已核对', '完成第 2 段', '独立验收通过'))
+
+
+@pytest.mark.anyio
+async def test_goal_does_not_resume_a_write_without_a_tool_receipt(env, monkeypatch):
+    calls = 0
+
+    async def stream(*_, **__):
+        nonlocal calls
+        calls += 1
+        yield ToolInput('Write', 'uncertain', {'file_path': 'report.md'})
+        yield Done(AgentReply('回执未到', [], None, False))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    key = 'web:uncertain-goal'
+    goals.command('写报告\n验收：文件 report.md 包含 核对完成', key, config.MODEL, 'uncertain-goal')
+    row = await _wait_for_task(tasks.latest_goal(key)['id'])
+    assert row['status'] == 'failed' and calls == 1
+    assert '工具回执未确认' in row['result_full']
+
+
+@pytest.mark.anyio
+async def test_stop_hook_continues_only_if_goal_has_unverified_progress(tmp_path):
+    _, state = goals.parse('写报告\n验收：文件 report.md 包含 核对完成')
+    evidence = goals.Evidence(state['criterion'])
+    stop = goals.stop_hook(state, evidence, str(tmp_path), lambda: True)
+    assert await stop({}, None, None) == {}
+    evidence.actions.add('实际写入')
+    assert (await stop({}, None, None))['decision'] == 'block'
+    assert await stop({'stop_hook_active': True}, None, None) == {}
+    evidence.actions.add('写完报告')
+    (tmp_path / 'report.md').write_text('核对完成')
+    assert await stop({}, None, None) == {}  # 已验收，不再强行继续。
+
+
+def _make_queued_goal_checkpoint(key):
+    objective, state = goals.parse('写报告\n验收：文件 report.md 包含 核对完成')
+    state.update(inline=True, model=config.MODEL)
+    row = tasks.create('目标', objective, origin='chat', kind='goal', goal=state, source_session_key=key)
+    assert tasks.set_status(row['id'], 'running')
+    row = tasks.get(row['id'])
+    tid = session_store.start_turn(key, '', source_access={'inline_goal_id': row['id'], 'inline_goal_run': row['run_version']})
+    session_store.flush_draft(tid, '已核对第一部分。', session_key=key)
+    session_store.flush_events(key, tid, [{'type': 'text', 'text': '已核对第一部分。'}])
+    state.update(turn_id=tid, steps=1)
+    assert tasks.finish_goal_segment(row, state, 'queued', '已核对第一部分。', '')
+    return row['id'], tid
+
+
+@pytest.mark.anyio
+async def test_restarting_between_checkpoints_keeps_reply_id_and_history(env, monkeypatch):
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    key = 'web:checkpoint-goal'
+    task_id, tid = _make_queued_goal_checkpoint(key)
+    session_store.set_chosen_model(key, config.MODEL)
+    session_store.set_sdk_session_id(key, 'verified-sdk-id')
+
+    async def stream(*_args, cwd=None, resume=None, **kwargs):
+        assert resume == 'verified-sdk-id' and kwargs['require_resume']
+        Path(cwd, 'report.md').write_text('核对完成')
+        yield Done(AgentReply('已完成报告。', [], None, False))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    runner._recover_interrupted_turns()
+    assert session_store.load_history(key)[0]['pending']
+    await task_runner.heal_after_restart()
+    assert (await _wait_for_task(task_id))['status'] == 'done'
+    turns = session_store.load_history(key)
+    assert len(turns) == 1 and turns[0]['id'] == tid and not turns[0]['pending']
+    assert '已核对第一部分。' in turns[0]['assistant'] and '独立验收通过' in turns[0]['assistant']
+    events = [json.loads(raw) for _, raw in adapter._buffer]
+    assert any(e['type'] == 'text' and '已核对第一部分' in e['text'] for e in events)
+    assert [e['turn_id'] for e in events if e['type'] == 'done'] == [tid]
+
+
+@pytest.mark.anyio
+async def test_cancel_between_checkpoints_finishes_existing_reply(env):
+    key = 'web:queued-cancel'
+    task_id, tid = _make_queued_goal_checkpoint(key)
+    assert task_runner.cancel(task_id)
+    await asyncio.sleep(0)
+    turns = session_store.load_history(key)
+    assert len(turns) == 1 and turns[0]['id'] == tid and not turns[0]['pending']
+    assert '已停止持续执行' in turns[0]['assistant']
 
 
 @pytest.mark.anyio

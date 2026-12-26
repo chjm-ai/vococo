@@ -567,6 +567,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         raise RuntimeError("原生深度研究已移除，历史研究只支持查看")
     session_key = tasks.session_key(task_id)
     inline_goal = tasks.is_inline_goal(row)
+    goal = tasks.goal_state(row)
     if not tasks.is_inline_research(row):
         session_store.set_conv_archived(session_key, False)
     prompt_text = turn_text if turn_text is not None else row["prompt"]
@@ -576,9 +577,18 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     # 并且能继续用文字追问(续聊直接走 web 发消息路径的 converse(),见 web.py)。
     source_access = approval_retry.source_access if approval_retry else tasks.automatic_access(row)
     handoff_text = engine_replay.remote_task_handoff(session_key, row) if model_handoff else ""
+    previous_draft, saved_blocks = '', []
     if inline_goal:
         source_access = {**source_access, 'inline_goal_id': task_id, 'inline_goal_run': row['run_version']}
-    turn_id = session_store.start_turn(session_key, '' if inline_goal else prompt_text, source_access=source_access)
+    if inline_goal and (turn_id := goal.get('turn_id')):
+        previous_draft, saved_blocks = session_store.resume_goal_turn(session_key, turn_id, source_access)
+    else:
+        turn_id = session_store.start_turn(session_key, '' if inline_goal else prompt_text, source_access=source_access)
+        if inline_goal:
+            goal['turn_id'] = turn_id
+            if not tasks.bind_goal_reply(row, goal):
+                session_store.cancel_turn(turn_id, session_key=session_key)
+                raise RuntimeError('持续目标状态已变化，未启动执行。')
     from . import dispatch as dispatching
 
     coordinate = dispatching.enabled() and not inline_goal
@@ -600,7 +610,6 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     tool_calls = 0  # 本轮顶层工具调用次数(子代理内部的不算),记进运行指标
     started_at = time.monotonic()
     token_budget, over_daily = _source_token_budget(row) if inline_goal else _token_budget(row)
-    goal = tasks.goal_state(row)
     evidence = goals.Evidence(goal['criterion']) if goal else None
     reviewed = False
     if goal:
@@ -622,8 +631,12 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     if approval_retry and approval_retry.resume and retry_matches and turn_id is not None:
         replay = danger.ApprovalReplay(session_key, turn_id, approval_retry.operation_key)
     timeline = shared.timeline
+    if inline_goal:
+        shared.draft = previous_draft
+        timeline.blocks = saved_blocks
     sink = None
     draft_text = ""
+    draft_start = len(previous_draft)
     final_reply = None
 
     async def _observe(ev) -> None:
@@ -633,7 +646,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             await shared.observe(ev)
         if evidence:
             evidence.observe(ev)
-        draft_text = shared.draft
+        draft_text = shared.draft[draft_start:]
         sdk_session_id = shared.resume
         if isinstance(ev, ToolStarted) and ev.parent_id is None:
             tool_calls += 1
@@ -693,7 +706,17 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         execution = {"token_budget": token_budget, "usage_callback": track_usage}
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
         if goal:
-            instruction += '\n\n' + goals.instruction(goal, row['prompt'])
+            if inline_goal:
+                instruction = goals.instruction(goal, row['prompt'])
+                if goal['steps']:
+                    execution['require_resume'] = True  # SDK 会话丢失时不盲目重放外部操作。
+                execution['goal_stop_hook'] = goals.stop_hook(
+                    goal, evidence, effective_cwd,
+                    lambda: (time.time() < goal['deadline'] and used_tokens < token_budget
+                             and not notices.turn_waiting(session_key, turn_id)),
+                )
+            else:
+                instruction += '\n\n' + goals.instruction(goal, row['prompt'])
             if goal.get('route'):
                 execution['expected_route'] = goal['route']
             execution['disallowed_tools'] = ['Agent', 'Task', 'mcp__vococo__dispatch_session',
@@ -701,6 +724,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                                              'mcp__vococo__dispatch_task', 'mcp__vococo__run_subagent',
                                              'mcp__vococo__add_cron_job', 'mcp__vococo__update_cron_job',
                                              'mcp__vococo__restart_self']
+            if inline_goal:
+                execution['disallowed_tools'].append('mcp__vococo__send_message')
         if model_handoff:
             if not (shared.alive() and model_handoff.matches(session_key)
                     and session_store.active_source_access(session_key) == source_access):
@@ -718,14 +743,18 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             elif original := continuation_context(row, session_key, instruction):
                 execution["task_context"] = engine_replay.remote_task_text(original) if remote else original
         async for ev in stream_run(
-            shared, instruction + _SUMMARY_TAG_INSTRUCTION, stream_fn=stream_turn, model=model, cwd=effective_cwd,
+            shared, instruction if inline_goal else instruction + _SUMMARY_TAG_INSTRUCTION,
+            stream_fn=stream_turn, model=model, cwd=effective_cwd,
             allow_precompact=not approval_retry,
             is_explicit_project=bool(row.get("cwd_explicit")), session_key=session_key,
             max_turns=config.TASK_MAX_TURNS, **execution,
         ):
             await _observe(ev)
+        if inline_goal and evidence.pending and not error_note:
+            error_note = '仍有工具回执未确认。已停止，请先核对结果，不自动重做。'
         if (goal and goal.get('route') and evidence.receipts and not evidence.pending and final_reply
-                and not (error_note or budget_exceeded) and goal_review.review_candidate(result_text)
+                and not (error_note or budget_exceeded)
+                and (inline_goal or goal_review.review_candidate(result_text))
                 and not notices.turn_waiting(session_key, turn_id)):
             base = used_tokens
             reviewed = await goal_review.review(
@@ -745,8 +774,17 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     try:
         if inline_goal and (adapter := clarify.background_adapter()):
             chat_token = clarify.set_current(session_key, adapter, tasks.conversation_id(row))
-        sink = task_events.create_stream_sink(session_key)
+        sink = (await task_events.inline_goal_sink(task_id, session_key, turn_id, previous_draft, saved_blocks)
+                if inline_goal else task_events.create_stream_sink(session_key))
         shared.sink = sink
+        if inline_goal:
+            # 内部段间只分段落，开始说明与后续产出都落在同一回复。
+            lead = '\n\n' if previous_draft else goals.STARTED + '\n\n' if not goal['steps'] else ''
+            if lead:
+                shared.draft += lead
+                timeline.text(lead)
+                await shared.send('text', lead)
+            draft_start = len(shared.draft)
         if turn_id is not None:
             source_token = clarify.bind_turn(session_key, turn_id, model=shared.chosen_model or config.MODEL)
         if inline_goal:
@@ -858,17 +896,27 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         stored_text = f'{clean_text}\n\n{note}' if clean_text else note
         error_note = note if status == 'failed' else ''
         if inline_goal:
-            suffix = f'\n\n{note}' if shared.draft else stored_text
-            timeline.text(suffix)
-            await shared.send('text', suffix)
-        if turn_id is not None:
+            tail = clean_text if not draft_text.strip() else ''
+            if status != 'queued':
+                tail += ('\n\n' if shared.draft or tail else '') + note
+            if tail:
+                timeline.text(tail)
+                shared.draft += tail
+                await shared.send('text', tail)
+            stored_text = shared.draft.strip()
+        if inline_goal and status == 'queued':
+            shared.record_usage(final_reply)
+            shared.flush_draft()
+            session_store.flush_events(session_key, turn_id, timeline.blocks)
+        elif turn_id is not None:
             session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key,
                                       failed=inline_goal and status in ('failed', 'cancelled'))
         ok = tasks.finish_goal_segment(row, goal, status, stored_text, note)
         if ok and status == 'queued':
-            shared.record_usage(final_reply)
-            final_reply.text = stored_text
-            await task_events.emit_checkpoint(task_id, sink, final_reply, turn_id)
+            if not inline_goal:
+                shared.record_usage(final_reply)
+                final_reply.text = stored_text
+                await task_events.emit_checkpoint(task_id, sink, final_reply, turn_id)
             if approval_retry:
                 approval_retry.finish('answered' if replay and replay.succeeded else 'verify_required')
             if coordinate:
@@ -969,8 +1017,10 @@ def _maybe_start_next() -> None:
             return
         nxt = queued[0]
         if not _owner_available(nxt):
-            tasks.set_status(nxt["id"], "cancelled", progress_note="所属 Agent 已删除")
-            _notify_activity(nxt["id"])
+            cancelled = tasks.set_status(nxt['id'], 'cancelled', progress_note='所属 Agent 已删除')
+            _notify_activity(nxt['id'])
+            if cancelled and tasks.is_inline_goal(nxt):
+                asyncio.create_task(task_events.emit_terminal(nxt['id']))
             continue
         if nxt.get("kind") == "research":
             tasks.fail_research(nxt["id"], "原生深度研究已移除，不再执行")

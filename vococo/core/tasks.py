@@ -520,6 +520,15 @@ def goal_state(row: dict) -> dict:
     return json.loads(row.get('goal_state') or '{}')
 
 
+def bind_goal_reply(row: dict, goal: dict) -> bool:
+    c = _conn()
+    with c:
+        return bool(c.execute(
+            "UPDATE tasks SET goal_state=? WHERE id=? AND kind='goal' AND status='running' AND run_version=?",
+            (json.dumps(goal), row['id'], row['run_version']),
+        ).rowcount)
+
+
 def finish_goal_segment(row: dict, goal: dict, status: str, result: str, note: str) -> bool:
     """仅原运行者可提交：段结果、预算和队列游标要么一起落库，要么都不写。"""
     c = _conn()

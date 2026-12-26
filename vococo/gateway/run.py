@@ -400,6 +400,9 @@ class GatewayRunner:
                     reply = '`/goal` 和附件请分开发送。'
                 else:
                     reply = goals.command(words[1] if len(words) == 2 else '', key, model, inc.chat_id)
+                if reply == goals.STARTED:
+                    session_store.append(key, inc.text, '', replay_excluded=True)
+                    return reply  # 开启说明随持续回复流出，不另发一条结束气泡。
                 outcome = core.CommandOutcome(reply=reply)
             else:
                 outcome = core.handle_command(inc.text, key, model)
@@ -520,7 +523,9 @@ class GatewayRunner:
                 await anyio.sleep(5)
 
     def _recover_interrupted_turns(self) -> None:
-        interrupted = session_store.recover_interrupted_turns()
+        queued_goals = {tid: (row['session_key'], row['id']) for row in bg_tasks.list_queued()
+                        if bg_tasks.is_inline_goal(row) and (tid := bg_tasks.goal_state(row).get('turn_id'))}
+        interrupted = session_store.recover_interrupted_turns(queued_goals=queued_goals)
         if interrupted:
             print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复", flush=True)
 

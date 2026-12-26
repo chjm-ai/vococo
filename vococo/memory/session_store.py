@@ -835,6 +835,36 @@ def web_task_result(task: dict) -> tuple[str, str] | None:
     return ("cancelled" if cancelled else "failed" if failed else "done"), text
 
 
+def resume_goal_turn(session_key: str, turn_id: int, access: dict) -> tuple[str, list]:
+    """从已提交检查点续到同一条回复，缺失或归属不符时不重做。"""
+    db = _conn()
+    with db:
+        row = db.execute(
+            "UPDATE turns SET source_access=? WHERE id=? AND session_key=? AND in_progress=1 "
+            "AND CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_id') END=? "
+            "RETURNING draft_text,events",
+            (json.dumps(access), turn_id, session_key, access['inline_goal_id']),
+        ).fetchone()
+    if row is None:
+        raise ValueError('找不到持续目标的原回复，未自动重做。')
+    return row[0] or '', _loads_list(row[1])
+
+
+def finish_pending_goal_reply(task: dict, turn_id: int, note: str) -> str | None:
+    """排队期间取消或执行器退出时，收尾已经打开的同一条回复。"""
+    key = task['session_key']
+    row = _conn().execute(
+        "SELECT draft_text,events FROM turns WHERE id=? AND session_key=? AND in_progress=1 "
+        "AND CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_id') END=?",
+        (turn_id, key, task['id']),
+    ).fetchone()
+    if row is None:
+        return None
+    text = '\n\n'.join(x for x in (row[0], note) if x)
+    blocks = [*_loads_list(row[1]), {'type': 'text', 'text': '\n\n' + note}]
+    return text if finish_turn(turn_id, text, blocks, session_key=key, failed=True) else None
+
+
 def recovered_goal_turn(task: dict) -> bool:
     """这个执行版本已有重启中断气泡；恢复任务账本时不要重复追加。"""
     return _conn().execute(
@@ -1138,7 +1168,7 @@ def _interrupted_events(raw: str | None) -> str:
     return json.dumps(snapshots[-1:] + [{"type": "interrupted"}], ensure_ascii=False)
 
 
-def recover_interrupted_turns() -> list[dict]:
+def recover_interrupted_turns(*, queued_goals: dict[int, tuple[str, str]] | None = None) -> list[dict]:
     """先落库中断或已确认取消，再由带原件的发送队列判断是否重发。"""
     message = "⚠️ 服务重启导致本轮回复中断。若有已开始的操作，请先核对结果，不要直接重试。"
     c = _conn()
@@ -1146,18 +1176,27 @@ def recover_interrupted_turns() -> list[dict]:
         # 不再运行旧版纯文本重发或只读核对。
         c.execute("UPDATE turns SET restart_recovery=? WHERE restart_recovery IN (1,3,4)", (_RESTART_RETRIED,))
         rows = c.execute(
-            "SELECT id,session_key,user_text,events,outbox_cancelled FROM turns WHERE in_progress=1"
+            "SELECT id,session_key,user_text,events,outbox_cancelled,draft_text, "
+            "CASE WHEN json_valid(source_access) THEN json_extract(source_access,'$.inline_goal_id') END "
+            "FROM turns WHERE in_progress=1"
         ).fetchall()
+        updates, interrupted = [], []
+        for tid, key, user, events, cancelled, draft, goal_id in rows:
+            if goal_id and not cancelled and (queued_goals or {}).get(tid) == (key, goal_id):
+                continue  # 已完成的段落已落盘；保留同一回复，等待任务队列续接。
+            text = '(上一条回复已被取消)' if cancelled else message
+            blocks = events if cancelled else _interrupted_events(events)
+            if goal_id and not cancelled:
+                text = '\n\n'.join(x for x in (draft, text) if x)
+                blocks = json.dumps([*_loads_list(events), {'type': 'text', 'text': '\n\n' + message}],
+                                    ensure_ascii=False)
+            updates.append((text, blocks, time.time(), _RESTART_RETRIED, tid))
+            interrupted.append({'turn_id': tid, 'session_key': key, 'user_text': user})
         c.executemany(
             "UPDATE turns SET assistant_text=?,events=?,failed=1,ts=?,in_progress=0, "
-            "draft_text='',restart_recovery=? WHERE id=?",
-            [("(上一条回复已被取消)" if row[4] else message,
-              row[3] if row[4] else _interrupted_events(row[3]), time.time(), _RESTART_RETRIED, row[0]) for row in rows],
+            "draft_text='',restart_recovery=? WHERE id=?", updates,
         )
-    return [
-        {"turn_id": row[0], "session_key": row[1], "user_text": row[2]}
-        for row in rows
-    ]
+    return interrupted
 
 
 def flush_draft(turn_id: int, text: str, *, session_key: str | None = None) -> bool:

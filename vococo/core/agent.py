@@ -941,6 +941,7 @@ async def stream_turn(
     expected_route: str | None = None,
     include_external_context: bool = True,
     on_terminal: Callable[[str, bool], None] | None = None,
+    goal_stop_hook: Callable[..., Awaitable[dict]] | None = None,
 ) -> AsyncIterator[Event]:
     """流式跑一轮,逐个 yield 事件,最后 yield Done。
 
@@ -1202,7 +1203,8 @@ async def stream_turn(
 
     turn_env = _turn_env(provider_env, model=resolved_model, model_window=turn_window,
                          no_auto_memory=isolated or agent_rt.get("memory_sections") is not None)
-    pooling = not isolated and bool(session_key) and client_pool.enabled()
+    # 目标钩子捕获本段证据，不能留在客户端池给下一轮调用。
+    pooling = not isolated and not goal_stop_hook and bool(session_key) and client_pool.enabled()
     base_key = (
         _compat_base_key(
             resolved_model, turn_env, sys_prompt, skills, cwd, mcp_on, external_mcp,
@@ -1247,6 +1249,8 @@ async def stream_turn(
         hooks = _isolated_hooks(tool_guard, mcp_servers) if isolated else (build_hooks() or {})
         if scoped_delivery:
             hooks = _scoped_skill_hooks(hooks, set(skills))
+        if goal_stop_hook and not (isolated or compact_only):
+            hooks = {**hooks, 'Stop': [*hooks.get('Stop', ()), HookMatcher(hooks=[goal_stop_hook])]}
         setting_sources = [] if isolated else (["user", "project", "local"] if preserve_local_settings else None)
         options = ClaudeAgentOptions(
             model=resolved_model,
@@ -1730,7 +1734,11 @@ async def stream_turn(
                         pass
                 raise
 
-            if (replay or recovery_review) and not (result_seen or budget_hit or idle_killed):
+            if (goal_stop_hook and not (compact_only or budget_hit or idle_killed or is_error)
+                    and (not result_seen or live_tools or pending_subagents or active_tasks)):
+                is_error = True
+                err_detail = 'SDK 没有确认本段已正常结束或仍有工具回执未确认。先核对结果，不自动重做。'
+            elif (replay or recovery_review) and not (result_seen or budget_hit or idle_killed):
                 is_error = True
                 err_detail = "模型未确认核对完成。" if recovery_review else "GPT 未确认本轮完成，未绑定新的会话续接点。"
 

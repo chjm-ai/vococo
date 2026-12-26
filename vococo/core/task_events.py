@@ -20,6 +20,7 @@ _subscribers: set[asyncio.Queue] = set()
 _main_event_bridge: Callable[[dict], None] | None = None
 _stream_sink_factory: Callable[[str], Sink] | None = None
 _started_tasks: set[str] = set()
+_goal_sinks: dict[str, Sink] = {}
 _terminal_handlers: list[Callable[[str], Awaitable[None]]] = []
 
 
@@ -37,6 +38,17 @@ def register_stream_sink_factory(factory: Callable[[str], Sink] | None) -> None:
 
 def create_stream_sink(session_key: str) -> Sink | None:
     return _stream_sink_factory(session_key) if _stream_sink_factory else None
+
+
+async def inline_goal_sink(task_id: str, session_key: str, turn_id: int, draft: str, blocks: list) -> Sink | None:
+    if task_id in _goal_sinks:
+        return _goal_sinks[task_id]
+    sink = create_stream_sink(session_key)
+    if sink is not None:
+        _goal_sinks[task_id] = sink
+        if restore := getattr(sink, 'restore_goal', None):
+            await restore(turn_id, draft, blocks)
+    return sink
 
 
 def _bridge_event(payload: dict) -> None:
@@ -189,6 +201,28 @@ async def emit_checkpoint(task_id: str, sink: Sink | None, reply: AgentReply, tu
         await _finish_stream(task, sink, reply, turn_id)
 
 
+async def _finish_unattended_goal(task: dict, sink: Sink | None) -> None:
+    from ..memory import session_store
+    from .turn_types import AgentReply
+
+    key = task['session_key']
+    if session_store.is_deleted_web_session(key) or session_store.recovered_goal_turn(task):
+        return
+    failed = task['status'] == 'failed'
+    note = (task['result_summary'] or task['progress_note'] or '持续目标已中断。') if failed else '已停止持续执行。'
+    if tid := tasks.goal_state(task).get('turn_id'):
+        if text := session_store.finish_pending_goal_reply(task, tid, note):
+            if sink is not None:
+                await sink.text('\n\n' + note)
+                await _finish_stream(task, sink, AgentReply(text, [], None, failed), tid)
+            else:
+                _bridge_event({'conv': tasks.conversation_id(task), 'type': 'sync', 'history_changed': True})
+        return
+    if failed:
+        session_store.append_external(key, note, f"goal-terminal:{task['id']}:{task['run_version']}")
+        _bridge_event({'conv': tasks.conversation_id(task), 'type': 'message', 'text': note})
+
+
 async def emit_terminal(
     task_id: str, *, sink: Sink | None = None,
     reply: AgentReply | None = None, turn_id: int | None = None,
@@ -201,16 +235,12 @@ async def emit_terminal(
     _started_tasks.discard(task_id)
     task = tasks.get(task_id)
     if task and tasks.is_inline_goal(task):
-        if emit_session and sink is not None and reply is not None:
-            await _finish_stream(task, sink, reply, turn_id)
-        elif emit_session and task['status'] == 'failed':
-            from ..memory import session_store
-
-            key = task['session_key']
-            if not (session_store.is_deleted_web_session(key) or session_store.recovered_goal_turn(task)):
-                note = task['result_summary'] or task['progress_note'] or '持续目标已中断。'
-                session_store.append_external(key, note, f"goal-terminal:{task_id}:{task['run_version']}")
-                _bridge_event({'conv': tasks.conversation_id(task), 'type': 'message', 'text': note})
+        cached = _goal_sinks.pop(task_id, None)
+        if emit_session:
+            if sink is not None and reply is not None:
+                await _finish_stream(task, sink, reply, turn_id)
+            else:
+                await _finish_unattended_goal(task, cached)
         return
     if emit_session and task and not tasks.is_inline_research(task):
         await _finish_stream(task, sink, reply, turn_id)

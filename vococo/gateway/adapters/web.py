@@ -190,6 +190,36 @@ class _WebSink(Sink):
         self._last_text_ts: dict[int, float] = {}
         self.a._emit({"conv": conv, "type": "start"})
 
+    async def restore_goal(self, turn_id: int, draft: str, blocks: list) -> None:
+        """进程重启后，用原回复已经存下的时间线重建现有 SSE 流。"""
+        for block in blocks:
+            kind = block.get('type')
+            if kind == 'text':
+                await self.text(block.get('text', ''))
+            elif kind == 'tool':
+                name, tool_id = block.get('name', ''), block.get('id', '')
+                await self.tool_started(name, tool_id)
+                await self.tool_input(name, tool_id, block.get('input') or {})
+                await self.tool_finished(name, block.get('ok', True), block.get('preview', ''), tool_id,
+                                         block.get('detail', ''), evidence=block.get('evidence'))
+            elif kind == 'checklist':
+                await self.checklist(block.get('items', []))
+            elif kind == 'compact':
+                await self.compacted(block.get('trigger', ''))
+        if draft and not any(block.get('type') == 'text' for block in blocks):
+            await self.text(draft)
+        self._flush_text()
+        key = config.resolve_session_key('web', self.conv)
+        turns = session_store.load_history(key, limit=1, before_id=turn_id + 1)
+        if not turns or turns[0]['id'] != turn_id:
+            return
+        _sign_history_videos(turns)
+        turn = turns[0]
+        media = {'images': turn.get('ai_images'), 'videos': turn.get('ai_videos'),
+                 'html_previews': turn.get('html_previews'), 'artifacts': turn.get('artifacts')}
+        if any(media.values()):
+            self.a._emit({'conv': self.conv, 'type': 'message', 'mid_turn': True, **media})
+
     async def turn_saved(self) -> None:
         self.a._emit({"conv": self.conv, "type": "sidebar_refresh"})
 
@@ -866,9 +896,16 @@ class WebAdapter:
 
     async def send(self, chat_id: int | str, text: str, *, notify: bool = True) -> None:
         """主动消息可推送；执行结果副本只展示，完成通知由统一入口负责。"""
-        self._emit({"conv": str(chat_id), "type": "message", "text": text})
-        # 该会话收到一条完整消息,标记为待查看。
-        session_store.set_pending_review(config.resolve_session_key("web", str(chat_id)), True)
+        from ...core import tasks
+
+        conv = str(chat_id)
+        key = config.resolve_session_key('web', conv)
+        if conv in self._live and tasks.active_inline_goal(key):
+            self.send_parallel_reply(conv, text)
+        else:
+            self._emit({'conv': conv, 'type': 'message', 'text': text})
+        # 主动消息可以和当前目标并存，但不能替目标收尾。
+        session_store.set_pending_review(key, True)
         if not notify:
             return
         # 工具可把消息发到另一个 Web 会话；发送了正文不代表要绕过来源任务的静音。
