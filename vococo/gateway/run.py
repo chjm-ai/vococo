@@ -63,7 +63,7 @@ class GatewayRunner:
         """取消某会话当前正在进行的 AI 回复轮次;返回是否找到并取消了。"""
         from ..core import dispatch, task_runner
 
-        if goal := bg_tasks.active_inline_goal(session_key):
+        if goal := (bg_tasks.active_inline_goal(session_key) or bg_tasks.paused_inline_goal(session_key)):
             return task_runner.cancel(goal['id'])
         stopped_children = False
         if dispatch.enabled() and session_store.get_chat_engine(session_key) != "free":
@@ -85,7 +85,7 @@ class GatewayRunner:
         """
         from ..core import task_runner
 
-        goal = bg_tasks.active_inline_goal(session_key)
+        goal = bg_tasks.active_inline_goal(session_key) or bg_tasks.paused_inline_goal(session_key)
         if goal:
             task_runner.cancel(goal['id'])
         scope = self._cancel_scopes.get(session_key)
@@ -284,7 +284,8 @@ class GatewayRunner:
         return res["message"] if n["kind"] == "approval" else f"已按你选的「{label}」接着处理。"
 
     async def _handle(self, adapter: Adapter, inc: Incoming) -> str | None:
-        if (active := bg_tasks.active_inline_goal(inc.session_key)) and not session_store.is_deleted_web_session(inc.session_key):
+        active = bg_tasks.active_inline_goal(inc.session_key) or bg_tasks.paused_inline_goal(inc.session_key)
+        if active and not session_store.is_deleted_web_session(inc.session_key):
             return await self._handle_while_goal(adapter, inc, active)
         async with session_lease(inc.session_key):
             if session_store.is_deleted_web_session(inc.session_key):
@@ -296,12 +297,15 @@ class GatewayRunner:
 
         key = inc.session_key
         words = inc.text.split(None, 1)
-        reply = '持续目标仍在执行。用 `/goal` 查看，或用 `/goal cancel` 停止后继续聊天。'
+        reply = ('持续目标已暂停。用 `/goal resume` 接续，或用 `/goal cancel` 停止。'
+                 if active['status'] == 'paused' else
+                 '持续目标仍在执行。用 `/goal` 查看，或用 `/goal cancel` 停止后继续聊天。')
         if (inc.platform == 'web' and inc.manual_web and not inc.source_access and words
                 and words[0].lower() == '/goal' and not (inc.images or inc.audios or inc.files or inc.videos)):
             arg = words[1].strip() if len(words) == 2 else ''
-            if arg in ('', 'cancel'):
-                reply = goals.command(arg, key, bg_tasks.goal_state(active)['model'], inc.chat_id)
+            if arg in ('', 'cancel', 'resume'):
+                model = session_store.get_chosen_model(key) or config.MODEL
+                reply = goals.command(arg, key, model, inc.chat_id)
         if parallel := getattr(adapter, 'send_parallel_reply', None):
             session_store.append(key, inc.text, reply, replay_excluded=True)
             parallel(inc.chat_id, reply)
@@ -523,8 +527,11 @@ class GatewayRunner:
                 await anyio.sleep(5)
 
     def _recover_interrupted_turns(self) -> None:
-        queued_goals = {tid: (row['session_key'], row['id']) for row in bg_tasks.list_queued()
-                        if bg_tasks.is_inline_goal(row) and (tid := bg_tasks.goal_state(row).get('turn_id'))}
+        from ..core import task_runner
+
+        task_runner.pause_interrupted_goal_writes()
+        queued_goals = {tid: (row['session_key'], row['id']) for row in bg_tasks.recoverable_goal_replies()
+                        if (tid := bg_tasks.goal_state(row).get('turn_id'))}
         interrupted = session_store.recover_interrupted_turns(queued_goals=queued_goals)
         if interrupted:
             print(f"⚠️ 已收尾 {len(interrupted)} 条被重启中断的回复", flush=True)

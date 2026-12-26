@@ -1766,6 +1766,7 @@ class ApprovalReplay:
 class ApprovalReceipt:
     replay: ApprovalReplay | None = None
     decision: str = ""
+    notice_id: str | None = None
 
 
 approval_replay: contextvars.ContextVar[ApprovalReplay | None] = contextvars.ContextVar(
@@ -1824,7 +1825,8 @@ def _lark_policy_source_allowed(key: str, *sources: dict) -> bool:
 
 
 async def _approve_continuation(reason: str, detail: str, tool: str, operation_key, done,
-                                *, heading: str = "跨会话续接需要单次批准", allow_task_confirmation: bool = False) -> bool:
+                                *, heading: str = "跨会话续接需要单次批准", allow_task_confirmation: bool = False,
+                                receipt: ApprovalReceipt | None = None) -> bool:
     from ..gateway import clarify
     from ..gateway.core import Choice
 
@@ -1842,6 +1844,8 @@ async def _approve_continuation(reason: str, detail: str, tool: str, operation_k
     prompt = f"⚠️ {heading}:{reason}\n{detail}"
     notice = _notice(prompt, reason, detail, tool, None, operation_key)
     p = clarify.register(ctx.session_key, choices, notice=notice)
+    if receipt is not None:
+        receipt.notice_id = p.notice_id
     try:
         await ctx.adapter.present_choice(ctx.chat_id, Choice(prompt=prompt, options=_choice_opts(p.clarify_id, choices)))
     except Exception:
@@ -1936,13 +1940,14 @@ async def _approve(
         if (decision := bound_lark_decision(LARK_SCOPED_EDIT_DECISION)) is not None:
             return decision
         return await _approve_continuation(reason, detail, tool, operation_key, done,
-                                           heading="此操作需要单次确认", allow_task_confirmation=allow_task_confirmation)
+                                           heading="此操作需要单次确认", allow_task_confirmation=allow_task_confirmation,
+                                           receipt=receipt)
     if access.get('inline_goal_id'):
         if (decision := bound_lark_decision(LARK_ROUTINE_DECISION)) is not None:
             return decision
         # 共享聊天呈现，不共享旧补批或会话批量许可；只批准目标现场这一笔。
         return await _approve_continuation(reason, detail, tool, operation_key, done,
-                                           heading='持续目标需要单次确认')
+                                           heading='持续目标需要单次确认', receipt=receipt)
     if resent:
         if reason == PUBLISH_REASON and operation_key and not scoped and not access.get("remote_brain"):
             from ..gateway import clarify

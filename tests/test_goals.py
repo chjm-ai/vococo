@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
-from vococo.core import goal_review, goals, task_events, task_runner, tasks
+from vococo.core import goal_lark_writes, goal_review, goals, task_events, task_runner, tasks
 from vococo.core.agent import AgentReply, Done, TextDelta, ToolFinished, ToolInput, ToolStarted
 from vococo.gateway import clarify, core, notice_actions
 from vococo.gateway.adapters.base import Incoming
@@ -100,7 +100,7 @@ async def _wait_for_task(task_id):
 @pytest.mark.anyio
 @pytest.mark.parametrize('case, expected', [('verify', 'done'), ('stall', 'failed'), ('budget', 'failed'),
                                             ('chain_cap', 'failed'), ('deadline_cap', 'failed'),
-                                            ('waiting', 'failed'), ('stop', 'cancelled')])
+                                            ('waiting', 'paused'), ('stop', 'cancelled')])
 async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monkeypatch, case, expected):
     if case == 'chain_cap':
         from vococo.core import dispatch
@@ -152,6 +152,8 @@ async def test_goal_runs_in_existing_queue_and_verifies_before_success(env, monk
     if case == 'waiting':
         assert '等待处理' in goals.command('', owner, config.MODEL, 'goal-test')
         assert '已请求取消' in goals.command('cancel', owner, config.MODEL, 'goal-test')
+        await asyncio.sleep(0)
+        assert not session_store.load_history(owner)[-1]['pending']
         assert not task_runner.can_start_approval_retry(tasks.get(row['id']))
 
 
@@ -398,6 +400,58 @@ async def test_cancel_between_checkpoints_finishes_existing_reply(env):
     turns = session_store.load_history(key)
     assert len(turns) == 1 and turns[0]['id'] == tid and not turns[0]['pending']
     assert '已停止持续执行' in turns[0]['assistant']
+
+
+@pytest.mark.anyio
+async def test_interrupted_lark_write_resumes_same_reply_after_readback(env, monkeypatch):
+    key = 'web:restart-lark-goal'
+    adapter = WebAdapter()
+    runner = GatewayRunner([adapter])
+    objective, state = goals.parse('只补一格：W018 的「图片原址」')
+    target = {'base-token': 'baseFixture', 'table-id': 'tblFixture'}
+    state.update(inline=True, model=config.MODEL, lark_base='https://example.com/base/fixture',
+                 lark_resolved=target, steps=1, used=180, segment_used=20, segment_sdk='original-sdk-session')
+    row = tasks.create('目标', objective, origin='chat', kind='goal', goal=state, source_session_key=key)
+    assert tasks.set_status(row['id'], 'running')
+    row = tasks.get(row['id'])
+    task_id = row['id']
+    tid = session_store.start_turn(key, '', source_access={'inline_goal_id': task_id, 'inline_goal_run': row['run_version']})
+    session_store.flush_draft(tid, '已找到可用来源。', session_key=key)
+    session_store.set_chosen_model(key, config.MODEL)
+    # 交接后的 SDK ID 已记入目标，但还没收到 Done，未提升为普通会话的 SDK ID。
+    assert session_store.get_sdk_session_id(key) is None
+    state['turn_id'] = tid
+    assert tasks.bind_goal_reply(row, state)
+    guard = goal_lark_writes.for_write(key, {'table_command': 'base.record-batch-update', 'table_options': {
+        **target, 'json': {'update_records': {'recB': {'图片原址': '已核素材'}}}}}, None)
+    guard.reserve()  # 外部已落地，但宿主被中断，没有回执。
+
+    runner._recover_interrupted_turns()
+    await task_runner.heal_after_restart()
+    assert tasks.get(task_id)['status'] == 'paused' and not task_runner._running
+    assert session_store.load_history(key)[0]['pending']
+    assert tasks.goal_state(tasks.get(task_id))['used'] == 200
+
+    async def stream(*_args, resume=None, **kwargs):
+        assert resume == 'original-sdk-session' and kwargs['require_resume']
+        resumed = tasks.goal_state(tasks.get(task_id))
+        assert (resumed['turn_id'], resumed['used'], resumed['budget'], resumed['deadline']) == (
+            tid, 200, state['budget'], state['deadline'])
+        kwargs['usage_callback'](11)
+        assert tasks.goal_state(tasks.get(task_id))['segment_used'] == 11
+        goal_lark_writes.reconcile_read(key, {'table_command': 'base.record-get', 'table_options': target},
+                                       {'ok': True, 'data': {'record_id_list': ['recB'],
+                                                             'fields': ['图片原址'], 'data': [['已核素材']]}})
+        yield Done(AgentReply('已核对。', [], None, False))
+
+    monkeypatch.setattr(task_runner, 'stream_turn', stream)
+    assert '继续原目标' in goals.command('resume', key, config.MODEL, key)
+    assert (await _wait_for_task(task_id))['status'] == 'done'
+    turns = session_store.load_history(key)
+    assert len(turns) == 1 and turns[0]['id'] == tid and not turns[0]['pending']
+    assert '已找到可用来源。' in turns[0]['assistant'] and '单格回填已通过' in turns[0]['assistant']
+    events = [json.loads(raw) for _, raw in adapter._buffer]
+    assert [e['turn_id'] for e in events if e['type'] == 'done'] == [tid]
 
 
 @pytest.mark.anyio

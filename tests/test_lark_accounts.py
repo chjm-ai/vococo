@@ -662,23 +662,32 @@ async def test_attachment_removal_uses_direct_policy_only_for_exact_targets(setu
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("edit", ["update", "remove", "stale-source"])
-async def test_inline_goal_rechecks_live_origin_before_table_write(setup_lark, edit):
+async def test_inline_goal_rechecks_live_origin_before_table_write(setup_lark, monkeypatch, edit):
     from vococo.gateway import clarify
 
     agent, _, calls = setup_lark
     change(agent, [binding("yue", "write")])
     key = agents.main_session_key(agent)
     access = tasks.capture_source_access(key)
+    target = {'base-token': 'baseA', 'table-id': 'tblA'}
     task = tasks.create("更新表格", "更新指定记录", origin="chat", dispatch_platform="web",
-                        kind="goal", goal={"inline": True}, agent_id=agent["id"],
+                        kind="goal", goal={"inline": True, 'lark_resolved': target}, agent_id=agent["id"],
                         source_session_key=key, source_access=access)
+    original = lark_documents.run_cli
+
+    async def with_readback(argv, *args, **kwargs):
+        if '+record-get' in argv:
+            return {'ok': True, 'data': {'record_id_list': ['recA'], 'fields': ['规格'],
+                                         'data': [['棉' if calls.exists() else None]]}}
+        return await original(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lark_documents, 'run_cli', with_readback)
     assert tasks.set_status(task["id"], "running")
     version = tasks.get(task["id"])["run_version"]
     turn_id = session_store.start_turn(key, "", source_access={
         **access, "inline_goal_id": task["id"], "inline_goal_run": version + (edit == "stale-source"),
     })
     context = clarify.bind_turn(key, turn_id)
-    target = {"base-token": "baseA", "table-id": "tblA"}
     args = (table_call("base.record-remove-attachment", {
         **target, "record-id": "recA", "field-id": "fldA", "file-token": "fileA",
     }) if edit == "remove" else table_call("base.record-batch-update", {
@@ -688,8 +697,8 @@ async def test_inline_goal_rechecks_live_origin_before_table_write(setup_lark, e
         result = await lark_documents.execute(args)
     finally:
         clarify.unbind_turn(key, turn_id, context)
-    assert result["isError"] is (edit == "stale-source")
-    assert calls.exists() is (edit != "stale-source")
+    assert result['isError'] is (edit != 'update')
+    assert calls.exists() is (edit == 'update')
 
 
 @pytest.mark.anyio

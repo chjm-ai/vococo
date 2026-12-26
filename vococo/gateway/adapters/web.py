@@ -900,7 +900,7 @@ class WebAdapter:
 
         conv = str(chat_id)
         key = config.resolve_session_key('web', conv)
-        if conv in self._live and tasks.active_inline_goal(key):
+        if conv in self._live and (tasks.active_inline_goal(key) or tasks.paused_inline_goal(key)):
             self.send_parallel_reply(conv, text)
         else:
             self._emit({'conv': conv, 'type': 'message', 'text': text})
@@ -3115,7 +3115,7 @@ class WebAdapter:
         return _compressed_json(
             {
                 "commands": [{"name": n, "desc": d} for n, d in COMMAND_LIST] + [
-                    {"name": "goal", "desc": "在当前会话持续执行；无参数查进度，cancel 停止"},
+                    {"name": "goal", "desc": "在当前会话持续执行；无参数查进度，resume 接续，cancel 停止"},
                 ],
                 "skills": [{"name": s["name"], "desc": s["description"]} for s in skills],
             }

@@ -372,10 +372,19 @@ def _is_routine_write(args: dict) -> bool:
 
 
 async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
-                     account: dict, *, write: bool, remove: bool = False, video: bytes | None = None) -> dict:
+                     account: dict, *, write: bool, remove: bool = False, video: bytes | None = None,
+                     goal_guard=None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     block_patch = _BLOCK_PATCHES.get(args.get("mode")) if operation == "update" else None
     approval = danger.ApprovalReceipt()
+
+    async def read_record(rid):
+        args = {'operation': 'table', 'table_command': 'base.record-get', 'table_options': {
+            'base-token': goal_guard.base, 'table-id': goal_guard.table, 'record-id': rid}}
+        return await run_cli(list(lark_tables.command_for(args).argv), '', account=account, write=False)
+
+    if goal_guard:
+        await goal_guard.preflight(read_record)
     if write:
         reason = block_patch or ("移除飞书表格附件" if remove else
                                  "写入飞书表格" if "table_command" in args else "写入飞书文档")
@@ -391,7 +400,11 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch),
                                              immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch),
                                              receipt=approval,
+                                             **({'force_prompt': True} if goal_guard and goal_guard.needs_fresh_confirmation() else {}),
                                              direct_lark_account=account if scoped_edit or _is_routine_write(args) else None):
+            if goal_guard:
+                goal_guard.block(approval.notice_id)
+                raise ValueError('此项未获批准，未写入；搁置这一笔，继续其他可安全完成的项目。')
             if block_patch:
                 raise ValueError("未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。")
             raise ValueError("未批准，未写入飞书。")
@@ -400,7 +413,26 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         options["routine_write"] = True
     if remove and approval.decision == danger.LARK_SCOPED_EDIT_DECISION:
         argv = lark_tables.scoped_attachment_removal_argv(args["table_options"])
-    result = await run_cli(argv, content, image, account=account, write=write, **options)
+    async def submit():
+        if goal_guard:
+            await goal_guard.preflight(read_record)
+            goal_guard.ensure_current(lark_accounts.session_key())
+            goal_guard.reserve()
+        result = await run_cli(argv, content, image, account=account, write=write, **options)
+        if goal_guard:
+            await goal_guard.finish(result, read_record)
+        return result
+
+    table_options = args.get('table_options') or {}
+    base, table = table_options.get('base-token'), table_options.get('table-id')
+    if write and base and table:
+        from ..core.goal_lark_writes import write_lock
+
+        # 只在最终预检、提交和回读时串行；等待人工审批不占用表锁。
+        async with write_lock(base, table):
+            result = await submit()
+    else:
+        result = await submit()
     verified = (result.get("ok") is True and (video is None or _has_video_receipt(result))
                 and (not block_patch or _has_block_patch_receipt(result)))
     danger._audit("(内置工具)", "allow", "Agent 飞书绑定", f"{account['profile']} · {args.get('mode', operation)}",
@@ -442,8 +474,18 @@ async def _execute_table(args: dict) -> dict:
     if account is None:
         raise ValueError("表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
     image = await lark_tables.attachment_for(args)
-    return await _run_bound(args, list(command.argv), "", image, account,
-                            write=command.write, remove=command.remove_attachment)
+    if command.write:
+        from ..core import goal_lark_writes
+
+        if guard := goal_lark_writes.for_write(lark_accounts.session_key(), args, image):
+            return await _run_bound(args, list(command.argv), '', image, account, write=True, goal_guard=guard)
+    result = await _run_bound(args, list(command.argv), "", image, account,
+                              write=command.write, remove=command.remove_attachment)
+    if not command.write:
+        from ..core.goal_lark_writes import reconcile_read
+
+        reconcile_read(lark_accounts.session_key(), args, result)
+    return result
 
 
 def _table_capabilities(args: dict) -> dict:

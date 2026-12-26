@@ -201,6 +201,15 @@ def turn_waiting(session_key: str, turn_id: int | None) -> bool:
     ).fetchone() is not None
 
 
+def goal_turn_waiting(session_key: str, turn_id: int | None, parked: set[str], since: float) -> bool:
+    if turn_id is None:
+        return False
+    return any(row[0] not in parked for row in _conn().execute(
+        f"SELECT id FROM notices WHERE session_key=? AND source_turn_id=? AND ts>=? AND status IN ({_OPEN_SQL})",
+        (session_key, turn_id, since),
+    ))
+
+
 def single_turn_approval(session_key: str, turn_id: int) -> dict | None:
     rows = _conn().execute(
         f"SELECT {_COLS} FROM notices WHERE session_key=? AND source_turn_id=? AND kind='approval' "

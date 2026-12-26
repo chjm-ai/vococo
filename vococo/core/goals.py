@@ -93,6 +93,12 @@ def command(arg: str, key: str, model: str, chat_id) -> str:
     row = tasks.latest_goal(key)
     if not arg or arg == 'cancel':
         return _control(row, arg == 'cancel', task_runner.cancel)
+    if arg == 'resume':
+        if not row or row['status'] != 'paused':
+            return '当前没有可继续的暂停目标；旧版结束的目标不会自动重跑。'
+        if not task_runner.resume_goal(row, model):
+            return '当前目标已超限或执行环境已变化，未重新执行。'
+        return '继续原目标。只核对和推进未完成项；需要确认的写入会现场重新申请。'
     if row and (row['status'] in ('queued', 'running') or tasks.goal_state(row).get('waiting')):
         return '当前会话已有目标。用 `/goal` 查看，或用 `/goal cancel` 停止后再设新目标。'
     if tasks.task_for_session(key) or model_for_session(key) is not None:
@@ -128,7 +134,7 @@ def _control(row, cancel, cancel_task) -> str:
     if not row:
         return '当前会话尚未开启持续模式。\n' + _HELP
     state = tasks.goal_state(row)
-    waiting = row['status'] == 'failed' and state.get('waiting')
+    waiting = row['status'] in ('failed', 'paused') and state.get('waiting')
     if cancel:
         if (row['status'] in ('queued', 'running') or waiting) and cancel_task(row['id']):
             return '已请求取消，保留现有产出。'
@@ -272,13 +278,12 @@ class Evidence:
             self._discard_reads()  # 写入与回读并发时，不保留中途获得的快照。
         if not event.ok:
             return
+        output = event.detail or event.preview
+        if self.lark_target and event.name == goal_lark.TOOL and not _lark_succeeded(output):
+            return  # 工具传输成功不等于实际飞书动作成功。
         if len(self.actions) < 50:
             self.actions.add(action)
-        output = event.detail or event.preview
         if self.lark_target and source:
-            # SDK 显示工具传输成功不等于飞书请求成功；只看外层回执状态。
-            if not _lark_succeeded(output):
-                return
             self.lark_readback_ok = True
         if source and (data := goal_review.receipt(event.name, source, output)):
             self.receipts.append(data)
@@ -324,15 +329,17 @@ def stop_hook(state: dict, evidence: Evidence, cwd: str, can_continue):
 
 
 def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked: bool,
-               reviewed: bool = False) -> tuple[str, str]:
+               reviewed: bool = False, parked: bool = False) -> tuple[str, str]:
     state['used'] += cost
     state['steps'] += 1
-    if blocked:
-        return 'failed', '本段有待处理的审批或提问，持续目标已暂停。请查看任务会话和铃铛。'
     if time.time() >= state['deadline']:
         return 'failed', '持续目标达到时限，未自动续跑。'
     if state['used'] >= state['budget']:
         return 'failed', f"持续目标达到 token 上限（累计 {state['used']:,} / {state['budget']:,}），未自动续跑。"
+    if blocked:
+        if state.get('inline') and state.get('turn_id'):
+            return 'paused', '有待确认的操作，已保留原目标。用 `/goal resume` 接续；旧审批不复用。'
+        return 'failed', '本段有待处理的审批或提问，持续目标已暂停。请查看任务会话和铃铛。'
     if state['criterion'].get('auto'):
         if resolved := state.get('lark_resolved'):
             target = (resolved['base-token'], resolved['table-id'])
@@ -341,10 +348,12 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
                 issue = ('没有向目标表发起记录调用' if target not in evidence.lark_tables_attempted
                          else '没有拿到目标表成功的记录回读')
                 if state['lark_missed'] >= 2:
+                    if parked:
+                        return 'paused', '还有未确认的回填，当前没有新的读回证据。用 `/goal resume` 接续。'
                     return 'failed', f'表格已定位，两段仍未完成回读（本段{issue}）；已停止，未通过验收。'
                 return 'queued', f'表格已定位，本段{issue}；只再安排一段核验。'
             state['lark_missed'] = 0
-        if reviewed:
+        if reviewed and not parked:
             return 'done', 'AI 复核通过（基于工具回读）。'
     elif evidence.verified(cwd):
         return 'done', '独立验收通过：' + describe(state['criterion'])
@@ -352,6 +361,8 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
     state['idle'] = 0 if evidence.actions - seen else state['idle'] + 1
     state['seen'] = sorted(seen | evidence.actions)
     if state['idle'] >= 2:
+        if parked:
+            return 'paused', '可自动推进的部分已停在当前进度。仍有待确认的操作；用 `/goal resume` 接续。'
         return 'failed', '验收未通过：没有新的有效进展，已停止空转。'
     return 'queued', ('继续推进，目标尚未验收。' if state.get('inline')
                       else f"第 {state['steps']} 段已保存；验收未通过，排队继续。")

@@ -541,17 +541,44 @@ def finish_goal_segment(row: dict, goal: dict, status: str, result: str, note: s
     return bool(changed)
 
 
+def paused_inline_goal(key: str) -> dict | None:
+    row = latest_goal(key)
+    return row if row and row['status'] == 'paused' and is_inline_goal(row) else None
+
+
+def recoverable_goal_replies() -> list[dict]:
+    return [_row(row) for row in _conn().execute(
+        f"SELECT * FROM tasks WHERE {_INLINE_GOAL_SQL} AND status IN ('queued','paused')")]
+
+
+def resume_paused_goal(row: dict) -> bool:
+    state = goal_state(row)
+    if not is_inline_goal(row) or row['status'] != 'paused' or time.time() >= state['deadline']:
+        return False
+    state['waiting'] = False
+    state['idle'] = state['lark_missed'] = 0
+    state['resume_generation'] = int(state.get('resume_generation', 0)) + 1
+    state['resumed_at'] = time.time()
+    c = _conn()
+    with c:
+        return bool(c.execute(
+            "UPDATE tasks SET goal_state=?,status='queued',progress_note='准备继续',updated_at=? "
+            "WHERE id=? AND status='paused' AND run_version=?",
+            (json.dumps(state), time.time(), row['id'], row['run_version']),
+        ).rowcount)
+
+
 def cancel_waiting_goal(row: dict) -> bool:
     state = goal_state(row)
-    if row['kind'] != 'goal' or row['status'] != 'failed' or not state.get('waiting'):
+    if row['kind'] != 'goal' or row['status'] not in ('failed', 'paused') or not state.get('waiting'):
         return False
     state['waiting'] = False
     c = _conn()
     with c:
         return bool(c.execute(
             "UPDATE tasks SET goal_state=?, status='cancelled', result_summary='已取消', "
-            "progress_note='已取消', updated_at=? WHERE id=? AND status='failed' AND run_version=?",
-            (json.dumps(state), time.time(), row['id'], row['run_version']),
+            "progress_note='已取消', updated_at=? WHERE id=? AND status=? AND run_version=?",
+            (json.dumps(state), time.time(), row['id'], row['status'], row['run_version']),
         ).rowcount)
 
 

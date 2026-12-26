@@ -291,8 +291,8 @@ async def converse(
     task_id = tasks.task_id_from_session_key(session_key) if not compact else None
     interrupt = allow_interrupt and not sessions.is_queued_instruction(session_key, user_text)
     async with session_lease(session_key), checkout_lease(cwd_override):
-        if tasks.active_inline_goal(session_key):
-            raise task_runner.ForegroundBusy('持续目标正在执行；请在原会话用 /goal 查看或取消。')
+        if tasks.active_inline_goal(session_key) or tasks.paused_inline_goal(session_key):
+            raise task_runner.ForegroundBusy('持续目标仍保留；请在原会话用 /goal 查看、接续或取消。')
         if session_store.is_deleted_web_session(session_key):
             return None
         if resend_of is None:

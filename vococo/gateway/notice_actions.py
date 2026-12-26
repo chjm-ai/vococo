@@ -218,7 +218,10 @@ async def act(notice_id: str, label: str) -> dict:
     if tasks.active_inline_goal(n['session_key']) and not (n['kind'] == 'approval' and label == DENY_LABEL):
         return {'ok': False, 'error': '原会话有正在执行的持续目标，本次未转交旧答复或审批。'}
     if goal_notice and not (n['kind'] == 'approval' and label == DENY_LABEL):
-        return {'ok': False, 'error': '持续目标的现场等待已结束，未发放授权或补答。请回来源会话核对后重新发起。'}
+        paused = tasks.paused_inline_goal(n['session_key'])
+        hint = ('请回来源会话用 /goal resume 接续。' if paused and paused['id'] == goal_notice
+                else '请回来源会话核对后重新发起。')
+        return {'ok': False, 'error': '持续目标的现场等待已结束，未发放授权或补答。' + hint}
 
     if n["kind"] == "approval":
         if label == DENY_LABEL:

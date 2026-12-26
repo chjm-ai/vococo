@@ -76,8 +76,14 @@ def _whole_table(options: dict, result: str) -> bool:
     if not isinstance(obj, dict) or obj.get('ok') is not True:
         return False
     data = obj.get('data')
-    return isinstance(data, dict) and data.get('has_more') is False and any(
-        isinstance(data.get(key), list) for key in ('items', 'records'))
+    if not isinstance(data, dict) or data.get('has_more') is not False:
+        return False
+    if any(isinstance(data.get(key), list) for key in ('items', 'records')):
+        return True
+    from .goal_lark_writes import rows_from_result
+
+    ids = data.get('record_id_list')
+    return isinstance(ids, list) and bool(ids) and len(rows_from_result(obj)) == len(ids)
 
 
 def _prompt(objective: str, scope: str, receipts: list[dict]) -> str:

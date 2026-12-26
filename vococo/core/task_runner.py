@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 from .. import config, providers
 from ..memory import agents, notices, session_store
 from ..tools import danger
-from . import delegation, engine_replay, free_provider, goal_lark, goal_review, goals, research, task_events, tasks, worktree
+from . import delegation, engine_replay, free_provider, goal_lark, goal_lark_writes, goal_review, goals, research, task_events, tasks, worktree
 from .repository_locks import checkout_lease, session_lease
 from .agent import (
     AgentReply,
@@ -626,6 +626,10 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                         fresh=fresh or model_handoff is not None or (row.get("origin") == "cron" and turn_text is None))
     if model_handoff:
         shared.chosen_model = model_handoff.target
+    if inline_goal and (paused_sdk := goal.pop('paused_sdk', None)):
+        shared.resume = paused_sdk
+        goal.pop('paused_base_sdk', None)
+        goal['segment_sdk'] = paused_sdk
     retry_matches = not approval_retry or _retry_matches(approval_retry, shared, previous_turn)
     if approval_retry and not approval_retry.resume:
         # 新 SDK 会话仍用原任务历史交接，但绝不复用旧 transcript 或许可。
@@ -641,6 +645,15 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     draft_text = ""
     draft_start = len(previous_draft)
     final_reply = None
+    single_verified = False
+
+    def waiting_on_goal():
+        if inline_goal:
+            parked = goal_lark_writes.blocked_notices(task_id) if goal.get('lark_base') else set()
+            since = goal.get('resumed_at', 0)
+            if parked or since:
+                return notices.goal_turn_waiting(session_key, turn_id, parked, since)
+        return notices.turn_waiting(session_key, turn_id)
 
     async def _observe(ev) -> None:
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
@@ -653,6 +666,10 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                     return
                 if isinstance(ev, Done):
                     ev.reply.text = ''
+        if inline_goal and isinstance(ev, SessionStarted) and goal.get('segment_sdk') != ev.session_id:
+            goal['segment_sdk'] = ev.session_id
+            if not tasks.bind_goal_reply(row, goal):
+                raise RuntimeError('持续目标状态已变化，未保存执行会话。')
         if not model_handoff or not isinstance(ev, (SessionStarted, ContextUsage, Done)):
             await shared.observe(ev)
         draft_text = shared.draft[draft_start:]
@@ -684,7 +701,7 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
 
     async def _drive() -> None:
         nonlocal result_text, last_progress_ts, error_note, sdk_session_id, used_tokens, tool_calls
-        nonlocal chosen_at_start, reviewed
+        nonlocal chosen_at_start, reviewed, single_verified
         if not retry_matches:
             error_note = "任务的模型或历史已变化，未执行，请重新确认"
             return
@@ -706,6 +723,10 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         def track_usage(tokens):
             nonlocal used_tokens
             used_tokens = max(used_tokens, tokens)
+            if inline_goal and used_tokens > goal.get('segment_used', 0):
+                goal['segment_used'] = used_tokens
+                if not tasks.bind_goal_reply(row, goal):
+                    raise RuntimeError('持续目标状态已变化，未继续消耗额度。')
             if coordinate:
                 dispatching.record_usage(session_key, turn_id, used_tokens, execution_id=execution_id)
                 _, refused = dispatching.limit_budget(session_key, token_budget, row.get("origin", "chat"))
@@ -731,16 +752,19 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                     await _observe(ToolFinished(goal_lark.TOOL, True, '已定位目标表（未读写记录）', probe_id,
                                                 detail=json.dumps(goal['lark_resolved'], ensure_ascii=False)))
                 if resolved := goal.get('lark_resolved'):
+                    if not tasks.bind_goal_reply(row, goal):
+                        raise RuntimeError('目标状态已变化，未使用表格写入权限。')
                     evidence.lark_target = (resolved['base-token'], resolved['table-id'])
                     evidence.lark_profile = goal.get('lark_profile')
                     evidence.lark_field_only = bool(goal.get('lark_field_only'))
                 instruction = goals.instruction(goal, row['prompt'])
-                if goal['steps']:
+                if goal['steps'] or goal.get('resume_generation'):
                     execution['require_resume'] = True  # SDK 会话丢失时不盲目重放外部操作。
                 execution['goal_stop_hook'] = goals.stop_hook(
                     goal, evidence, effective_cwd,
                     lambda: (time.time() < goal['deadline'] and used_tokens < token_budget
-                             and not notices.turn_waiting(session_key, turn_id)),
+                             and not waiting_on_goal()
+                             and not (goal.get('lark_base') and goal_lark_writes.verified_single(task_id, row['prompt']))),
                 )
             else:
                 instruction += '\n\n' + goals.instruction(goal, row['prompt'])
@@ -779,10 +803,15 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             await _observe(ev)
         if inline_goal and evidence.pending and not error_note:
             error_note = '仍有工具回执未确认。已停止，请先核对结果，不自动重做。'
-        if (goal and goal.get('route') and evidence.receipts and not evidence.pending and final_reply
+        single_verified = bool(inline_goal and goal.get('lark_base')
+                               and goal_lark_writes.verified_single(task_id, row['prompt']))
+        if single_verified:
+            evidence.lark_readback_ok = True
+            reviewed = True
+        if (not single_verified and goal and goal.get('route') and evidence.receipts and not evidence.pending and final_reply
                 and not (error_note or budget_exceeded)
                 and (inline_goal or goal_review.review_candidate(result_text))
-                and not notices.turn_waiting(session_key, turn_id)):
+                and not waiting_on_goal()):
             base = used_tokens
             reviewed = await goal_review.review(
                 row['prompt'], goal.get('scope', ''), evidence.receipts, stream=stream_turn, model=model,
@@ -904,14 +933,24 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
     result_text = danger.redact_secrets(result_text)
     stored_text = result_text
     if goal:
-        waiting = status != 'cancelled' and notices.turn_waiting(session_key, turn_id)
+        segment_sdk = goal.pop('segment_sdk', None)
+        goal.pop('segment_used', None)  # 本段实际消耗由下方收尾一次性计入总量。
+        waiting = status != 'cancelled' and waiting_on_goal()
+        parked = (inline_goal and goal.get('lark_base') and not single_verified
+                  and goal_lark_writes.waiting_for_write(task_id))
         if approval_retry and replay and not replay.succeeded and status == 'done':
             status = 'failed'
             error_note = '原审批操作未确认执行，持续目标未自动续跑。'
-        if status != 'cancelled' and (waiting or (status == 'done' and final_reply is not None)):
+        interrupted_write = parked and (status != 'done' or final_reply is None)
+        if status != 'cancelled' and (waiting or interrupted_write or (status == 'done' and final_reply is not None)):
             status, note = goals.checkpoint(goal, evidence, effective_cwd, used_tokens,
-                                            blocked=waiting, reviewed=reviewed)
-            goal['waiting'] = waiting
+                                            blocked=waiting or interrupted_write, reviewed=reviewed, parked=parked)
+            goal['waiting'] = status == 'paused' or (not inline_goal and waiting)
+            if status == 'paused':
+                base_sdk = session_store.get_sdk_session_id(session_key)
+                goal.update(paused_sdk=segment_sdk or base_sdk, paused_base_sdk=base_sdk)
+            if status == 'done' and single_verified:
+                note = '单格回填已通过写前空值、写后回读验收。'
         else:
             status = 'cancelled' if status == 'cancelled' else 'failed'
             goal['steps'] += 1
@@ -931,15 +970,16 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                 shared.draft += tail
                 await shared.send('text', tail)
             stored_text = shared.draft.strip()
-        if inline_goal and status == 'queued':
-            shared.record_usage(final_reply)
+        if inline_goal and status in ('queued', 'paused'):
+            if final_reply is not None:
+                shared.record_usage(final_reply)
             shared.flush_draft()
             session_store.flush_events(session_key, turn_id, timeline.blocks)
         elif turn_id is not None:
             session_store.finish_turn(turn_id, stored_text, events=timeline.blocks, session_key=session_key,
                                       failed=inline_goal and status in ('failed', 'cancelled'))
         ok = tasks.finish_goal_segment(row, goal, status, stored_text, note)
-        if ok and status == 'queued':
+        if ok and status in ('queued', 'paused'):
             if not inline_goal:
                 shared.record_usage(final_reply)
                 final_reply.text = stored_text
@@ -1154,6 +1194,23 @@ def dispatch(
     return task
 
 
+def resume_goal(row: dict, model: str) -> bool:
+    goal = tasks.goal_state(row)
+    key = row['session_key']
+    sdk_session = session_store.get_sdk_session_id(key)
+    if (goal.get('model') != model or goal['used'] >= goal['budget'] or not goal.get('turn_id')
+            or session_store.get_chat_engine(key) != 'sdk' or not (goal.get('paused_sdk') or sdk_session)
+            or ('paused_base_sdk' in goal and goal['paused_base_sdk'] != sdk_session)
+            or not _owner_available(row) or session_store.is_deleted_web_session(key)):
+        return False
+    if goal.get('route') and goal['route'] != sdk_route_fingerprint(model):
+        return False
+    if not tasks.resume_paused_goal(row):
+        return False
+    _maybe_start_next()
+    return True
+
+
 async def append(task_id: str, instruction: str, *, fresh: bool = False) -> dict:
     """给一个已有后台任务追加一轮指令——原地续在同一个 task_id 上,自始至终只有
     一条任务/一条 SDK 会话/一个 worktree,不再派生新任务:
@@ -1214,6 +1271,8 @@ def cancel(task_id: str) -> bool:
                         and dispatching.cancel_session(row['session_key']))
     if tasks.cancel_waiting_goal(row):
         _notify_activity(task_id)
+        if row['status'] == 'paused':
+            asyncio.create_task(task_events.emit_terminal(task_id))
         return True
     if row["status"] == "queued":
         # 排队中取消不会走 _run 的终态收尾(没有 on_task_terminal),
@@ -1254,6 +1313,26 @@ async def cancel_and_wait(task_id: str, timeout: float = 10.0) -> None:
     t = _running.get(task_id)
     if t is not None:
         await asyncio.wait({t}, timeout=timeout)
+
+
+def pause_interrupted_goal_writes() -> None:
+    """只保留已记账的写入现场；服务启动不重放，必须由原会话明确续接。"""
+    for row in tasks.list_running():
+        if not tasks.is_inline_goal(row) or row['id'] in _running:
+            continue
+        state = tasks.goal_state(row)
+        if (not state.get('lark_resolved') or not state.get('turn_id')
+                or not goal_lark_writes.journal(row['id'])):
+            continue
+        state['used'] += state.pop('segment_used', 0)
+        base_sdk = session_store.get_sdk_session_id(row['session_key'])
+        sdk_session = state.pop('segment_sdk', None) or state.get('paused_sdk') or base_sdk
+        if not sdk_session or time.time() >= state['deadline'] or state['used'] >= state['budget']:
+            tasks.bind_goal_reply(row, state)
+            continue
+        state.update(waiting=True, paused_sdk=sdk_session, paused_base_sdk=base_sdk)
+        tasks.finish_goal_segment(row, state, 'paused', row.get('result_full') or '',
+                                  '服务重启，待核对飞书回执。用 `/goal resume` 接续。')
 
 
 async def heal_after_restart() -> None:
