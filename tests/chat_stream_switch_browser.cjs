@@ -80,13 +80,34 @@ async function cachedHistoryScenario(){
     const frame=()=>new Promise(requestAnimationFrame);
     const paint=async()=>{await frame(); await frame();};
     const messages=$('#messages'), distance=()=>messages.scrollHeight-messages.clientHeight-messages.scrollTop;
+    const settledAtBottom=async()=>{
+      const until=performance.now()+1000;
+      do{ await paint(); }while(distance()>1 && followMessageBottom && performance.now()<until);
+      return distance()<=1;
+    };
     const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+    await openConv(draft);
+    renderTurns([tallOld],draft);
+    await paint();
+    const beforeSwitch=messages.scrollTop;
+    check(beforeSwitch>100,'旧会话应已停在长历史底部');
+    histCacheSet(conv,[]);
+    const coldOpen=openConv(conv);
+    // 在最新历史返回前让浏览器布局空消息区，产生一个尚未派发的 scroll 事件。
+    check(messages.scrollTop<beforeSwitch,'清空旧会话后浏览器应收回滚动位置');
+    (await nextRequest())([tallOld,tallLatest]);
+    await coldOpen;
+    check(await settledAtBottom(),'切会话时旧内容触发的 scroll 事件不能取消初次定位');
+
     for(const mode of ['append','reading','unchanged']){
       histCacheSet(conv,[tallOld]);
       const opened=openConv(conv), respond=await nextRequest();
-      await paint();
-      check(distance()<=1,'先定位到缓存末尾');
-      if(mode==='reading'){ messages.scrollTop=300; await paint(); }
+      check(await settledAtBottom(),'先定位到缓存末尾');
+      if(mode==='reading'){
+        await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+        messages.scrollTop=300;
+        await paint();
+      }
       const previous=messages.scrollTop;
       respond(mode==='unchanged'?[tallOld]:[tallOld,tallLatest]);
       await opened;
@@ -94,13 +115,17 @@ async function cachedHistoryScenario(){
       await frame();
       if(mode==='append' && !reduced){
         check(messageScrollFrame && distance()>1,'补齐消息后应有可见的滚动过程');
+        messages.dispatchEvent(new Event('touchstart'));
+        messages.dispatchEvent(new WheelEvent('wheel',{deltaY:40}));
+        messages.dispatchEvent(new WheelEvent('wheel',{deltaX:40,deltaY:-1}));
+        check(messageScrollFrame,'轻触、向下或横向滚动不应取消滚底');
         const until=performance.now()+2000;
         while(messageScrollFrame && performance.now()<until) await frame();
       }else{
         check(!messageScrollFrame,'阅读旧消息、无新增或减少动效时不应播放动画');
       }
       if(mode==='reading') check(Math.abs(messages.scrollTop-previous)<=1,'阅读位置不应被拉回底部');
-      else check(distance()<=1,'跟随模式应落在最新消息底部');
+      else check(await settledAtBottom(),'跟随模式应落在最新消息底部');
     }
     if(!reduced){
       messages.scrollTop-=20;

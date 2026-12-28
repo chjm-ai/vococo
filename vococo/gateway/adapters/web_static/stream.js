@@ -374,7 +374,7 @@ async function loadAuthedImg(im, url, thumb){
   if(o) im.src=o;
 }
 let scrollPending=0, scrollForce=false, scrollSmooth=false, messageScrollFrame=0;
-let followMessageBottom=true, lastMessageScrollTop=0;
+let followMessageBottom=true, lastMessageScrollTop=0, positioningOpenedMessages=false;
 function stopMessageScroll(){
   if(messageScrollFrame) cancelAnimationFrame(messageScrollFrame);
   messageScrollFrame=0;
@@ -384,12 +384,18 @@ function stopMessageScroll(){
 function resetMessageScroll(){
   stopMessageScroll();
   followMessageBottom=true;
-  lastMessageScrollTop=$("#messages").scrollTop;
+  positioningOpenedMessages=true;
   messageLayoutObserver.observe($("#wrap"));
   messageLayoutObserver.observe($("#messages"));
 }
 function trackMessageScroll(){
-  const m=$("#messages"), maxTop=m.scrollHeight-m.clientHeight;
+  const m=$("#messages");
+  // 清空旧会话产生的 scroll 可能等到新历史渲染后才派发，不能取消首次滚底。
+  if(positioningOpenedMessages){
+    lastMessageScrollTop=m.scrollTop;
+    return false;
+  }
+  const maxTop=m.scrollHeight-m.clientHeight;
   const dist=maxTop-m.scrollTop;
   const movedUp=m.scrollTop<lastMessageScrollTop;
   // 键盘收起后，视口变高可能把阅读位置挤到新底部，不代表用户回到了最新消息。
@@ -431,6 +437,10 @@ function scrollDown(force, smooth=false){
   scrollPending=requestAnimationFrame(()=>{
     const force=scrollForce, smooth=scrollSmooth;
     scrollPending=0; scrollForce=false; scrollSmooth=false;
+    if(positioningOpenedMessages){
+      positioningOpenedMessages=false;
+      lastMessageScrollTop=m.scrollTop;
+    }
     if(_chatAnchor?.conv===S.conv || (smooth && !followMessageBottom)) return;
     if(force) followMessageBottom=true;
     if(followMessageBottom){
@@ -441,11 +451,11 @@ function scrollDown(force, smooth=false){
     updateScrollBtn();
   });
 }
-for(const event of ["wheel","touchstart"]){
-  $("#messages").addEventListener(event,()=>{
-    if(messageScrollFrame || scrollSmooth){ stopMessageScroll(); followMessageBottom=false; }
-  },{passive:true});
-}
+// 触屏等实际向上滚动再停；轻触、横向或向下滚不代表要翻看旧消息。
+$("#messages").addEventListener("wheel",e=>{
+  if(e.ctrlKey || e.shiftKey || e.deltaY>=-Math.abs(e.deltaX)) return;
+  if(messageScrollFrame || scrollSmooth){ stopMessageScroll(); followMessageBottom=false; }
+},{passive:true});
 function updateScrollBtn(){
   const btn=$("#scrollDownBtn"); if(!btn) return;
   const m=$("#messages");
