@@ -6,7 +6,10 @@ from contextvars import ContextVar
 
 import pytest
 
-from vococo.core import goal_lark_writes, goal_review, tasks
+from vococo.core import goal_lark, goal_lark_writes, goal_review, goals, tasks
+from vococo.core.agent import ToolInput
+from vococo.core.lark_errors import error_info
+from vococo.core.turn_types import ToolFinished
 from vococo.memory import session_store
 from vococo.tools import lark_documents
 
@@ -31,9 +34,9 @@ def update(rid, value='已核素材'):
         **TARGET, 'json': {'update_records': {rid: {'图片原址': value}}}}}
 
 
-def _goal(objective, key=KEY):
+def _goal(objective, key=KEY, **state):
     row = tasks.create('目标', objective, origin='chat', kind='goal', source_session_key=key,
-                       goal={'inline': True, 'lark_resolved': TARGET, 'deadline': time.time() + 60})
+                       goal={'inline': True, 'lark_resolved': TARGET, 'deadline': time.time() + 60} | state)
     assert tasks.set_status(row['id'], 'running')
     session_store.start_turn(key, '', source_access={'inline_goal_id': row['id'], 'inline_goal_run': 1})
     return row['id']
@@ -82,6 +85,69 @@ def connector(isolated, monkeypatch):
     yield table, writes, prompts, scenario
     if tasks._DB:
         tasks._DB.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('wording,locked,code', [
+    ('把所有产品的图片和字段都补齐完整', False, 'goal_scope_missing'),
+    ('按刚才核实的资料把它办完', False, 'goal_scope_missing'),
+    ('按刚才核实的资料把它办完', True, 'goal_write_intent_unconfirmed'),
+    ('只核对飞书表，不要改动', False, 'goal_read_only'),
+    ('核对飞书表的字段和选项', False, 'goal_read_only'),
+    ('补齐产品图源，只在本地处理', True, 'goal_read_only'),
+])
+async def test_flybook_scope_receipt_pauses_without_submitting(connector, wording, locked, code):
+    _goal(wording, lark_resolved=TARGET if locked else None, lark_profile='test',
+          lark_field_only=goal_lark.field_only(wording))
+    _, writes, prompts, _ = connector
+    args = update('recA')
+    reply = await lark_documents.execute(args)
+    text = reply['content'][0]['text']
+    assert reply['isError'] and error_info(text)['code'] == code
+    assert writes == prompts == []
+    _, state = goals.parse(wording)
+    state.update(inline=True, turn_id=1)
+    evidence = goals.Evidence(state['criterion'])
+    evidence.observe(ToolInput(goal_lark.TOOL, 'attempt', args))
+    evidence.observe(ToolFinished(goal_lark.TOOL, False, text, 'attempt'))
+    status, _ = goals.checkpoint(state, evidence, '', 0, blocked=False, reviewed=True)
+    assert (status == 'paused') == (code != 'goal_read_only')
+    if code == 'goal_read_only':
+        doc = await lark_documents.execute({'operation': 'update', 'doc': 'docFixture', 'content': '不要提交'})
+        assert error_info(doc['content'][0]['text'])['code'] == code
+        assert writes == prompts == []
+
+
+@pytest.mark.anyio
+async def test_scope_proof_uses_selected_identity_with_custom_acceptance(connector):
+    _goal('按刚才核实的资料把它办完', lark_resolved=None)
+    read = {'operation': 'table', 'table_command': 'base.record-get',
+            'table_options': {**TARGET, 'record-id': 'recA'}}
+    state = goals.parse('把缺失数据处理好')[1]
+    state.update(inline=True, turn_id=1, criterion={'auto': False})
+    evidence = goals.Evidence(state['criterion'])
+    for tool_id, args in [('read', read), ('write', update('recA'))]:
+        result = await lark_documents.execute(args)  # 两个调用都省略 profile，宿主选中同一账号。
+        text = result['content'][0]['text']
+        evidence.observe(ToolInput(goal_lark.TOOL, tool_id, args))
+        evidence.observe(ToolFinished(goal_lark.TOOL, not result['isError'], text, tool_id))
+    assert goals.checkpoint(state, evidence, '', 0, blocked=False)[0] == 'paused'
+    seen = state['lark_scope_receipts']
+    assert len(seen) == 2 and seen[0]['binding'] == seen[1]['binding'] and seen[1]['profile'] == 'test'
+    assert not seen[0]['rejected'] and seen[1]['rejected']
+
+
+@pytest.mark.anyio
+async def test_scope_compares_selected_profile_not_omitted_argument(connector):
+    _goal('补齐产品图源', lark_profile='test')
+    _, writes, _, _ = connector
+    wrong = update('recA')
+    wrong['table_options']['table-id'] = 'tblDifferent'
+    denied = await lark_documents.execute(wrong)
+    assert error_info(denied['content'][0]['text'])['code'] == 'goal_scope_mismatch'
+    assert not (await lark_documents.execute(update('recA')))['isError']
+    assert not (await lark_documents.execute({**update('recB'), 'profile': 'test'}))['isError']
+    assert writes == ['recA', 'recB']
 
 
 @pytest.mark.anyio

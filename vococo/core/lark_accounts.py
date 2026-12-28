@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+from .lark_errors import LarkError
+
 _PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _IDENTITY = re.compile(r"[a-f0-9]{64}")
 
@@ -43,6 +45,11 @@ def stored_profiles(meta: dict) -> list[dict] | None:
         return _normalize(meta["lark_profiles"], stored=True)
     except ValueError:
         return []
+
+
+def scope_binding(account: dict) -> str:
+    """只在范围回执中传身份摘要，不传登录资料。"""
+    return hashlib.sha256(('scope:' + account['identity']).encode()).hexdigest()
 
 
 def public_profiles(rows: list[dict] | None) -> list[dict] | None:
@@ -148,17 +155,17 @@ def select(rows: list[dict] | None, profile: str | None, *, write: bool) -> dict
     if rows is None and profile is None:
         return None
     if not rows:
-        raise ValueError("当前 Agent 没有绑定飞书账号，不能调用；请在 Agent 设置中绑定。")
+        raise LarkError("account_not_bound", "当前 Agent 没有绑定飞书账号，不能调用；请在 Agent 设置中绑定。")
     if profile is None:
         if len(rows) > 1:
             names = "、".join(row["profile"] for row in rows)
-            raise ValueError(f"当前 Agent 绑定了多个飞书账号：{names}。无法唯一确定时请问用户，再显式传入 profile。")
+            raise LarkError("account_ambiguous", f"当前 Agent 绑定了多个飞书账号：{names}。请明确选择账号。")
         profile = rows[0]["profile"]
     account = next((row for row in rows if row["profile"] == profile), None)
     if not account:
-        raise ValueError("该飞书账号未绑定到当前 Agent；不能换用其他账号。")
+        raise LarkError("account_not_bound", "该飞书账号未绑定到当前 Agent；不能换用其他账号。")
     if write and account["access"] != "write":
-        raise ValueError("当前飞书账号对这个 Agent 是只读，不能写入。")
+        raise LarkError("account_read_only", "当前飞书账号对这个 Agent 是只读，不能写入。")
     return account
 
 

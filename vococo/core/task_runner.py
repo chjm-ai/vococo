@@ -945,7 +945,9 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
             status = 'failed'
             error_note = '原审批操作未确认执行，持续目标未自动续跑。'
         interrupted_write = parked and (status != 'done' or final_reply is None)
-        if status != 'cancelled' and (waiting or interrupted_write or (status == 'done' and final_reply is not None)):
+        scope_pending = inline_goal and evidence.lark_scope_pending
+        if status != 'cancelled' and (scope_pending or waiting or interrupted_write
+                                       or (status == 'done' and final_reply is not None)):
             status, note = goals.checkpoint(goal, evidence, effective_cwd, used_tokens,
                                             blocked=waiting or interrupted_write, reviewed=reviewed, parked=parked)
             goal['waiting'] = status == 'paused' or (not inline_goal and waiting)

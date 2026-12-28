@@ -134,19 +134,32 @@ def _confirmed_table(key: str, turns: list[tuple[str, list[dict]]], profile: str
     return None
 
 
+def local_only(objective: str) -> bool:
+    return bool(_SKIP.search(objective))
+
+
+def document_goal(objective: str) -> bool:
+    return bool(re.search(r'飞书(?:云)?文档|云文档', objective)
+                or any('/docx/' in link for link in _URL.findall(objective)))
+
+
 def needs_target(objective: str, scope: str) -> bool:
-    if _SKIP.search(objective):
+    if local_only(objective):
         return False
+    links = _URL.findall(objective)
+    if any(_target(link) for link in links):
+        return True
+    if document_goal(objective):
+        return False  # 文档内的表不等于多维表格，不引用历史 Base 写入范围。
     product_fields = '产品' in objective and '字段' in objective
-    return bool(any(_target(link) for link in _URL.findall(objective))
-                or ('表' in objective and mentions_lark(objective))
+    return bool(('表' in objective and mentions_lark(objective))
                 or (_FOLLOWUP.search(objective) and '图片' in objective and ('资料' in objective or product_fields)
                     and '本地' not in objective and mentions_lark(scope)))
 
 
 def field_only(objective: str) -> bool:
     return bool(re.search(r'字段|选项', objective) and re.search(r'只读|列出|查看|核对', objective)
-                and not re.search(r'回填|补齐|补充|写入|更新|修改|删除|上传', objective))
+                and not re.search(r'回填|补齐|补充|写入|写回|更新|修改|删除|上传|追加|插入|替换|编辑', objective))
 
 
 def find_target(key: str, objective: str, scope: str) -> tuple[str, str | None] | None:
@@ -170,6 +183,11 @@ def find_target(key: str, objective: str, scope: str) -> tuple[str, str | None] 
     return url, next(iter(profiles)) if len(profiles) == 1 else None
 
 
+def tool_denied(patterns) -> bool:
+    return any(pattern == 'mcp__vococo' or fnmatchcase(TOOL, pattern) or fnmatchcase('lark_document', pattern)
+               for pattern in patterns)
+
+
 def _can_probe(key: str, url: str, profile: str | None) -> bool:
     from ..gateway import settings_store
     from ..memory import agents, session_store
@@ -180,8 +198,7 @@ def _can_probe(key: str, url: str, profile: str | None) -> bool:
     denied = (*(agents.runtime_for_session(key).get('disallowed_tools') or ()), *(access.get('denied') or ()))
     if (danger.current_session_key() != key or not _target(url) or not settings_store.vococo_enabled()
             or not access.get('inline_goal_id') or access.get('remote_brain') or access.get('cross_session_delivery')
-            or any(pattern == 'mcp__vococo' or fnmatchcase(TOOL, pattern) or fnmatchcase('lark_document', pattern)
-                   for pattern in denied)):
+            or tool_denied(denied)):
         return False
     task = tasks.get(access['inline_goal_id'])
     if (not task or not tasks.is_inline_goal(task) or task['session_key'] != key or task['status'] != 'running'

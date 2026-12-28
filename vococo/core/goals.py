@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 from . import goal_lark, goal_review, tasks
 from .agent import ToolInput
+from .lark_errors import SCOPE_CONFIRMATION, error_info, scope_receipt
 from .turn_types import ToolFinished
 
 DEFAULT_MINUTES = 720
@@ -134,16 +135,17 @@ def command(arg: str, key: str, model: str, chat_id, *, offer_scope=None) -> str
     try:
         objective, state = parse(arg)
         state.update(model=model, inline=True)
+        if goal_lark.field_only(objective):
+            state['lark_field_only'] = True
         if state['criterion'].get('auto'):
             from .agent import sdk_route_fingerprint
 
             state['scope'] = _scope(key)
             state['route'] = sdk_route_fingerprint(model)
-            if target := goal_lark.find_target(key, objective, state['scope']):
-                state['lark_base'], state['lark_profile'] = target
-                state['lark_field_only'] = goal_lark.field_only(objective)
-            elif goal_lark.needs_target(objective, state['scope']):
-                return '未能唯一确定飞书表格。请在 /goal 附上含 table= 的原表链接；没有发起飞书调用。'
+        if target := goal_lark.find_target(key, objective, state.get('scope', '')):
+            state['lark_base'], state['lark_profile'] = target
+        elif goal_lark.needs_target(objective, state.get('scope', '')):
+            state['lark_table_expected'] = True
         task_runner.dispatch(f'目标：{objective.splitlines()[0]}'[:36], objective, model=model,
                              origin='chat', dispatch_platform='web', dispatch_chat_id=chat_id,
                              context_session_key=key, goal=state)
@@ -248,7 +250,7 @@ class Evidence:
 
     def __init__(self, criterion: dict):
         self.criterion = criterion
-        self.pending: dict[str, tuple[str, str | None]] = {}
+        self.pending: dict[str, tuple[str, str | None, bool]] = {}
         self.actions: set[str] = set()
         self.receipts: list[dict] = []
         self.lark_tables_attempted: set[tuple[str, str]] = set()
@@ -256,6 +258,8 @@ class Evidence:
         self.lark_profile: str | None = None
         self.lark_field_only = False
         self.lark_readback_ok = False
+        self.lark_scope_pending = False
+        self.lark_scope_receipts: list[dict] = []
 
     def observe(self, event) -> None:
         if not isinstance(event, (ToolInput, ToolFinished)) or event.parent_id is not None:
@@ -275,10 +279,12 @@ class Evidence:
         ):
             self.lark_tables_attempted.add(table)
         read = bool(self.criterion.get('auto') and _readback(event))
+        implicit_profile = False
         if self.lark_target:
             reads = ('base.field-list',) if self.lark_field_only else ('base.record-list', 'base.record-get')
-            matched_profile = self.lark_profile is None or args.get('profile') == self.lark_profile
-            read = read and table == self.lark_target and command in reads and matched_profile
+            read = (read and table == self.lark_target and command in reads
+                    and (self.lark_profile is None or args.get('profile') in (None, self.lark_profile)))
+            implicit_profile = bool(read and self.lark_profile and args.get('profile') is None)
         action = event.name in ('Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit') or (
             self.criterion.get('auto') and event.name.startswith('mcp__'))
         if action and not read:
@@ -287,22 +293,34 @@ class Evidence:
             raw = json.dumps([event.name, event.tool_input], sort_keys=True, ensure_ascii=False)
             lark = event.name == 'mcp__vococo__lark_document'
             self.pending[event.tool_id] = (hashlib.sha256(raw.encode()).hexdigest(),
-                                           goal_review.safe_excerpt(raw, 1200, lark=lark) if read else None)
+                                           goal_review.safe_excerpt(raw, 1200, lark=lark) if read else None,
+                                           implicit_profile)
 
     def _discard_reads(self) -> None:
         self.receipts.clear()
         self.pending = {key: value for key, value in self.pending.items() if value[1] is None}
 
     def _finish(self, event: ToolFinished) -> None:
+        output = event.detail or event.preview
+        proof = scope_receipt(output) if event.name == goal_lark.TOOL else None
+        if proof:
+            rejected = not event.ok and error_info(output).get('code') in SCOPE_CONFIRMATION
+            if rejected or event.ok:
+                entry = {**proof, 'rejected': rejected}
+                # 每种范围只留一条证据；超出容量则拒绝推断，不能悄悄丢掉冲突。
+                if len(self.lark_scope_receipts) <= 24 and entry not in self.lark_scope_receipts:
+                    self.lark_scope_receipts.append(entry)
+                self.lark_scope_pending |= rejected
         pending = self.pending.pop(event.tool_id, None)
         if not pending:
             return
-        action, source = pending
+        action, source, implicit_profile = pending
+        if implicit_profile and (not proof or proof.get('profile') != self.lark_profile):
+            return  # 省略账号时，只用宿主回执证明实际使用了锁定账号。
         if source is None:
             self._discard_reads()  # 写入与回读并发时，不保留中途获得的快照。
         if not event.ok:
             return
-        output = event.detail or event.preview
         if self.lark_target and event.name == goal_lark.TOOL and not _lark_succeeded(output):
             return  # 工具传输成功不等于实际飞书动作成功。
         if len(self.actions) < 50:
@@ -331,6 +349,12 @@ def stop_hook(state: dict, evidence: Evidence, cwd: str, can_continue):
         nonlocal blocked
         if blocked >= 3 or not can_continue() or evidence.pending:
             return {}
+        if evidence.lark_scope_pending:
+            if blocked:
+                return {}
+            blocked += 1
+            return {'decision': 'block', 'reason': '绑定账号可写，缺少的是目标范围确认。不要再次写入。'
+                                                   '若尚未定位并读回原表，只做这两项只读核对，然后结束本段。'}
         if resolved := state.get('lark_resolved'):
             target = (resolved['base-token'], resolved['table-id'])
             if target not in evidence.lark_tables_attempted:
@@ -360,6 +384,18 @@ def checkpoint(state: dict, evidence: Evidence, cwd: str, cost: int, *, blocked:
         return 'failed', '持续目标达到时限，未自动续跑。'
     if state['used'] >= state['budget']:
         return 'failed', f"持续目标达到 token 上限（累计 {state['used']:,} / {state['budget']:,}），未自动续跑。"
+    if state.get('inline') and not state.get('lark_base'):
+        # 定位可能比拟写早一段；仅复用宿主已核实的链接及登录摘要，不复用旧读写结果。
+        links = state.get('lark_scope_links') or []
+        for receipt in evidence.lark_scope_receipts:
+            if receipt.get('url') and receipt not in links and len(links) <= 24:
+                links.append(receipt)
+        if links:
+            state['lark_scope_links'] = links
+    if evidence.lark_scope_pending and state.get('inline') and state.get('turn_id'):
+        state['lark_scope_pending'] = True
+        state['lark_scope_receipts'] = evidence.lark_scope_receipts
+        return 'paused', '飞书账号可写；本次未提交写入，缺的是目标范围或操作确认。回复「继续」核对原表范围。'
     if blocked:
         if state.get('inline') and state.get('turn_id'):
             return 'paused', '有待确认的操作，已保留原目标。回复「继续」即可接续；旧审批不复用。'

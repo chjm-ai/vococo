@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from vococo import config
@@ -15,27 +17,55 @@ UPLOAD = 'base.record-upload-attachment'
 DENIAL = '未在持续目标已确认的表格和账号范围内，未写入飞书。'
 
 
+@pytest.fixture(autouse=True)
+def isolated_tasks(isolated, monkeypatch):
+    monkeypatch.setattr(tasks, '_DB', None)
+    yield
+    if tasks._DB:
+        tasks._DB.close()
+
+
 def tool(command, *, profile='yxx', detail='{"ok":true,"data":{}}', options=None):
     return {'type': 'tool', 'name': 'mcp__vococo__lark_document', 'ok': True, 'detail': detail,
             'input': {'operation': 'table', 'profile': profile, 'table_command': command,
                       'table_options': options if options is not None else TARGET}}
 
 
-def paused(*, history=True, history_profile='yxx', mixed=False):
+def paused(*, history=True, history_profile='yxx', mixed=False, structured=False, locked=False,
+           wrong_resolution=False):
     if history:
         manual = session_store.start_turn(KEY, '把图上传到飞书')
         session_store.finish_turn(manual, '已上传', session_key=KEY, events=[tool(UPLOAD, profile=history_profile)])
     _, state = goals.parse('补齐')
     state.update(inline=True, model=config.MODEL, paused_sdk='prior-sdk', steps=1, used=123)
+    if structured:
+        state.update(lark_scope_pending=True, steps=2)
+    if locked:
+        state.update(lark_base=URL, lark_profile='yxx', lark_resolved=TARGET)
     task = tasks.create('图片', '补齐', origin='chat', dispatch_platform='web', kind='goal', goal=state,
                         source_session_key=KEY, source_access={'session': KEY, 'mode': 'standard'})
     assert tasks.set_status(task['id'], 'running')
     running = tasks.get(task['id'])
     tid = session_store.start_turn(KEY, '', source_access={'session': KEY, 'inline_goal_id': task['id'],
-                                                         'inline_goal_run': running['run_version']})
-    events = [tool('base.url-resolve', options={'url': URL}), tool('base.record-list'), tool(UPLOAD, detail=DENIAL)]
-    if mixed:
-        events.append(tool('base.record-list', options={**TARGET, 'table-id': 'tblB'}))
+                                                         'inline_goal_run': running['run_version'],
+                                                         'denied': ['Bash'] if structured else []})
+    resolution = json.dumps({'ok': True, 'data': {'base_token': TARGET['base-token'],
+                                                  'table_id': 'tblWrong' if wrong_resolution else TARGET['table-id']}})
+    if structured:
+        proof = {'base': TARGET['base-token'], 'table': TARGET['table-id'], 'profile': 'yxx',
+                 'binding': lark_accounts.scope_binding({'identity': 'fixture'}), 'rejected': False}
+        state['lark_scope_receipts'] = [{**proof, 'command': 'base.record-list'},
+                                        {**proof, 'command': UPLOAD, 'rejected': True}]
+        if not wrong_resolution:
+            state['lark_scope_links'] = [{**proof, 'command': 'base.url-resolve', 'url': URL}]
+        if mixed:
+            state['lark_scope_receipts'].append({**proof, 'command': 'base.record-list', 'table': 'tblB'})
+        events = []  # 新路径不能依赖容量受限的展示时间线。
+    else:
+        events = [tool('base.url-resolve', options={'url': URL}, detail=resolution), tool('base.record-list'),
+                  tool(UPLOAD, detail=DENIAL)]
+        if mixed:
+            events.append(tool('base.record-list', options={**TARGET, 'table-id': 'tblB'}))
     session_store.finish_turn(tid, '已保存已做的图片', session_key=KEY, events=events)
     state['turn_id'] = tid
     state['waiting'] = True
@@ -44,8 +74,9 @@ def paused(*, history=True, history_profile='yxx', mixed=False):
 
 
 @pytest.mark.anyio
-async def test_human_continue_restores_same_goal_without_running_tools(isolated, monkeypatch):
-    row = paused()
+@pytest.mark.parametrize('mode', ['legacy', 'discovered', 'locked'])
+async def test_human_continue_restores_same_goal_without_running_tools(isolated, monkeypatch, mode):
+    row = paused(history=mode == 'legacy', structured=mode != 'legacy', locked=mode == 'locked')
     monkeypatch.setattr(lark_accounts, 'for_session', lambda key: [
         {'profile': 'yxx', 'access': 'write', 'identity': 'fixture'}] if key == KEY else [])
     queued, cards = [], []
@@ -72,7 +103,8 @@ async def test_human_continue_restores_same_goal_without_running_tools(isolated,
     assert current['status'] == 'queued' and queued == [row['id']]
     assert (state['lark_base'], state['lark_profile'], state['lark_resume_commands']) == (URL, 'yxx', [UPLOAD])
     assert state['used'] == 123 and state['turn_id'] == tasks.goal_state(row)['turn_id']
-    assert state['resume_generation'] == 1 and 'lark_resolved' not in state
+    assert state['resume_generation'] == 1 and 'lark_scope_pending' not in state
+    assert state.get('lark_resolved') == (TARGET if mode == 'locked' else None)
     assert '仍在执行' in await runner._handle(adapter, manual)
     assert queued == [row['id']]
 
@@ -104,6 +136,18 @@ def test_missing_or_conflicting_proof_leaves_original_goal_paused(isolated, monk
     assert tasks.get(row['id'])['status'] == 'paused'
 
 
+@pytest.mark.parametrize('case', ['wrong-resolution', 'two-tables', 'readonly', 'rebound-before-offer'])
+def test_structured_scope_needs_unique_verified_target_and_write_account(isolated, monkeypatch, case):
+    row = paused(history=False, structured=True, mixed=case == 'two-tables', wrong_resolution=case == 'wrong-resolution')
+    identity = 'different-login' if case == 'rebound-before-offer' else 'fixture'
+    monkeypatch.setattr(lark_accounts, 'for_session', lambda _: [
+        {'profile': 'yxx', 'access': 'read' if case == 'readonly' else 'write', 'identity': identity}])
+    with pytest.raises(ValueError):
+        goal_lark_resume.recover(row, tasks.goal_state(row))
+    assert not tasks.resume_paused_goal(row)
+    assert tasks.get(row['id'])['status'] == 'paused'
+
+
 @pytest.mark.anyio
 async def test_recovered_scope_does_not_allow_other_write_login_or_duplicate(isolated, monkeypatch):
     row = paused()
@@ -120,7 +164,7 @@ async def test_recovered_scope_does_not_allow_other_write_login_or_duplicate(iso
                                                     'inline_goal_run': running['run_version']})
     args = {'operation': 'table', 'table_command': UPLOAD, 'profile': 'yxx',
             'table_options': {**TARGET, 'record-id': 'recA', 'field-id': 'fldA'}}
-    guard = goal_lark_writes.for_write(KEY, args, b'image', account={'identity': 'original'})
+    guard = goal_lark_writes.for_write(KEY, args, b'image', account={'identity': 'original', 'profile': 'yxx'})
     assert guard and guard.empty_attachment_only
 
     async def occupied(record_id):
@@ -135,4 +179,4 @@ async def test_recovered_scope_does_not_allow_other_write_login_or_duplicate(iso
         goal_lark_writes.for_write(KEY, args, b'image', account={'identity': 'other'})
     with pytest.raises(ValueError, match='超出续办'):
         goal_lark_writes.for_write(KEY, {**args, 'table_command': 'base.record-batch-update'}, None,
-                                   account={'identity': 'original'})
+                                   account={'identity': 'original', 'profile': 'yxx'})

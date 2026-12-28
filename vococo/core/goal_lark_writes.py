@@ -9,6 +9,8 @@ import weakref
 from dataclasses import dataclass, field
 
 from . import tasks
+from .goal_lark import local_only
+from .lark_errors import LarkError
 
 _LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
@@ -165,7 +167,7 @@ class Guard:
                     raise ValueError('不是目标指定的单格字段，未写入飞书。')
             if any(field not in row or ((not self.image_digest or self.empty_attachment_only)
                                          and not _empty(row[field])) for field in fields):
-                raise ValueError('字段无法核验或现值非空；持续回填不会覆盖。')
+                raise LarkError('goal_data_protection', '字段无法核验或现值非空；持续回填不会覆盖。')
             if self.image_digest:
                 self.before_attachments.update(_attachment_tokens(row[next(iter(fields))]))
 
@@ -266,9 +268,16 @@ def _active_task(key: str, expected: str | None = None) -> dict | None:
 
 
 def reject_document_write(key: str) -> None:
-    task = _active_task(key)
-    if task and tasks.goal_state(task).get('lark_resume_commands'):
-        raise ValueError('当前续办只允许核实的表格操作，不能写入其他飞书文档。')
+    if task := _active_task(key):
+        state = tasks.goal_state(task)
+        if _goal_read_only(task, state):
+            raise LarkError('goal_read_only', '当前目标只读或仅限本地处理，未写入飞书。')
+        if state.get('lark_base') or state.get('lark_resolved') or state.get('lark_table_expected'):
+            raise LarkError('goal_scope_mismatch', '当前持续目标只允许核实的表格操作，不能写入其他飞书文档。')
+
+
+def _goal_read_only(task: dict, state: dict) -> bool:
+    return bool(state.get('lark_field_only') or read_only(task['prompt']) or local_only(task['prompt']))
 
 
 def for_write(key: str, args: dict, image: bytes | None, *, account: dict | None = None) -> Guard | None:
@@ -278,17 +287,12 @@ def for_write(key: str, args: dict, image: bytes | None, *, account: dict | None
     target = state.get('lark_resolved') or {}
     opt = args.get('table_options') or {}
     base, table = opt.get('base-token'), opt.get('table-id')
-    if not (base and table and base == target.get('base-token') and table == target.get('table-id')
-            and (not state.get('lark_profile') or args.get('profile') == state['lark_profile'])):
-        raise ValueError('未在持续目标已确认的表格和账号范围内，未写入飞书。')
-    if state.get('lark_field_only') or read_only(task['prompt']):
-        raise ValueError('当前目标是只读核对，未写入飞书。')
-    if not re.search(r'补|填写|填入|写入|更新|上传|追加', task['prompt']):
-        raise ValueError('原目标没有明确要求回填或上传，未写入飞书。')
+    if _goal_read_only(task, state):
+        raise LarkError('goal_read_only', '当前目标只读或仅限本地处理，未写入飞书。')
     command = args.get('table_command')
-    if resumed := state.get('lark_resume_commands'):
-        if command not in resumed or (account or {}).get('identity') != state.get('lark_resume_identity'):
-            raise ValueError('当前账号或操作超出续办时核实的范围，未写入飞书。')
+    resumed = state.get('lark_resume_commands')
+    if resumed and (command not in resumed or (account or {}).get('identity') != state.get('lark_resume_identity')):
+        raise LarkError('goal_scope_mismatch', '当前账号或操作超出续办时核实的范围，未写入飞书。')
     if command == 'base.record-batch-update':
         changes = opt['json']['update_records']
         if any(_empty(value) or isinstance(value, str) and not value.strip()
@@ -299,7 +303,19 @@ def for_write(key: str, args: dict, image: bytes | None, *, account: dict | None
     else:
         raise ValueError('持续表格目标只允许回填已有记录或追加附件，不自动新增、移除或清空。')
     if single_field(task['prompt']) and (image or sum(map(len, changes.values())) != 1):
-        raise ValueError('这个目标只允许回填一个字段。')
+        raise LarkError('goal_data_protection', '这个目标只允许回填一个字段。')
+    if not target and state.get('lark_base'):
+        raise LarkError('goal_scope_unresolved', '绑定账号可写，但目标表尚未定位成功，未提交飞书。')
+    profile = (account or {}).get('profile')
+    if not target:
+        raise LarkError('goal_scope_missing', '绑定账号可写，但当前目标未锁定表格，未提交飞书。'
+                        '请先显式传实际账号定位并读回该表；不要重试写入。')
+    if (base, table) != (target.get('base-token'), target.get('table-id')) or (
+            state.get('lark_profile') and profile != state['lark_profile']):
+        raise LarkError('goal_scope_mismatch', '绑定账号可写，但本次表格或账号与目标锁定的范围不同，未提交飞书。')
+    if not resumed and not re.search(r'补|填写|填入|写入|更新|上传|追加', task['prompt']):
+        raise LarkError('goal_write_intent_unconfirmed', '已锁定表格，账号可写；请先用实际账号读回目标表，'
+                        '再在原会话确认这类操作，未提交飞书。')
     return Guard(task['id'], int(state.get('resume_generation', 0)), task['run_version'], task['prompt'], base, table,
                  changes, hashlib.sha256(image).hexdigest() if image else '',
                  empty_attachment_only=bool(resumed))

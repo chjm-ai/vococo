@@ -18,9 +18,12 @@ _SCOPE_KEY = secrets.token_bytes(32)
 
 class ScopeOffer(Exception):
     def __init__(self, scope: dict, token: str):
-        action = '追加缺失的图片' if scope['lark_resume_commands'] == ['base.record-upload-attachment'] else '补齐空白字段或附件'
-        self.prompt = (f"已找回原目标的[飞书表]({scope['lark_base']})。将用账号 `{scope['lark_profile']}` {action}；"
+        labels = {'base.record-upload-attachment': '给空附件栏追加图片', 'base.record-batch-update': '补齐空白字段'}
+        action = '、'.join(labels[command] for command in scope['lark_resume_commands'])
+        self.prompt = (f"已核对原目标的[飞书表]({scope['lark_base']})。将用账号 `{scope['lark_profile']}` {action}；"
                        '保留已有内容和进度。')
+        if scope.get('legacy_identity_unverified'):
+            self.prompt += '旧记录无法证明登录身份未变。确认只授权当前绑定身份，不能沿用旧授权。'
         self.command = f'/goal scope-confirm {token}'
         super().__init__(self.prompt)
 
@@ -86,31 +89,75 @@ def _resolved_link(events: list[dict], target: tuple[str, str, str]) -> str | No
     return None
 
 
+def _confirmed_scope(key: str, target: tuple, commands: set[str], url: str, *, binding: str | None = None) -> dict:
+    account = lark_accounts.select(lark_accounts.for_session(key), target[2], write=True)
+    if binding is not None and binding != lark_accounts.scope_binding(account):
+        raise ValueError('核对目标表后，绑定的飞书登录身份已变化；未恢复写入。')
+    return {'lark_base': url, 'lark_profile': target[2], 'lark_resume_base': target[0],
+            'lark_resume_commands': sorted(commands), 'lark_resume_identity': account['identity']}
+
+
+def _from_receipts(key: str, state: dict) -> dict:
+    entries = state.get('lark_scope_receipts') or []
+    if len(entries) > 24:
+        raise ValueError(_CANNOT_RECOVER)
+
+    def target(entry):
+        return tuple(entry[k] for k in ('base', 'table', 'profile', 'binding'))
+
+    blocked = [entry for entry in entries if entry['rejected'] and entry['command'] in _WRITES]
+    targets = {target(entry) for entry in blocked}
+    reads = {target(entry) for entry in entries
+             if not entry['rejected'] and entry['command'] in ('base.record-list', 'base.record-get')}
+    if len(targets) != 1 or targets != reads:
+        raise ValueError(_CANNOT_RECOVER)
+    scope = next(iter(targets))
+    if url := state.get('lark_base'):
+        resolved = state.get('lark_resolved') or {}
+        if ((resolved.get('base-token'), resolved.get('table-id')) != scope[:2]
+                or state.get('lark_profile') not in (None, scope[2]) or state.get('lark_resume_commands')):
+            raise ValueError(_CANNOT_RECOVER)
+    else:
+        located = state.get('lark_scope_links') or []
+        if len(located) > 24:
+            raise ValueError(_CANNOT_RECOVER)
+        urls = {entry['url'] for entry in (*entries, *located)
+                if not entry['rejected'] and entry['command'] == 'base.url-resolve' and target(entry) == scope}
+        links = {goal_lark._target(link): link for link in urls}
+        if None in links or len(links) != 1:
+            raise ValueError(_CANNOT_RECOVER)
+        url = next(iter(links.values()))
+    return _confirmed_scope(key, scope, {entry['command'] for entry in blocked}, url, binding=scope[3])
+
+
 def recover(row: dict, state: dict) -> dict | None:
-    if state.get('lark_base') or not (turn_id := state.get('turn_id')):
+    pending = state.get('lark_scope_pending')
+    if (state.get('lark_base') and not pending) or not (turn_id := state.get('turn_id')):
         return None
     key = row['session_key']
-    events = _events(key, turn_id)
+    events = [] if pending else _events(key, turn_id)
     blocked = [event['input'] for event in events if event['input'].get('table_command') in _WRITES
                and (event.get('detail') or event.get('preview')) == _SCOPE_DENIAL]
-    if not blocked:
+    if not pending and not blocked:
         return None
     origin = session_store.approval_origin(key, turn_id, 0) or {}
-    if (row['status'] != 'paused' or state.get('steps') != 1 or not tasks.is_inline_goal(row) or row['origin'] != 'chat'
-            or row['dispatch_platform'] != 'web' or origin.get('session') != key
-            or origin.get('inline_goal_id') != row['id'] or origin.get('inline_goal_run') != row['run_version']
-            or any(origin.get(flag) for flag in ('cross_session_delivery', 'remote_brain', 'denied'))):
+    if (row['status'] != 'paused' or (not pending and state.get('steps') != 1)
+            or not tasks.is_inline_goal(row) or row['origin'] != 'chat' or row['dispatch_platform'] != 'web'
+            or origin.get('session') != key or origin.get('inline_goal_id') != row['id']
+            or origin.get('inline_goal_run') != row['run_version']
+            or origin.get('cross_session_delivery') or origin.get('remote_brain')
+            or goal_lark.tool_denied(origin.get('denied') or ())):
         raise ValueError(_CANNOT_RECOVER)
+    if pending:
+        return _from_receipts(key, state)
     targets = {_scope(args) for args in blocked}
-    read = {_scope(e['input']) for e in events if _returned(e)
-            and e['input'].get('table_command') in ('base.record-list', 'base.record-get')}
-    if None in targets or len(targets) != 1 or targets != read:
+    reads = {_scope(e['input']) for e in events if _returned(e)
+             and e['input'].get('table_command') in ('base.record-list', 'base.record-get')}
+    if None in targets or len(targets) != 1 or targets != reads:
         raise ValueError(_CANNOT_RECOVER)
     target = next(iter(targets))
     commands = {args['table_command'] for args in blocked}
-    if not commands <= _previous_writes(key, turn_id, target) or not (url := _resolved_link(events, target)):
+    if not (url := _resolved_link(events, target)) or not commands <= _previous_writes(key, turn_id, target):
         raise ValueError(_CANNOT_RECOVER)
-    # 只保存当前绑定的身份摘要；续跑定位和真正写入都必须重新校验。
-    account = lark_accounts.select(lark_accounts.for_session(key), target[2], write=True)
-    return {'lark_base': url, 'lark_profile': target[2], 'lark_resume_base': target[0],
-            'lark_resume_commands': sorted(commands), 'lark_resume_identity': account['identity']}
+    # 旧版只有账号名，不把它当登录身份证明；必须明确由真人确认当前绑定。
+    return {**_confirmed_scope(key, target, commands, url), 'legacy_identity_unverified': True}

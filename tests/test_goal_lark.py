@@ -33,6 +33,8 @@ def test_continue_goal_recovers_only_the_unique_target_from_same_manual_session(
     assert not goal_lark.find_target(KEY, '继续整理本地图片资料，飞书先别碰', '飞书表仍有空项')
     assert goal_lark.find_target(KEY, f'用 work 只读核对此表 {OTHER}', '') == (OTHER, 'work')
     assert not goal_lark.find_target(KEY, '整理下载目录', '飞书表仍有空项')
+    assert not goal_lark.find_target(KEY, '更新飞书云文档中的项目进度表', '飞书表仍有空项')
+    assert not goal_lark.field_only('核对飞书文档中的字段，并把结论追加到文档末尾')
     assert goal_lark.find_target(KEY, f'核对这张表 {OTHER}', '飞书表') == (OTHER, None)
     save_use(OTHER)
     assert not goal_lark.find_target(KEY, '继续补充图片和资料', '飞书表仍有空项')
@@ -103,12 +105,11 @@ def test_product_goal_binds_table_before_dispatch(isolated, monkeypatch, confirm
     states = []
     monkeypatch.setattr(task_runner, 'dispatch', lambda *_, goal, **__: states.append(goal))
     reply = goals.command('把所有产品的图片和字段都补齐完整', KEY, config.MODEL, 'goal-lark')
+    assert reply == goals.STARTED
     if confirmed:
-        assert reply == goals.STARTED
         assert [(s['lark_base'], s['lark_profile']) for s in states] == [(SOURCE, 'work')]
     else:
-        assert '未能唯一确定飞书表格' in reply
-        assert states == []
+        assert len(states) == 1 and 'lark_base' not in states[0] and states[0]['lark_table_expected']
 
 
 @pytest.mark.anyio

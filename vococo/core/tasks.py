@@ -556,10 +556,19 @@ def resume_paused_goal(row: dict, *, recovered_scope: dict | None = None) -> boo
     if not is_inline_goal(row) or row['status'] != 'paused' or time.time() >= state['deadline']:
         return False
     if recovered_scope:
-        if state.get('lark_base'):
-            return False  # 已锁定的表不能在续办时换掉。
+        if locked := state.get('lark_base'):
+            if (not state.get('lark_scope_pending') or state.get('lark_resume_commands')
+                    or locked != recovered_scope['lark_base']
+                    or state.get('lark_profile') not in (None, recovered_scope['lark_profile'])
+                    or (state.get('lark_resolved') or {}).get('base-token') != recovered_scope['lark_resume_base']):
+                return False  # 已锁定的表不能在续办时换掉。
         for key in ('lark_base', 'lark_profile', 'lark_resume_base', 'lark_resume_commands', 'lark_resume_identity'):
             state[key] = recovered_scope[key]
+        state.pop('lark_scope_pending', None)
+        state.pop('lark_scope_receipts', None)
+        state.pop('lark_scope_links', None)
+    elif state.get('lark_scope_pending'):
+        return False
     state['waiting'] = False
     state['idle'] = state['lark_missed'] = 0
     state['resume_generation'] = int(state.get('resume_generation', 0)) + 1

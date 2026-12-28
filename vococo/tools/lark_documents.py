@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from claude_agent_sdk import tool
 
 from ..core import lark_accounts
+from ..core.lark_errors import LarkError, SCOPE_CONFIRMATION
 from . import danger, lark_tables
 from .lark_videos import video_snapshot
 
@@ -252,6 +253,7 @@ def _parse_result(stdout: bytes, stderr: bytes, returncode: int) -> dict:
         if isinstance(result, dict) and isinstance(result.get("ok"), bool):
             if returncode and result["ok"]:
                 raise ValueError("飞书 CLI 异常退出，不能确认执行结果")
+            result.pop('scope_receipt', None)  # 此字段只由宿主生成，外部回执不能提供范围证明。
             return result
     raise ValueError(f"飞书 CLI 未返回标准 JSON（退出码 {returncode}），执行结果未知；请先读回核验")
 
@@ -350,7 +352,7 @@ def _managed_account(profile: str | None, *, write: bool) -> dict | None:
     sources = (access, tasks.automatic_access(task) if task else {})
     if (not danger._lark_policy_source_allowed(key, *sources)
             or any(s.get("remote_brain") or s.get("cross_session_delivery") for s in sources)):
-        raise ValueError("当前来源不能借用 Agent 的飞书账号，请在该 Agent 的普通会话中操作。")
+        raise LarkError("source_restricted", "当前来源不能借用 Agent 的飞书账号，请在该 Agent 的普通会话中操作。")
     return account
 
 
@@ -404,10 +406,10 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
                                              direct_lark_account=account if scoped_edit or _is_routine_write(args) else None):
             if goal_guard:
                 goal_guard.block(approval.notice_id)
-                raise ValueError('此项未获批准，未写入；搁置这一笔，继续其他可安全完成的项目。')
+                raise LarkError('approval_not_granted', '此项未获批准，未写入；搁置这一笔，继续其他可安全完成的项目。')
             if block_patch:
-                raise ValueError("未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。")
-            raise ValueError("未批准，未写入飞书。")
+                raise LarkError('approval_not_granted', '未批准，未改动飞书文档；请在原会话确认，若已超时则重新读取并发起操作。')
+            raise LarkError("approval_not_granted", "未批准，未写入飞书。")
     options = {} if video is None else {"video": video}
     if approval.decision in {danger.LARK_ROUTINE_DECISION, danger.LARK_SCOPED_EDIT_DECISION}:
         options["routine_write"] = True
@@ -468,23 +470,62 @@ def _has_video_receipt(result: dict) -> bool:
             and bool(block.get("block_id") and block.get("block_token")))
 
 
+def _scope_receipt(args: dict, account: dict, result: dict | None = None) -> dict | None:
+    from ..core.goal_lark import _target
+    from ..memory import session_store
+
+    if not session_store.active_source_access(lark_accounts.session_key()).get('inline_goal_id'):
+        return None
+    command, options = args['table_command'], args['table_options']
+    base, table, url = options.get('base-token'), options.get('table-id'), None
+    if command == 'base.url-resolve' and result:
+        url = options['url']
+        data = result.get('data')
+        if not isinstance(data, dict) or not (parts := _target(url)):
+            return None
+        base, table = data.get('base_token'), data.get('table_id')
+        if table != parts[2] or (parts[1].startswith('/base/') and parts[1] != f'/base/{base}'):
+            return None
+    if not (isinstance(base, str) and re.fullmatch(r'[A-Za-z0-9]{1,128}', base)
+            and isinstance(table, str) and re.fullmatch(r'tbl[A-Za-z0-9]{1,125}', table)):
+        return None
+    receipt = {'base': base, 'table': table, 'profile': account['profile'],
+               'binding': lark_accounts.scope_binding(account), 'command': command}
+    if url:
+        receipt['url'] = url
+    return receipt
+
+
 async def _execute_table(args: dict) -> dict:
-    command = lark_tables.command_for(args)
+    try:
+        command = lark_tables.command_for(args)
+    except ValueError as exc:
+        raise LarkError("table_request_invalid", str(exc)) from exc
     account = _managed_account(args.get("profile"), write=command.write)
     if account is None:
-        raise ValueError("表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
+        raise LarkError("account_not_bound", "表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
     image = await lark_tables.attachment_for(args)
     if command.write:
         from ..core import goal_lark_writes
 
-        if guard := goal_lark_writes.for_write(lark_accounts.session_key(), args, image, account=account):
+        try:
+            guard = goal_lark_writes.for_write(lark_accounts.session_key(), args, image, account=account)
+        except LarkError as exc:
+            if exc.code in SCOPE_CONFIRMATION:
+                exc.scope_receipt = _scope_receipt(args, account)
+            raise
+        if guard:
             return await _run_bound(args, list(command.argv), '', image, account, write=True, goal_guard=guard)
     result = await _run_bound(args, list(command.argv), "", image, account,
                               write=command.write, remove=command.remove_attachment)
     if not command.write:
         from ..core.goal_lark_writes import reconcile_read
 
-        reconcile_read(lark_accounts.session_key(), args, result)
+        reconcile_read(lark_accounts.session_key(), {**args, "profile": account["profile"]}, result)
+        if result.get('ok') is True and args['table_command'] in (
+                'base.url-resolve', 'base.record-list', 'base.record-get', 'base.field-list'):
+            if proof := _scope_receipt(args, account, result):
+                return {'ok': True, 'scope_receipt': proof, **result}
     return result
 
 
@@ -507,7 +548,7 @@ def _looks_like_base_url(doc) -> bool:
 
 async def _resolve_misrouted_base(args: dict) -> dict:
     if args.keys() - {"operation", "doc", "profile"}:
-        raise ValueError(_BASE_HINT)
+        raise LarkError("wrong_route", _BASE_HINT)
     table_args = {"operation": "table", "table_command": "base.url-resolve", "table_options": {"url": args["doc"]}}
     if "profile" in args:
         table_args["profile"] = args["profile"]
@@ -526,14 +567,14 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
     if _looks_like_base_url(args.get("doc")):
         if operation == "fetch":
             return await _resolve_misrouted_base(args)
-        raise ValueError(_BASE_HINT)
+        raise LarkError("wrong_route", _BASE_HINT)
     argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
     write = operation not in READ_OPERATIONS
+    account = _managed_account(args.get("profile"), write=write)
     if write:
         from ..core.goal_lark_writes import reject_document_write
 
         reject_document_write(lark_accounts.session_key())
-    account = _managed_account(args.get("profile"), write=write)
     if account is None and operation == "update" and args.get("mode") in _BLOCK_PATCHES:
         raise ValueError("指定块删除或替换需要 Agent 绑定可写飞书账号。")
     if account is None and operation == "search" and not _search_source_allowed():
@@ -552,7 +593,7 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
         detail = json.dumps(details, ensure_ascii=False, sort_keys=True)
         if not await danger.require_approval("写入飞书文档", detail, immutable_tool="lark_document", receipt=receipt):
-            raise ValueError("未批准，未写入飞书。")
+            raise LarkError("approval_not_granted", "未批准，未写入飞书。")
     if lark_accounts.for_session(lark_accounts.session_key()) is not None:
         raise ValueError("飞书绑定已变化，请重新选择账号后再调用。")
     return await run_cli(argv, content, image) if image is not None else await run_cli(argv, content)
@@ -573,6 +614,8 @@ async def execute(args: dict) -> dict:
             receipt.replay.succeeded = succeeded
         return {"isError": not succeeded,
                 "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+    except LarkError as exc:
+        return {"isError": True, "content": [{"type": "text", "text": json.dumps(exc.payload(), ensure_ascii=False)}]}
     except (ValueError, OSError, TimeoutError) as exc:
         # 写入超时不自动重试，防止重复创建或追加；不把网络/钥匙串错误误报成需要登录。
         message = "飞书操作未确认完成，请先读回核验；勿盲目重复写入。" if isinstance(exc, TimeoutError) else str(exc)
