@@ -119,6 +119,10 @@ async function cachedHistoryScenario(){
         messages.dispatchEvent(new WheelEvent('wheel',{deltaY:40}));
         messages.dispatchEvent(new WheelEvent('wheel',{deltaX:40,deltaY:-1}));
         check(messageScrollFrame,'轻触、向下或横向滚动不应取消滚底');
+        messages.scrollTop+=distance()-20;
+        const scrolledDown=messages.scrollTop;
+        await frame();
+        check(messages.scrollTop>=scrolledDown-1,'动画不能拉回已向下滚到的位置');
         const until=performance.now()+2000;
         while(messageScrollFrame && performance.now()<until) await frame();
       }else{

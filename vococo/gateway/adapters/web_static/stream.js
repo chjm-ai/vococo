@@ -418,7 +418,8 @@ function animateMessageBottom(m){
     messageScrollFrame=0;
     if(!followMessageBottom || _chatAnchor?.conv===S.conv) return;
     const t=Math.min(1,(now-started)/220);
-    m.scrollTop=from+(bottom()-from)*(1-(1-t)**3);
+    // 用户已向下滚得比动画更远时，后续帧不能把画面拉回去。
+    m.scrollTop=Math.max(m.scrollTop, from+(bottom()-from)*(1-(1-t)**3));
     lastMessageScrollTop=m.scrollTop;
     if(t<1) messageScrollFrame=requestAnimationFrame(step);
     else updateScrollBtn();
