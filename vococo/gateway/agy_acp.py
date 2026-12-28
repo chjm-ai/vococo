@@ -18,8 +18,8 @@ import anyio
 
 from . import agy_trial
 
-MAX_LINE = 1024 * 1024
-MAX_TURN_OUTPUT = 8 * 1024 * 1024
+MAX_LINE = 16 * 1024 * 1024
+MAX_TURN_TEXT = 8 * 1024 * 1024
 _CONTEXT_TOOLS = ('read_agent_context', 'read_agent_memory', 'read_context_file',
                   'list_skills', 'read_skill')
 
@@ -167,7 +167,6 @@ class _Client:
         self.approve = approve
         self.trace = trace or _TurnTrace()
         self.seq = 0
-        self.output = 0
         self.pending = None
 
     async def _send(self, body):
@@ -178,12 +177,13 @@ class _Client:
         if self.pending is not None:
             message, self.pending = self.pending, None
             return message
-        line = await self.proc.stdout.readline()
+        try:
+            line = await self.proc.stdout.readline()
+        except ValueError:
+            # StreamReader.readline 把单行超限转换成 ValueError；不能猜测被截断帧的类型。
+            raise AcpError('agy_frame_limit') from None
         if not line:
             raise AcpError('agy_unavailable')
-        self.output += len(line)
-        if self.output > MAX_TURN_OUTPUT:
-            raise AcpError('agy_output_limit')
         try:
             message = json.loads(line)
         except ValueError:
@@ -446,7 +446,7 @@ async def image_input_available() -> bool:
             async with asyncio.timeout(8):
                 proc = await agy_trial.spawn_cli(
                     (str(cli), '--mode', 'plan', '--settings', agy_trial.SETTINGS, 'acp', '--stdio'),
-                    tempfile.gettempdir(), asyncio.subprocess.PIPE)
+                    tempfile.gettempdir(), asyncio.subprocess.PIPE, limit=MAX_LINE)
                 supports = _supports_images(await _initialize(_Client(proc, set())))
         except (AcpError, OSError, TimeoutError, ValueError, TypeError, AttributeError):
             return False
@@ -465,7 +465,12 @@ async def _open_session(client, workspace, servers, session_id, *, require_image
     params = {'cwd': str(workspace), 'mcpServers': servers}
     if session_id:
         params['sessionId'] = session_id
-        result = await _result(client.request('session/load', params, replay=True))
+        try:
+            result = await _result(client.request('session/load', params, replay=True))
+        except AcpError as exc:
+            if exc.code == 'agy_frame_limit':
+                raise AcpError('agy_history_frame_limit') from exc
+            raise
         if result.get('sessionId') != session_id:
             raise AcpError('agy_session_mismatch')
     else:
@@ -530,6 +535,8 @@ async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progres
         if asyncio.get_running_loop().time() >= deadline.when():
             raise AcpError(_deadline_code(deadline, hard_end, trace))
 
+    # 只限制宿主会累积的模型文本；历史和工具回显不消耗本轮文本预算。
+    text_bytes = 0
     try:
         async with aclosing(client.request('session/prompt', params, check_deadline=check_deadline)) as events:
             async for kind, payload in events:
@@ -541,6 +548,10 @@ async def _stream_prompt(client, session_id, prompt, deadline, hard_end, progres
                         yield 'turn_usage', usage
                     _check_finish(payload)
                     continue
+                if kind in ('delta', 'thinking'):
+                    text_bytes += len(payload.encode('utf-8', errors='surrogatepass'))
+                    if text_bytes > MAX_TURN_TEXT:
+                        raise AcpError('agy_text_limit')
                 text = kind == 'delta' and bool(payload.strip())
                 ended = kind == 'tool' and payload['phase'] == 'end'
                 succeeded = ended and payload.get('status') == 'completed' and payload.get('exit_code') in (None, 0)
@@ -591,7 +602,7 @@ async def stream_turn(workspace, timeout, model, prompt, *, effort=None, session
                 (str(agy_trial.cli_binary()), '--mode', 'accept-edits',
                  *(('--sandbox', *scope_args) if scoped else ()),
                  '--settings', settings or agy_trial.SETTINGS_ACP, 'acp', '--stdio'),
-                workspace, asyncio.subprocess.PIPE)
+                workspace, asyncio.subprocess.PIPE, limit=MAX_LINE)
             client = _Client(proc, allowed.union(allowed_tools or ()), approve=approve, trace=trace)
             require_images = bool(image_blocks) or any(block['type'] == 'image' for block in replay_blocks)
             session_id, result = await _open_session(client, workspace, [*servers, *extra_servers], session_id,

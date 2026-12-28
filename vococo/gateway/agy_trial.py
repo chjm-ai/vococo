@@ -91,12 +91,12 @@ async def start_cli(command, model, cwd, *, resume=None):
     return await spawn_cli((*command, *args), cwd, asyncio.subprocess.PIPE)
 
 
-async def spawn_cli(args, cwd, stdin):
+async def spawn_cli(args, cwd, stdin, *, limit=MAX_OUTPUT):
     # 取消恰好发生在启动过程中时，也要拿到子进程句柄后再回收。
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *args, cwd=cwd, env=child_env(), start_new_session=True,
         stdin=stdin, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=MAX_OUTPUT,
+        stderr=asyncio.subprocess.DEVNULL, limit=limit,
     ))
     try:
         return await asyncio.shield(spawn)
@@ -506,7 +506,7 @@ async def _fetch_spec_acp():
             with TemporaryDirectory(prefix="vococo-agy-spec-") as cwd:
                 proc = await spawn_cli(
                     (str(cli_binary()), "--sandbox", "--mode", "plan", "--settings", SETTINGS_ACP,
-                     "acp", "--stdio"), cwd, asyncio.subprocess.PIPE)
+                     "acp", "--stdio"), cwd, asyncio.subprocess.PIPE, limit=agy_acp.MAX_LINE)
                 client = agy_acp._Client(proc, set())
                 await agy_acp._result(client.request("initialize", {
                     "protocolVersion": 1, "clientCapabilities": {},
@@ -756,7 +756,8 @@ _ERRORS = {
     "agy_no_result": "Antigravity 未返回文字回复，请重试。",
     "agy_model_unavailable": "Antigravity 暂时没有返回这个模型，请稍后重试或换一个模型。",
     "agy_effort_unavailable": "这个会话暂时不支持所选思考档位，请换一档。",
-    "agy_output_limit": "Antigravity 本轮输出过大（超过 8MB），已停止；请让它截短命令输出或分步执行。",
+    "agy_output_limit": "Antigravity 的旧版命令输出过大，本轮已停止；可缩短命令输出后重试。",
+    "agy_history_frame_limit": "Antigravity 历史中的单条消息过大，无法载入原生会话，本次请求未发送。请新开会话并补充必要上下文。",
     "agy_input_limit": "Antigravity 拒绝了超过单次上限的输入；没有删减历史并重试。可换较大上下文的模型，或新建会话。",
     "agy_protocol_error": "Antigravity 返回了无法识别的数据，本轮已停止。",
     "agy_response_mismatch": "Antigravity 返回的响应编号不匹配，本轮结果可能不完整。",
@@ -775,6 +776,8 @@ _AGY_TOOL_NAMES = {
     "search_web": "WebSearch",
 }
 _TOOL_DETAIL_MAX = 6000
+_TOOL_INPUT_PREVIEW_MAX = 16 * 1024
+_TOOL_CARD_MAX = 200
 
 
 def _agy_tool_path(raw: dict) -> str:
@@ -812,6 +815,16 @@ def _agy_tool_input(name: str, raw: dict) -> dict:
     return raw
 
 
+def _agy_tool_input_preview(args: dict) -> dict:
+    # 只截短网页工具卡；审批、写入目标跟踪和原生工具实参不使用这个副本。
+    if len(json.dumps(args)) <= _TOOL_INPUT_PREVIEW_MAX:
+        return args
+    preview = {"agy_input_omitted": True}
+    if path := _agy_tool_path(args):
+        preview["file_path"] = path[:1024]
+    return preview
+
+
 def _agy_tool_result(name: str, status: str, output: str, exit_code) -> tuple[bool, str, str]:
     ok = status == "completed" and exit_code in (None, 0)
     text = (output or "").replace("\r\n", "\n").strip()
@@ -821,8 +834,9 @@ def _agy_tool_result(name: str, status: str, output: str, exit_code) -> tuple[bo
             text = text.split("Command output:", 1)[1].strip()
         elif "No output from the command" in text:
             text = ""
-    preview = next((line.strip() for line in text.splitlines() if line.strip()), "")[:120]
-    return ok, preview, text[:_TOOL_DETAIL_MAX]
+    detail = text[:_TOOL_DETAIL_MAX]
+    preview = next((line.strip() for line in detail.splitlines() if line.strip()), "")[:120]
+    return ok, preview, detail
 
 
 def _native_root():
@@ -1265,6 +1279,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
             attachment_options = {"image_blocks": image_blocks} if image_blocks else {}
 
             context_usage = (0, 0)
+            visible_tools = set()
+            omitted_tools = 0
 
             def save_native():
                 native = {"id": session_id, "cwd": cwd, "agent_id": meta["agent_id"], "acp": True}
@@ -1279,6 +1295,7 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
 
             async def consume_once(sid, replay_options):
                 nonlocal session_id, has_tool_results, has_tool_started, has_successful_tool, context_usage, agy_usage
+                nonlocal omitted_tools
                 context_usage = (0, 0)
                 async with aclosing(agy_acp.stream_turn(
                         cwd, NATIVE_TURN_TIMEOUT, base, turn_prompt, effort=effort, session_id=sid,
@@ -1303,8 +1320,13 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                                 args = _agy_tool_input(raw_name, payload.get("input") or {})
                                 if raw_name in ("write_file", "edit_file"):
                                     write_targets[tid] = (display, write_target(args["file_path"], tid))
-                                yield ToolStarted(display, tid)
-                                yield ToolInput(display, tid, args)
+                                # 工具卡占用实时重连缓存；超过展示预算仍追踪执行结果。
+                                if len(visible_tools) < _TOOL_CARD_MAX:
+                                    visible_tools.add(tid)
+                                    yield ToolStarted(display, tid)
+                                    yield ToolInput(display, tid, _agy_tool_input_preview(args))
+                                else:
+                                    omitted_tools += 1
                             else:
                                 has_tool_results = True
                                 ok, preview, detail = _agy_tool_result(
@@ -1319,7 +1341,8 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                                 if (reason := native_denials.pop(tid, None)) and not ok:
                                     # 原生 CLI 将宿主规则拦截也统一写成 user denied。
                                     preview, detail = reason[:120], reason[:_TOOL_DETAIL_MAX]
-                                yield ToolFinished(display, ok, preview, tid, detail)
+                                if tid in visible_tools:
+                                    yield ToolFinished(display, ok, preview, tid, detail)
                                 if receipt.task and raw_name in dispatch_names:
                                     return
                         elif event == "session":
@@ -1383,11 +1406,12 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 has_text = bool("".join(chunks).strip())
                 denied_only = not has_text and bool(denied_tools or receipt.denied_note or repository_setup.blocked)
                 for tid, (display, _) in write_targets.items():
-                    if reason := native_denials.get(tid):
+                    if tid in visible_tools and (reason := native_denials.get(tid)):
                         yield ToolFinished(display, False, reason[:120], tid, reason[:_TOOL_DETAIL_MAX])
                 if failed_writes:
                     prefix = "\n\n" if chunks else ""
-                    note = f"{prefix}本轮有 {len(failed_writes)} 个文件写入未成功，详情见工具卡片。"
+                    detail = "请核对目标文件。" if omitted_tools else "详情见工具卡片。"
+                    note = f"{prefix}本轮有 {len(failed_writes)} 个文件写入未成功，{detail}"
                     chunks.append(note)
                     yield TextDelta(note)
                 elif denied_only and not repository_setup.blocked:
@@ -1399,6 +1423,10 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
                 elif not _valid_native_id(session_id) or ((not bound or recovered) and not save_native()):
                     raise UpstreamError("agy_native_lock_failed")
                 if not denied_only:
+                    if omitted_tools:
+                        note = f"\n\n另有 {omitted_tools} 次工具调用超过展示上限，未显示工具卡。"
+                        chunks.append(note)
+                        yield TextDelta(note)
                     if recovered:
                         chunks.append("\n\n（原 Antigravity 会话无法恢复，已新建会话继续。）")
                     # 只保存成功轮次的最后快照；没上报则清除已不再准确的上轮占用。
@@ -1406,15 +1434,19 @@ async def stream_native(key: str, turn_id: int, model: str, prompt: str, refusal
         except (ValueError, OSError, UpstreamError, agy_acp.AcpError) as exc:
             code = exc.code if isinstance(exc, (UpstreamError, agy_acp.AcpError)) else type(exc).__name__
             log.warning("Antigravity 网页轮次失败: turn_id=%s code=%s", turn_id, code)
-            if code in ("agy_timeout", "agy_idle_timeout"):
+            if code in ("agy_timeout", "agy_idle_timeout", "agy_text_limit", "agy_frame_limit"):
                 has_text = any(chunk.strip() for chunk in chunks)
                 saved_resume = (_valid_native_id(session_id) and (has_successful_tool or has_text)
                                 and (not (denied_tools or receipt.denied_note) or has_successful_tool)
                                 and (not bound or recovered) and save_native())
-                refusal = ("Antigravity 在收到进展后长时间没有新的正文或成功工具结果，已停止等待。"
-                           if code == "agy_idle_timeout" else "Antigravity 本轮达到执行时限。")
+                refusal = {
+                    "agy_timeout": "Antigravity 本轮达到执行时限。",
+                    "agy_idle_timeout": "Antigravity 在收到进展后长时间没有新的正文或成功工具结果，已停止等待。",
+                    "agy_frame_limit": "Antigravity 返回的单条协议消息过大，本轮已停止。",
+                    "agy_text_limit": "Antigravity 本轮生成的文字过长，本轮已停止。",
+                }[code]
                 if has_tool_results or has_text:
-                    refusal += "本轮已返回的内容和工具结果已保留，请先核对已完成的操作。"
+                    refusal += "已显示的内容和工具结果已保留，请先核对已完成的操作。"
                     if saved_resume:
                         refusal += "已保存原生续接点，请在当前会话继续，不要重发原请求。"
                 elif has_tool_started:

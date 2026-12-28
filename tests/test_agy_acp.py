@@ -19,8 +19,8 @@ class Writer:
 
 
 class Proc:
-    def __init__(self, messages):
-        self.stdout = asyncio.StreamReader()
+    def __init__(self, messages, *, limit=2**16):
+        self.stdout = asyncio.StreamReader(limit=limit)
         for message in messages:
             self.stdout.feed_data((json.dumps(message) + '\n').encode())
         self.stdout.feed_eof()
@@ -236,6 +236,72 @@ async def test_session_load_replay_does_not_emit_old_chunks():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('during_replay', [True, False])
+async def test_large_acp_tool_traffic_does_not_end_turn(during_replay):
+    sid = 's'
+    output = 'x' * (900 * 1024)
+    tools = [{'method': 'session/update', 'params': {'sessionId': sid, 'update': {
+        'sessionUpdate': 'tool_call_update', 'toolCallId': f't{i}', 'name': 'read_file',
+        'status': 'completed', 'rawOutput': {'output': output},
+    }}} for i in range(10)]
+    proc = Proc([
+        *(tools if during_replay else []), {'id': 1, 'result': {'sessionId': sid}},
+        *(tools if not during_replay else []), update('继续完成', sid),
+        {'id': 2, 'result': {'stopReason': 'end_turn'}},
+    ], limit=1024 * 1024)
+    client = agy_acp._Client(proc, set())
+    assert await collect(client.request('session/load', {'sessionId': sid}, replay=True)) == [
+        ('result', {'sessionId': sid}),
+    ]
+    async with asyncio.timeout(10) as deadline:
+        events = await collect(agy_acp._stream_prompt(client, sid, '继续', deadline, deadline.when(), 0))
+    assert events[-1] == ('delta', '继续完成')
+    assert client.trace.finish_received
+    assert client.trace.tool_results == (0 if during_replay else 10)
+
+
+@pytest.mark.anyio
+async def test_acp_frame_limit_accepts_large_frames_but_rejects_oversized_ones():
+    large = 'x' * (9 * 1024 * 1024)
+    proc = Proc([update(large), update('x' * (17 * 1024 * 1024))], limit=agy_acp.MAX_LINE)
+    client = agy_acp._Client(proc, set())
+    assert await client._read() == update(large)
+    with pytest.raises(agy_acp.AcpError, match='agy_frame_limit'):
+        await client._read()
+
+
+@pytest.mark.anyio
+async def test_oversized_history_fails_before_sending_prompt(tmp_path):
+    proc = Proc([{'id': 1, 'result': {}}, update('x' * 2048)], limit=1024)
+    with pytest.raises(agy_acp.AcpError, match='agy_history_frame_limit'):
+        await agy_acp._open_session(agy_acp._Client(proc, set()), tmp_path, [], 's')
+    assert [req['method'] for req in requests(proc)] == ['initialize', 'session/load']
+
+
+@pytest.mark.anyio
+async def test_prompt_limits_only_new_text_in_utf8_bytes(monkeypatch):
+    monkeypatch.setattr(agy_acp, 'MAX_TURN_TEXT', 6)
+    thought = update('中')
+    thought['params']['update']['sessionUpdate'] = 'agent_thought_chunk'
+    client = agy_acp._Client(Proc([thought, update('文'), update('x')]), set())
+    async with asyncio.timeout(10) as deadline:
+        events = agy_acp._stream_prompt(client, 's', '验证', deadline, deadline.when(), 0)
+        assert await anext(events) == ('thinking', '中')
+        assert await anext(events) == ('delta', '文')
+        with pytest.raises(agy_acp.AcpError, match='agy_text_limit'):
+            await anext(events)
+
+
+def test_oversized_tool_input_preview_preserves_target():
+    args = {'file_path': '/tmp/a', 'content': '中' * 20_000}
+    preview = agy_trial._agy_tool_input_preview(args)
+    assert preview['file_path'] == args['file_path'] and preview['agy_input_omitted'] is True
+    assert 'content' not in preview and len(args['content']) == 20_000
+    small = {'file_path': '/tmp/a', 'content': '正常'}
+    assert agy_trial._agy_tool_input_preview(small) == small
+
+
+@pytest.mark.anyio
 async def test_unknown_client_request_is_rejected(tmp_path):
     proc = Proc([
         {'jsonrpc': '2.0', 'id': 9, 'method': 'fs/read_text_file', 'params': {}},
@@ -394,7 +460,7 @@ async def test_denied_write_tool_does_not_abort_turn(tmp_path, monkeypatch, scop
         {'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'end_turn'}},
     ])
 
-    async def spawn(args, *other):
+    async def spawn(args, *other, **kwargs):
         assert ('--sandbox' in args) is scoped
         assert ('--add-dir' in args) is scoped
         if scoped:
@@ -655,7 +721,7 @@ async def test_prompt_deadline_classifies_timeout_and_reclaims_process(tmp_path,
     proc = object()
     reclaimed = []
 
-    async def spawn(*_):
+    async def spawn(*_, **kwargs):
         return proc
 
     async def terminate(process):

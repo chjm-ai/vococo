@@ -799,8 +799,8 @@ async def test_native_repo_guard_creates_action_card_and_bell_without_auto_init(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("progress", ["tool", "text", "failed", "started", "no-id", "denied", "policy-denied"])
-async def test_native_timeout_only_resumes_partial_progress(isolated, monkeypatch, progress):
+@pytest.mark.parametrize("progress", ["tool", "text", "failed", "started", "no-id", "denied", "policy-denied", "frame"])
+async def test_native_interruption_only_resumes_partial_progress(isolated, monkeypatch, progress):
     workspace = isolated / "workspaces" / "agy-handoff" / "session-partial"
     workspace.mkdir(parents=True)
     key = "session:partial"
@@ -833,19 +833,24 @@ async def test_native_timeout_only_resumes_partial_progress(isolated, monkeypatc
             if progress != "started":
                 yield "tool", {"phase": "end", "id": "t", "name": "read_file",
                                "status": "failed" if progress == "failed" else "completed"}
-        raise agy_acp.AcpError("agy_idle_timeout")
+        raise agy_acp.AcpError("agy_frame_limit" if progress == "frame" else "agy_idle_timeout")
 
     monkeypatch.setattr(agy_trial, "native_spec", spec)
     monkeypatch.setattr(agy_handoff, "prepare", prepare)
     monkeypatch.setattr(agy_handoff, "prepare_into", prepare)
     monkeypatch.setattr(agy_acp, "stream_turn", stream_turn)
+    if progress == "frame":
+        monkeypatch.setattr(agy_trial, "_TOOL_CARD_MAX", 0)
     turn = session_store.start_turn(key, "原请求")
     events = [event async for event in agy_trial.stream_native(key, turn, HIGH, "原请求")]
+    if progress == "frame":
+        assert len(events) == 1  # 工具卡已用完，成功结果仍参与原生续接判断。
     first = events[-1].reply
-    assert first.is_error and "长时间没有" in first.error
+    expected = "单条协议消息过大" if progress == "frame" else "长时间没有"
+    assert first.is_error and expected in first.error
     assert len(calls) == 1
     bound = session_store.agy_native_session(key)
-    if progress not in ("tool", "text"):
+    if progress not in ("tool", "text", "frame"):
         assert bound is None and "已保存原生续接点" not in first.error
         if progress == "started":
             assert "不要直接重发" in first.error

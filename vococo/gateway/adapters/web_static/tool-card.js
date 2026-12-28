@@ -126,6 +126,10 @@ function attachResult(s, e){
 }
 function renderToolCard(name, inp){
   try{
+    if(inp.agy_input_omitted===true){
+      const body=el("div","tc-code"); body.textContent="工具参数过长，未保留完整内容。";
+      return toolCardShell(ic("wrench")+" "+esc(name), inp.file_path||"", body, true, inp.file_path);
+    }
     if(name==="Task"||name==="Agent"){   // 子代理:新版工具名 Agent,老版 Task,两者都收
       // 子代理卡片:标题=描述,收起的正文=完整指令;动态区(_sub)实时滚动工具步
       const meta=el("div","tc-code");
