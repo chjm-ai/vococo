@@ -40,8 +40,79 @@ def test_continue_goal_recovers_only_the_unique_target_from_same_manual_session(
     assert not goal_lark.find_target(KEY, '继续补充图片和资料', '飞书表仍有空项')
 
 
+def save_record_turn(*, table='tblA', profile='work', key=KEY, access=None, write=True, link=SOURCE,
+                     read=True, detail='{"ok": true}', resolve_wiki=False):
+    commands = (['base.record-list'] if read else []) + (['base.record-batch-update'] if write else [])
+    events = [{'type': 'tool', 'name': goal_lark.TOOL, 'ok': True, 'detail': detail,
+               'input': {'operation': 'table', 'table_command': command, 'profile': profile,
+                         'table_options': {**RESOLVED, 'table-id': table}}} for command in commands]
+    if resolve_wiki:
+        events.insert(0, {'type': 'tool', 'name': goal_lark.TOOL, 'ok': True, 'input': goal_lark.args_for(link, profile),
+                          'detail': json.dumps({'ok': True, 'data': {'base_token': RESOLVED['base-token'],
+                                                                     'table_id': table}})})
+    tid = session_store.start_turn(key, '继续补充图片', source_access=access)
+    session_store.finish_turn(tid, f'已核对[飞书产品表]({link})。', session_key=key, events=events)
+
+
+@pytest.mark.parametrize('case', ['same-table', 'another-table', 'another-profile', 'wrong-link', 'read-only', 'reset'])
+def test_product_goal_uses_only_corroborated_manual_history(isolated, case):
+    if case == 'same-table':
+        save_use(OTHER)  # 历史定位线索不能覆盖最近实际读写的表。
+        save_record_turn(table='tblOther', key='web:another', link=OTHER)
+        save_record_turn(table='tblOther', access={'cross_session_delivery': True}, link=OTHER)
+    save_record_turn(write=case != 'read-only', link=OTHER if case == 'wrong-link' else SOURCE)
+    if case == 'another-table':
+        save_record_turn(table='tblOther', link=OTHER)
+    if case == 'another-profile':
+        save_record_turn(profile='another')
+    if case == 'reset':
+        session_store.new_session(KEY)
+    objective = '把所有产品的图片和字段都补齐完整'
+    scope = '已有图片已上传飞书'
+    assert goal_lark.needs_target(objective, scope)
+    expected = (SOURCE, 'work') if case == 'same-table' else None
+    assert goal_lark.find_target(KEY, objective, scope) == expected
+    assert goal_lark.find_target(KEY, f'{objective}，只在本地处理', scope) is None
+
+
+@pytest.mark.parametrize('case', ['truncated', 'other-write', 'verified-wiki', 'default', 'ambiguous-default'])
+def test_contextual_goal_uses_real_tool_scope(isolated, monkeypatch, case):
+    from vococo.core import lark_accounts
+
+    target = 'https://team.feishu.cn/wiki/WikiFixture?table=tblA' if case == 'verified-wiki' else SOURCE
+    if case == 'truncated':
+        save_use(OTHER)
+    if case == 'other-write':
+        save_record_turn(table='tblOther', link=OTHER, read=False)
+    if case in ('default', 'ambiguous-default'):
+        names = ['work'] if case == 'default' else ['work', 'another']
+        monkeypatch.setattr(lark_accounts, 'for_session', lambda _: [{'profile': name} for name in names])
+    save_record_turn(link=target, resolve_wiki=case == 'verified-wiki',
+                     profile=None if case in ('default', 'ambiguous-default') else 'work',
+                     detail='{"ok": true, "data": {' if case == 'truncated' else '{"ok": true}')
+    expected = None if case in ('other-write', 'ambiguous-default') else (target, 'work')
+    assert goal_lark.find_target(KEY, '把所有产品的图片和字段都补齐完整', '已有图片已上传飞书') == expected
+
+
+@pytest.mark.parametrize('confirmed', [True, False])
+def test_product_goal_binds_table_before_dispatch(isolated, monkeypatch, confirmed):
+    from vococo import config
+    from vococo.core import task_runner
+
+    save_record_turn(write=confirmed)
+    states = []
+    monkeypatch.setattr(task_runner, 'dispatch', lambda *_, goal, **__: states.append(goal))
+    reply = goals.command('把所有产品的图片和字段都补齐完整', KEY, config.MODEL, 'goal-lark')
+    if confirmed:
+        assert reply == goals.STARTED
+        assert [(s['lark_base'], s['lark_profile']) for s in states] == [(SOURCE, 'work')]
+    else:
+        assert '未能唯一确定飞书表格' in reply
+        assert states == []
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize('case', ['allowed', 'denied', 'wrong-table', 'remote'])
+@pytest.mark.parametrize('case', ['allowed', 'denied', 'wrong-table', 'wrong-base', 'remote'])
 async def test_probe_reads_only_its_bound_goal_target(isolated, monkeypatch, case):
     captured = tasks.capture_source_access(KEY)
     row = tasks.create('补表', '补齐资料', kind='goal', origin='chat', dispatch_platform='web',
@@ -56,7 +127,8 @@ async def test_probe_reads_only_its_bound_goal_target(isolated, monkeypatch, cas
     session_store.start_turn(KEY, '', source_access=access)
     monkeypatch.setattr(settings_store, 'vococo_enabled', lambda: True)
     call = AsyncMock(return_value={'isError': False, 'content': [{'text': json.dumps({
-        'ok': True, 'data': {'base_token': 'BaseObjectABC123', 'table_id': 'tblOther' if case == 'wrong-table' else 'tblA'},
+        'ok': True, 'data': {'base_token': 'AnotherBase' if case == 'wrong-base' else 'BaseObjectABC123',
+                             'table_id': 'tblOther' if case == 'wrong-table' else 'tblA'},
     })}]})
     monkeypatch.setattr(lark_documents, 'execute', call)
     token = danger.set_task_session(KEY)
@@ -68,7 +140,7 @@ async def test_probe_reads_only_its_bound_goal_target(isolated, monkeypatch, cas
                 await goal_lark.probe(KEY, SOURCE, 'work')
     finally:
         danger.reset_task_session(token)
-    if case in ('allowed', 'wrong-table'):
+    if case in ('allowed', 'wrong-table', 'wrong-base'):
         call.assert_awaited_once_with(goal_lark.args_for(SOURCE, 'work'))
     else:
         call.assert_not_awaited()

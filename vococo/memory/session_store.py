@@ -554,24 +554,34 @@ def load_document_events(session_key: str, limit: int = 10_000) -> list[dict]:
 def recent_manual_tool_inputs(session_key: str, name: str, limit: int = 12, *, floor: int = 0,
                               before_id: int | None = None, accept_result=None) -> list[dict]:
     """只读本会话真人轮的工具实参，不携带正文、外部回执或自动轮授权。"""
+    return [event['input'] for _, events in recent_manual_tool_turns(
+        session_key, name, limit, floor=floor, before_id=before_id, accept_result=accept_result,
+    ) for event in events]
+
+
+def recent_manual_tool_turns(session_key: str, name: str, limit: int = 12, *, floor: int = 0,
+                             before_id: int | None = None, accept_result=None) -> list[tuple[str, list[dict]]]:
+    """保留真人轮的回复与匹配的顶层工具回执一一对应；正文不是授权凭据。"""
     c = _conn()
     rows = c.execute(
-        "SELECT events FROM turns WHERE session_key=? AND id>? AND user_text<>'' AND in_progress=0 "
+        "SELECT assistant_text, events FROM turns WHERE session_key=? AND id>? AND user_text<>'' AND in_progress=0 "
         "AND COALESCE(source_access,'{}')='{}' AND COALESCE(replay_excluded,0)=0 "
         "AND COALESCE(outbox_attempt,0)=0 AND events LIKE ? "
         "AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
         (session_key, max(floor, _watermark(c, session_key)), f'%"name": "{name}"%', before_id, before_id, limit),
     ).fetchall()
-    inputs = []
-    for (raw,) in rows:
+    turns = []
+    for answer, raw in rows:
         try:
             events = json.loads(raw)
         except (TypeError, ValueError):
             continue
-        inputs.extend(event['input'] for event in events if isinstance(event, dict) and event.get('name') == name
-                      and event.get('type') == 'tool' and not event.get('parent_id')
-                      and isinstance(event.get('input'), dict) and (accept_result is None or accept_result(event)))
-    return inputs
+        events = [event for event in events if isinstance(event, dict) and event.get('name') == name
+                  and event.get('type') == 'tool' and not event.get('parent_id')
+                  and isinstance(event.get('input'), dict) and (accept_result is None or accept_result(event))]
+        if events:
+            turns.append((answer or '', events))
+    return turns
 
 
 def load_turn_events(session_key: str, turn_id: int) -> list | None:
