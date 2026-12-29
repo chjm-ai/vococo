@@ -308,6 +308,55 @@ async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(('command', 'params', 'target_flag'), [
+    ('base.base-create', {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
+                          'fields': [{'name': '编号', 'type': 'text'}, {'name': '主图', 'type': 'attachment'}]},
+     '--folder-token=FolderA'),
+    ('base.table-create', {'base-token': 'BaseA', 'name': '产品',
+                           'fields': [{'name': '编号', 'type': 'text'}]}, '--base-token=BaseA'),
+    ('base.field-create', {'base-token': 'BaseA', 'table-id': 'tblA',
+                           'json': [{'name': '主图', 'type': 'attachment'}]}, '--table-id=tblA'),
+])
+async def test_bound_base_structure_create_requires_fresh_approval(setup_lark, monkeypatch, command, params, target_flag):
+    agent, _, calls = setup_lark
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    args = table_call(command, params)
+    change(agent, [binding('yue')])
+    assert (await lark_documents.execute(args))['isError']
+    approve.assert_not_awaited()
+    change(agent, [binding('yue', 'write')])
+    assert (await lark_documents.execute(args))['isError']
+    assert not calls.exists()
+    assert approve.call_args.kwargs['force_prompt'] and approve.call_args.kwargs['once_only']
+    assert approve.call_args.kwargs['direct_lark_account'] is None
+    approve.return_value = True
+    assert not (await lark_documents.execute(args))['isError']
+    argv = json.loads(calls.read_text())
+    assert argv[:7] == ['--profile', 'yue', 'base', '+' + command.split('.')[1], '--as', 'user', '--format=json']
+    assert target_flag in argv and '--yes' not in argv
+
+
+@pytest.mark.parametrize('params', [
+    {'folder-token': '../other'},
+    {'folder-token': None},
+    {'fields': '@external.json'},
+    {'fields': [{'name': '编号', 'type': 'attachment'}]},
+    {'fields': [{'name': '编号', 'type': 'text'}, {'name': '编号', 'type': 'number'}]},
+    {'fields': [{'name': '编号', 'type': 'text'}, {'name': '链接', 'type': 'formula', 'expression': '1'}]},
+    {'fields': [{'name': '编号', 'type': 'text'}] * 51},
+    {'as': 'bot'},
+])
+def test_base_structure_rejects_unscoped_or_unsupported_inputs(params):
+    from vococo.tools import lark_tables
+
+    opts = {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
+            'fields': [{'name': '编号', 'type': 'text'}], **params}
+    with pytest.raises(ValueError):
+        lark_tables.command_for(table_call('base.base-create', opts))
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("url", [
     "https://tenant.feishu.cn/wiki/WikiA?table=tblA&view=vewA",
     "https://tenant.larksuite.com/base/BaseA",

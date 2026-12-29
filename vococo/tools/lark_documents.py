@@ -378,6 +378,7 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
                      goal_guard=None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     block_patch = _BLOCK_PATCHES.get(args.get("mode")) if operation == "update" else None
+    structure_create = lark_tables.is_structure_create(operation)
     approval = danger.ApprovalReceipt()
 
     async def read_record(rid):
@@ -399,10 +400,11 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
         scoped_edit = bool(block_patch) or (remove and lark_tables.is_scoped_attachment_removal(args["table_options"]))
-        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch),
+        fresh_approval = structure_create or (goal_guard and goal_guard.needs_fresh_confirmation())
+        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch) or structure_create,
                                              immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch),
                                              receipt=approval,
-                                             **({'force_prompt': True} if goal_guard and goal_guard.needs_fresh_confirmation() else {}),
+                                             **({'force_prompt': True} if fresh_approval else {}),
                                              direct_lark_account=account if scoped_edit or _is_routine_write(args) else None):
             if goal_guard:
                 goal_guard.block(approval.notice_id)

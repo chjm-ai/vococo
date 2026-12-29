@@ -11,6 +11,11 @@ from .lark_images import MAX_BYTES, image_snapshot
 
 _BASE = "base-token table-id"
 _ATTACHMENT = f"{_BASE} record-id field-id"
+_STRUCTURE_CREATES = {
+    "base.base-create": ("name folder-token table-name fields", "", "write"),
+    "base.table-create": ("base-token name fields", "", "write"),
+    "base.field-create": (f"{_BASE} json", "", "write"),
+}
 _SHEET = "spreadsheet-token url"
 _TAB = f"{_SHEET} sheet-id sheet-name"
 _TABLE = {
@@ -23,6 +28,7 @@ _TABLE = {
     "base.record-batch-create": (f"{_BASE} json", "", "write"),
     "base.record-upload-attachment": (_ATTACHMENT, "", "upload"),
     "base.record-remove-attachment": (f"{_ATTACHMENT} file-token", "", "remove"),
+    **_STRUCTURE_CREATES,
     "sheets.workbook-info": ("", _SHEET, ""),
     "sheets.sheet-info": ("", _TAB, ""),
     "sheets.cells-get": ("range", f"{_TAB} include max-chars skip-hidden", ""),
@@ -40,7 +46,7 @@ _OPTIONAL_READS = {
     "base.view-get": (f"{_BASE} view-id", "", ""),
 }
 _SWITCHES = frozenset(_OPTIONAL_READS)
-_JSON = {"json", "cells", "writes", "styles", "filter-json", "sort-json", "values", "sheets"}
+_JSON = {"json", "cells", "writes", "styles", "filter-json", "sort-json", "values", "sheets", "fields"}
 _LIST = {"file-token", "field-id"}
 _BOOL = {"skip-hidden", "allow-overwrite", "include-row-prefix"}
 _INT = {"offset", "limit", "max-chars", "row-count", "col-count", "index", "count"}
@@ -217,6 +223,46 @@ def is_routine_write(command: str, options: dict) -> bool:
     return all(_plain_value(value) for row in _batch_rows(command, options["json"]) for value in row.values())
 
 
+def is_structure_create(command) -> bool:
+    return isinstance(command, str) and command in _STRUCTURE_CREATES
+
+
+def _structure_name(value) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= 100 and value == value.strip()
+            and value.isprintable() and not value.startswith('@'))
+
+
+def _basic_field(field) -> bool:
+    if not isinstance(field, dict) or not _structure_name(field.get('name')):
+        return False
+    kind = field.get('type')
+    if kind not in ('text', 'number', 'attachment'):
+        return False
+    if set(field) == {'name', 'type'}:
+        return True
+    return kind == 'text' and set(field) == {'name', 'type', 'style'} and field['style'] == {'type': 'url'}
+
+
+def _check_structure_create(command: str, options: dict) -> None:
+    add_fields = command == 'base.field-create'
+    if any(not _structure_name(options[key]) for key in ('name', 'table-name') if key in options):
+        raise ValueError('多维表格和数据表名称必须为 1 至 100 个可见字符。')
+    targets = {'folder-token': r'[A-Za-z0-9]{1,128}', 'base-token': r'[A-Za-z0-9]{1,128}',
+               'table-id': r'tbl[A-Za-z0-9]{1,125}'}
+    for key, pattern in targets.items():
+        if key in options and (not isinstance(options[key], str) or not re.fullmatch(pattern, options[key])):
+            raise ValueError(f'{key} 必须是明确的飞书目标标识。')
+    fields = options['json'] if add_fields else options['fields']
+    if add_fields and isinstance(fields, dict):
+        fields = [fields]
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 50 or not all(map(_basic_field, fields)):
+        raise ValueError('请提供 1 至 50 个字段定义，仅支持文本、链接、数字和附件。')
+    if len({field['name'].casefold() for field in fields}) != len(fields):
+        raise ValueError('字段名称不能重复。')
+    if not add_fields and fields[0]['type'] != 'text':
+        raise ValueError('新表的第一个字段必须是文本主字段。')
+
+
 def _lookup(args: dict) -> tuple[str, dict, str]:
     command, options = args.get("table_command"), args.get("table_options")
     if set(args) - {"operation", "profile", "table_command", "table_options", "image_path"}:
@@ -242,6 +288,8 @@ def _lookup(args: dict) -> tuple[str, dict, str]:
             raise ValueError("必须明确指定一个工作表。")
     if command.startswith("base.record-batch-"):
         _batch_rows(command, options["json"])
+    if is_structure_create(command):
+        _check_structure_create(command, options)
     return command, options, mode
 
 
