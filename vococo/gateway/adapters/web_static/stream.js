@@ -439,6 +439,8 @@ function scrollDown(force, smooth=false){
     const force=scrollForce, smooth=scrollSmooth;
     scrollPending=0; scrollForce=false; scrollSmooth=false;
     if(positioningOpenedMessages){
+      // 磁盘缓存还在读取时，视口变化可能要求滚动，此时消息区仍是旧会话。
+      if(_wrapConv!==S.conv) return;
       positioningOpenedMessages=false;
       lastMessageScrollTop=m.scrollTop;
     }

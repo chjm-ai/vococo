@@ -17,8 +17,8 @@ async function cachedHistoryScenario(){
     return requests.shift();
   };
   window.fetch=(path,options)=>{
-    if(path==='/history?conv='+conv+'&before=701'){
-      return Promise.resolve(new Response(JSON.stringify({turns:[{id:700,user:'更早的问题',assistant:'更早的回复'}]})));
+    if(path==='/history?conv='+conv+'&before=663'){
+      return Promise.resolve(new Response(JSON.stringify({turns:[{id:662,user:'更早的问题',assistant:'更早的回复'}]})));
     }
     if(path!=='/history?conv='+conv) return originalFetch(path,options);
     return new Promise((resolve,reject)=>{
@@ -61,8 +61,8 @@ async function cachedHistoryScenario(){
     await abandoned;
     check(status.hidden && !displayed().includes(latest.assistant),'切走后旧请求不得污染新会话');
 
-    histCacheSet(conv,[old,pending]);
-    S.histPaging[conv]={loading:false,hasMore:true};
+    const olderCached=Array.from({length:38},(_,i)=>({...old,id:663+i}));
+    histCacheSet(conv,[...olderCached,old,pending]);
     const failedSnapshot=openConv(conv);
     (await nextRequest())(null,500);
     await failedSnapshot;
@@ -98,6 +98,35 @@ async function cachedHistoryScenario(){
     (await nextRequest())([tallOld,tallLatest]);
     await coldOpen;
     check(await settledAtBottom(),'切会话时旧内容触发的 scroll 事件不能取消初次定位');
+
+    await openConv(draft);
+    renderTurns([tallOld],draft);
+    check(await settledAtBottom(),'切换前长历史应在底部');
+    delete S.histCache[conv];
+    let finishCacheRead;
+    const originalIdbGet=idbGet, originalOverflowAnchor=messages.style.overflowAnchor;
+    idbGet=key=>key==='hist:'+conv ? new Promise(resolve=>{ finishCacheRead=resolve; }) : originalIdbGet(key);
+    // 模拟未恢复旧滚动锚点的浏览器布局，不能依赖浏览器碰巧补偿滚动位置。
+    messages.style.overflowAnchor='none';
+    try{
+      const pendingSwitch=openConv(conv);
+      // 模拟磁盘缓存未读完时，键盘/视口变化排队请求一次跟滚。
+      window.visualViewport.dispatchEvent(new Event('resize'));
+      await paint();
+      const oldTop=messages.scrollTop;
+      finishCacheRead(null);
+      // 只等 openConv 的缓存续跑，不等下一帧派发清空旧内容产生的 scroll。
+      await Promise.resolve();
+      const respond=requests.shift();
+      check(respond,'缓存读取结束后应已请求最新历史');
+      check(messages.scrollTop<oldTop,'新历史出来前旧滚动位置应被收回');
+      respond([tallOld,tallLatest]);
+      await pendingSwitch;
+      check(await settledAtBottom(),'视口变化不能提前结束新会话的首次定位');
+    }finally{
+      idbGet=originalIdbGet;
+      messages.style.overflowAnchor=originalOverflowAnchor;
+    }
 
     for(const mode of ['append','reading','unchanged']){
       histCacheSet(conv,[tallOld]);
