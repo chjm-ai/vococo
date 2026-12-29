@@ -270,3 +270,135 @@ $("#findInput").onkeydown=e=>{
     else findGo(e.shiftKey?-1:1);
   }else if(e.key==="Escape"){ e.preventDefault(); closeFind(); }
 };
+
+// 只索引已加载的用户气泡。历史回合包在 turn-block 里，新发出的气泡直接挂在 wrap 下。
+const turnNav=(()=>{
+  const nav=$("#turnNav"), ticks=$("#turnTicks"), list=$("#turnList");
+  const box=$("#messages"), wrap=$("#wrap"), main=$("#chatMain"), composer=$("#composer");
+  let rows=[], current=-1, frame=0, readLine=0, selected=null;
+
+  function close(){
+    if(list.hidden) return false;
+    ticks.tabIndex=0;
+    if(list.contains(document.activeElement)) ticks.focus({preventScroll:true});
+    ticks.setAttribute("aria-expanded","false");
+    list.hidden=true;
+    list.replaceChildren();
+    return true;
+  }
+  function label(row){
+    const text=row.querySelector(".user-message-text")?.textContent.trim();
+    if(text) return text.slice(0,160).replace(/\s+/g," ");
+    if(row.querySelector(".imgs")) return "图片";
+    if(row.querySelector(".auds")) return "语音";
+    if(row.querySelector(".vids")) return "视频";
+    return "附件";
+  }
+  function jump(row){
+    close();
+    if(!wrap.contains(row)) return;
+    stopMessageScroll();
+    _chatAnchor=null;
+    followMessageBottom=false;
+    box.scrollTop+=row.getBoundingClientRect().top-readLine;
+    // 多个短回合可能都只能滚到同一个底部，手动滚动前保留选中的那一条。
+    selected={top:box.scrollTop,index:rows.indexOf(row)};
+    if(box.scrollTop>0) lastMessageScrollTop=box.scrollTop;
+    syncCurrent();
+    updateScrollBtn();
+  }
+  function makeItem(row){
+    const button=el("button"), text=el("span");
+    button.type="button";
+    text.textContent=label(row);
+    button.append(text);
+    button.onclick=()=>jump(row);
+    return button;
+  }
+  function open(keyboard){
+    if(nav.hidden || !list.hidden) return;
+    list.replaceChildren(...rows.map(makeItem));
+    list.children[current].setAttribute("aria-current","location");
+    ticks.tabIndex=-1;
+    list.hidden=false;
+    ticks.setAttribute("aria-expanded","true");
+    const active=list.children[current];
+    list.scrollTop=active.offsetTop+(active.offsetHeight-list.clientHeight)/2;
+    if(keyboard) active.focus({preventScroll:true});
+  }
+  function syncCurrent(){
+    if(nav.hidden) return;
+    // 长对话滚动时只二分查找阅读线前最后一条提问，不逐个测量全部气泡。
+    let lo=0, hi=rows.length;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      if(rows[mid].getBoundingClientRect().top<=readLine+1) lo=mid+1;
+      else hi=mid;
+    }
+    const atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<=1;
+    if(selected && selected.top!==box.scrollTop) selected=null;
+    const next=selected?.index ?? (atEnd ? rows.length-1 : Math.max(0,lo-1));
+    if(next===current) return;
+    list.querySelector("[aria-current]")?.removeAttribute("aria-current");
+    current=next;
+    list.children[current]?.setAttribute("aria-current","location");
+    const mark=Math.round(current*(ticks.childElementCount-1)/(rows.length-1));
+    ticks.querySelector(".current")?.classList.remove("current");
+    ticks.children[mark].classList.add("current");
+  }
+  function layout(){
+    frame=0;
+    const rect=main.getBoundingClientRect();
+    const top=Math.max(findVisTop(),box.getBoundingClientRect().top);
+    const height=composer.getBoundingClientRect().top-top;
+    nav.hidden=rows.length<2 || height<120 || !rect.width || box.scrollHeight<=box.clientHeight+1;
+    if(nav.hidden){ close(); return; }
+    readLine=top+height/5;
+    nav.style.top=top-rect.top+height/2+"px";
+    nav.style.setProperty("--turn-room",height*0.8+"px");
+    nav.style.setProperty("--turn-width",Math.max(0,rect.width-24)+"px");
+    // 超长会话收起时等比例采样刻度，展开仍显示全部提问。
+    const count=Math.min(rows.length,24,Math.floor(height/10));
+    if(count!==ticks.childElementCount){
+      ticks.replaceChildren(...Array.from({length:count},()=>el("i")));
+      current=-1;
+    }
+    syncCurrent();
+  }
+  function schedule(){ if(!frame) frame=requestAnimationFrame(layout); }
+  function collect(){
+    const next=[...wrap.querySelectorAll(":scope > .row.me, :scope > .turn-block > .row.me")];
+    if(next.length===rows.length && next.every((row,i)=>row===rows[i])) return;
+    const added=next.length-rows.length;
+    if(!list.hidden && added>0 && rows.every((row,i)=>row===next[i+added])){
+      // 分页返回时保留原按钮和焦点，避免把指针下的条目换成另一轮。
+      const first=list.firstElementChild, offset=first.offsetTop;
+      list.prepend(...next.slice(0,added).map(makeItem));
+      list.scrollTop+=first.offsetTop-offset;
+    }else{
+      close();
+      nav.hidden=true;
+    }
+    rows=next;
+    selected=null;
+    current=-1;
+    schedule();
+  }
+  new MutationObserver(collect).observe(wrap,{childList:true});
+  const resize=new ResizeObserver(schedule);
+  [box,wrap,composer,$("header.bar"),main].forEach(node=>resize.observe(node));
+  box.addEventListener("scroll",syncCurrent,{passive:true});
+  nav.onpointerenter=e=>{ if(e.pointerType==="mouse") open(false); };
+  nav.onpointerleave=e=>{ if(e.pointerType==="mouse" && !list.contains(document.activeElement)) close(); };
+  ticks.onclick=e=>open(e.detail===0);
+  document.addEventListener("pointerdown",e=>{ if(!nav.contains(e.target)) close(); });
+  nav.addEventListener("focusout",e=>{ if(!nav.contains(e.relatedTarget)) close(); });
+  list.onkeydown=e=>{
+    if(e.key!=="ArrowUp" && e.key!=="ArrowDown") return;
+    e.preventDefault();
+    const next=e.key==="ArrowUp" ? e.target.previousElementSibling : e.target.nextElementSibling;
+    next?.focus();
+  };
+  collect();
+  return {close};
+})();

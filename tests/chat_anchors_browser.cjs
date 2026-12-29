@@ -87,7 +87,18 @@ const assert=require('node:assert/strict');
     await earlier;
     await page.waitForFunction(()=>!S.histPaging.main.loading);
     assert.equal(cursors.length,1,'滚到顶部才加载一页更早记录');
+    await page.locator('#turnTicks').hover();
+    assert.equal(await page.locator('#turnList button').count(),await page.locator('#wrap .row.me').count(),'目录包含已加载的全部提问');
+    const target=page.locator('#turnList button').nth(3), question=await target.textContent();
+    await target.click();
+    await page.waitForFunction(()=>$('#turnList').hidden && !followMessageBottom);
+    await page.locator('#turnTicks').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#turnList [aria-current]').textContent(),question,'重新展开定位到刚才选中的问题');
+    await page.keyboard.press('Escape');
+    assert.ok(await page.locator('#turnList').isHidden());
     await page.evaluate(()=>openConv('local-scroll-test'));
+    assert.ok(await page.locator('#turnNav').isHidden(),'空会话不残留旧对话刻度');
     await page.evaluate(()=>openConv('main'));
     await page.waitForTimeout(200);
     await page.waitForFunction(()=>{

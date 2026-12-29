@@ -1833,6 +1833,7 @@ window.vococoKeyboard = (()=>{
     if([...document.querySelectorAll('.artifact-menu-panel:not([hidden])')].some(visible)){
       closeArtifactMenus({type:"keydown",key:"Escape"}); return true;
     }
+    if(typeof turnNav!=="undefined" && turnNav.close()) return true;
     if(typeof FIND!=="undefined" && FIND.open){ closeFind(); return true; }
     if(visible($("#docPreview"))){ closeDocPreview(); return true; }
     if($("#sidebar").classList.contains("open")){ closeSidebar(); $("#messages").focus({preventScroll:true}); return true; }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -119,7 +120,8 @@ async def test_history_paging_has_loading_indicator(static_app):
     assert "setEarlierHistoryLoading(true)" in html
     assert "setEarlierHistoryLoading(Boolean(S.histPaging[S.conv]?.loading))" in html
     styles = (Path(__file__).parents[1] / "vococo/gateway/adapters/web_static/styles.css").read_text(encoding="utf-8")
-    assert "#historyLoading.on{display:flex}" in styles
+    # 允许和最新消息提示共用同一条规则。
+    assert re.search(r"#historyLoading\.on\s*(?:,[^{}]+)?\{\s*display:\s*flex\s*[;}]", styles)
     assert ".hloadspin" in styles
 
 

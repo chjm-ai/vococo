@@ -622,7 +622,8 @@ function ensureStream(t0){
   resumeStreamTimer(S.stream);  // 状态行的耗时计数每秒走字;流被任何路径丢弃(完成/切会话)都会自行停表,不泄漏
   renderStatus();  // 初始即显示"💭 思考中…"动画
   updateSendBtn();
-  scrollDown(true); return S.stream;
+  // 发送、打开会话时已安排滚底；从缓冲重建气泡不能覆盖用户刚选的阅读位置。
+  scrollDown(); return S.stream;
 }
 // 给流式状态对象挂一个走字计时器(新建/从快照接回来都用这个),旧表已在挂之前 clearInterval 过
 function resumeStreamTimer(s){
