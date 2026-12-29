@@ -128,18 +128,46 @@ async function cachedHistoryScenario(){
       messages.style.overflowAnchor=originalOverflowAnchor;
     }
 
-    for(const mode of ['append','reading','unchanged']){
+    const startReading=async()=>{
+      await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+      messages.scrollTop=300;
+      await paint();
+      check(!followMessageBottom,'主动上翻后应停止跟随');
+      return messages.scrollTop;
+    };
+    for(const mode of ['append','reading','unchanged','append-layout','retry-layout','retry-reading-layout']){
       histCacheSet(conv,[tallOld]);
       const opened=openConv(conv), respond=await nextRequest();
       check(await settledAtBottom(),'先定位到缓存末尾');
-      if(mode==='reading'){
-        await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
-        messages.scrollTop=300;
-        await paint();
+      let previous=mode==='reading' ? await startReading() : messages.scrollTop;
+      const flushStatusLayout=mode.endsWith('-layout');
+      const originalSetStatus=setLatestHistoryStatus;
+      if(flushStatusLayout) setLatestHistoryStatus=state=>{
+        originalSetStatus(state);
+        if(!state) void messages.scrollTop;  // 提示收起时浏览器可能立即重算布局和滚动范围。
+      };
+      try{
+        if(mode.startsWith('retry-')){
+          respond(null,500);
+          await opened;
+          check(status.dataset.state==='error' && await settledAtBottom(),'刷新失败后应保留提示并停在缓存末尾');
+          if(mode==='retry-reading-layout') previous=await startReading();
+          const retry=reloadHistory(true);
+          (await nextRequest())([tallOld,tallLatest]);
+          await retry;
+        }else{
+          respond(mode==='unchanged'?[tallOld]:[tallOld,tallLatest]);
+          await opened;
+        }
+      }finally{ setLatestHistoryStatus=originalSetStatus; }
+      if(flushStatusLayout){
+        check(status.hidden && $('#wrap [data-tid="'+latest.id+'"]'),'应补齐最新回复并收起加载提示');
+        if(mode==='retry-reading-layout'){
+          await paint();
+          check(Math.abs(messages.scrollTop-previous)<=1,'重试成功不能拉走正在读旧消息的用户');
+        }else check(await settledAtBottom(),'加载提示收起不应把会话留在倒数第二条回复');
+        continue;
       }
-      const previous=messages.scrollTop;
-      respond(mode==='unchanged'?[tallOld]:[tallOld,tallLatest]);
-      await opened;
       if(mode==='append') scrollDown(true);  // 同帧流式重放也会请求跟随底部。
       await frame();
       if(mode==='append' && !reduced){
@@ -161,6 +189,8 @@ async function cachedHistoryScenario(){
       else check(await settledAtBottom(),'跟随模式应落在最新消息底部');
     }
     if(!reduced){
+      scrollDown(true);
+      check(await settledAtBottom(),'开始动画打断用例前应先回到底部');
       messages.scrollTop-=20;
       lastMessageScrollTop=messages.scrollTop;
       scrollDown(true,true);

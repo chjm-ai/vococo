@@ -2342,7 +2342,6 @@ async function openConv(conv, silentGroup, inCall=false){
       const d=await readOpeningHistory(conv, ctl);
       if(!owns()) return;  // 连点同会话锚点也只接受最新一次
       $("#convLoading").classList.remove("on");
-      setLatestHistoryStatus();
       const turns=cacheLatestHistory(conv,d);
       // renderTurns 内部按轮 diff,没变的轮直接跳过——不用再在这里整包比对一次
       const lastCachedId=cachedTurns?.at(-1)?.id;
@@ -2351,6 +2350,8 @@ async function openConv(conv, silentGroup, inCall=false){
         checklist:d.checklist, preserveScroll:showingCached && !followMessageBottom,
         smoothScroll:appendedReply && !scrollForce,  // 缓存还没完成初次定位时不要从会话顶部起滚。
       });
+      // 先补齐再收起提示，否则浏览器可能先收缩滚动范围，把自动跟滚误判成用户上翻。
+      setLatestHistoryStatus();
     }catch(e){
       // 被新一轮打开中止(切走了)→ 骨架屏/流式门控归新一轮管,别在这里动
       if(!owns()) return;
@@ -2431,8 +2432,9 @@ async function reloadHistory(force){
       refreshEventSidebar({conv});
     }
     const turns=cacheLatestHistory(conv,d);
+    const preserveScroll=$("#latestHistoryStatus").dataset.state==="error" && !followMessageBottom;
+    renderTurns(turns, conv, {preserveScroll});  // 先补齐历史，再收起上次加载失败的提示。
     if(S.histLoading!==conv) setLatestHistoryStatus();
-    renderTurns(turns, conv);  // 内部按轮 diff,没变的轮直接跳过
     if(S.historyRefreshPending) delete S.historyRefreshPending[conv];
     return {lastTurnId:d.turns[d.turns.length-1]?.id};  // 已读请求只能覆盖确实展示过的消息。
   }catch(e){}
