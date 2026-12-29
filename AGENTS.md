@@ -21,6 +21,7 @@ config.py 路径/常量;providers.py 多供应商切换
 合并前先调 `code-reviewer` 子代理(Agent 工具,干净上下文只读评审,见 core/reviewer.py)看一遍本分支改动,
 标「确认」的问题修完再合并;纯文案/样式微调可跳过。
 改完代码直接提交并合并回 main(`zsh deploy/merge-main.sh`);若改动涉及后端(core/gateway/cron/tools 等非纯前端代码),提交合并后要询问主人是否顺便重启(`restart_self`)。
+飞书例外：仅更新 `vococo/lark_worker/` 的文档、表格操作和参数时，按 OPERATIONS.md「飞书独立发布与回退」测试、评审、合并并核对实时菜单，不重启主服务。宿主权限及协议变动仍按原流程。
 
 **大改动合并后顺手推 GitHub**(`git push origin main`,远端 `chjm-ai/vococo`):
 - 算「大改动」:新增文件/模块、新接口或数据结构、跨多个文件的重构、依赖变更、

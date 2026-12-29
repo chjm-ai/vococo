@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from vococo.lark_worker import documents
 from vococo.tools import lark_documents as lark
 
 
@@ -33,7 +34,7 @@ def anyio_backend():
 ])
 def test_rejects_commands_files_and_invalid_parameters(args):
     with pytest.raises(ValueError):
-        lark.command_for(args)
+        documents.command_for(args)
 
 
 @pytest.mark.parametrize("invalid", [
@@ -45,27 +46,27 @@ def test_rejects_commands_files_and_invalid_parameters(args):
 ])
 def test_block_delete_rejects_implicit_ranges_roots_and_content(invalid):
     with pytest.raises(ValueError):
-        lark.command_for({"operation": "update", "doc": "doc123", "mode": "block_delete",
+        documents.command_for({"operation": "update", "doc": "doc123", "mode": "block_delete",
                           "revision_id": 9, **invalid})
 
 
 def test_scoped_document_reads_and_block_patch_argv():
-    argv, _ = lark.command_for({"operation": "fetch", "doc": "doc123", "scope": "section", "detail": "with-ids",
+    argv, _ = documents.command_for({"operation": "fetch", "doc": "doc123", "scope": "section", "detail": "with-ids",
                                 "start_block_id": "blkA", "context_before": 1, "context_after": 2})
     assert argv[argv.index("--context-before") + 1:] == ["1", "--context-after", "2", "--max-depth", "-1"]
     update = {"operation": "update", "doc": "doc123", "start_block_id": "blkA", "end_block_id": "blkB"}
     with pytest.raises(ValueError, match="revision_id"):
-        lark.command_for({**update, "mode": "block_delete"})
-    argv, content = lark.command_for({**update, "mode": "block_delete", "revision_id": 9})
+        documents.command_for({**update, "mode": "block_delete"})
+    argv, content = documents.command_for({**update, "mode": "block_delete", "revision_id": 9})
     assert argv == ["docs", "+update", "--as", "user", "--doc", "doc123", "--command", "block_delete",
                     "--end-block-id", "blkB", "--start-block-id", "blkA", "--revision-id", "9"]
     assert content == ""
     replace = {**update, "mode": "block_replace", "revision_id": 9}
-    argv, content = lark.command_for({**replace, "content": "## 改过的段落"})
+    argv, content = documents.command_for({**replace, "content": "## 改过的段落"})
     assert argv[-4:] == ["--doc-format", "markdown", "--content", "-"]
     assert content == "## 改过的段落"
     with pytest.raises(ValueError, match="纯 Markdown"):
-        lark.command_for({**replace, "content": '<source path="@secret.mp4"/>'})
+        documents.command_for({**replace, "content": '<source path="@secret.mp4"/>'})
 
 
 @pytest.mark.parametrize(("operation", "mode", "routine"), [
@@ -80,7 +81,7 @@ def test_document_write_review_matrix(operation, mode, routine):
 
 
 def test_content_is_stdin_not_cli_file_expansion():
-    argv, content = lark.command_for({"operation": "create", "title": "标题", "content": "正文\n$(whoami)"})
+    argv, content = documents.command_for({"operation": "create", "title": "标题", "content": "正文\n$(whoami)"})
     assert argv[:2] == ["docs", "+create"]
     assert argv[argv.index("--content") + 1] == "-"
     assert "$(whoami)" not in argv

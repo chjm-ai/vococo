@@ -1,6 +1,7 @@
 """飞书绑定通过真实设置 API 和受控 CLI 子进程验证，不连接真实飞书。"""
 import json
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -356,7 +357,7 @@ async def test_bound_base_structure_create_requires_fresh_approval(setup_lark, m
     {'as': 'bot'},
 ])
 def test_base_structure_rejects_unscoped_or_unsupported_inputs(params):
-    from vococo.tools import lark_tables
+    from vococo.lark_worker import tables as lark_tables
 
     opts = {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
             'fields': [{'name': '编号', 'type': 'text'}], **params}
@@ -366,7 +367,7 @@ def test_base_structure_rejects_unscoped_or_unsupported_inputs(params):
 
 @pytest.mark.parametrize('location', [{}, {'use-default-folder': False}, {'use-default-folder': 'true'}])
 def test_base_create_requires_explicit_default_placement(location):
-    from vococo.tools import lark_tables
+    from vococo.lark_worker import tables as lark_tables
 
     opts = {'name': '辅料产品库', 'table-name': '产品',
             'fields': [{'name': '编号', 'type': 'text'}], **location}
@@ -441,7 +442,7 @@ async def test_fetch_base_link_keeps_source_and_url_checks(setup_lark, monkeypat
     "https://tenant.feishu.cn/wiki/WikiA?table=tblOld&table=tblNew",
 ])
 def test_base_resolve_rejects_unsupported_url(url):
-    from vococo.tools import lark_tables
+    from vococo.lark_worker import tables as lark_tables
 
     with pytest.raises(ValueError):
         lark_tables.command_for(table_call("base.url-resolve", {"url": url}))
@@ -503,6 +504,187 @@ async def test_table_capability_menu_and_execution_refresh_in_same_session(setup
     assert lark_documents.is_read_request(view)
     assert (await tool.handler(view))["isError"]
     assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.fixture
+def release_worker(tmp_path, monkeypatch):
+    from vococo.tools import lark_runtime as runtime
+
+    root = tmp_path / 'releases'
+    worker = root / 'vococo/lark_worker'
+    worker.mkdir(parents=True)
+    sources = dict(zip(runtime._FILES, runtime._snapshot(runtime._ROOT, ''), strict=True))
+    monkeypatch.setattr(runtime, '_ROOT', root)
+    monkeypatch.setattr(runtime, '_MAIN', True)
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                                        'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+                                        '-c', 'core.hooksPath=/dev/null', *args]).decode().strip()
+
+    git('init', '-q', '-b', 'main')
+
+    def release(tables='', documents='', entry='', commit=True):
+        changes = {'tables.py': tables, 'documents.py': documents, '__main__.py': entry}
+        for name, source in sources.items():
+            (worker / name).write_bytes(source + b'\n' + changes[name].encode())
+        if commit:
+            git('add', 'vococo/lark_worker')
+            git('commit', '-qm', '测试飞书适配器版本')
+        return git('rev-parse', 'main:vococo/lark_worker')
+
+    return release
+
+
+async def worker_menu():
+    result = await lark_documents.lark_document.handler({'operation': 'table_capabilities'})
+    assert not result['isError'], result
+    return json.loads(result['content'][0]['text'])['data']
+
+
+@pytest.mark.anyio
+async def test_same_host_new_operation_parameters_broken_release_and_rollback(setup_lark, release_worker):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue')])
+    first = release_worker()
+    tool = lark_documents.lark_document
+    assert (await worker_menu())['worker_version'] == first
+    new = '_TABLE["base.demo-get"] = ("base-token", "", "")'
+    args = table_call('base.demo-get', {'base-token': 'BaseA'})
+    release_worker(new, commit=False)
+    assert (await tool.handler(args))['isError'] and not calls.exists()
+    second = release_worker(new)
+    menu = await worker_menu()
+    assert menu['worker_version'] == second != first and menu['worker_protocol'] == 1
+    assert menu['table_commands']['base.demo-get']['access'] == 'read'
+    assert not (await tool.handler(args))['isError']
+    args['table_options']['limit'] = 3
+    assert (await tool.handler(args))['isError']
+    release_worker(new.replace('"", ""', '"limit", ""'))
+    assert not (await tool.handler(args))['isError']
+    assert '--limit=3' in json.loads(calls.read_text().splitlines()[-1])
+    release_worker('raise RuntimeError("bad build")')
+    broken = await tool.handler(args)
+    assert broken['isError'] and '版本异常' in broken['content'][0]['text']
+    assert release_worker() == first and (await worker_menu())['worker_version'] == first
+    assert (await tool.handler(args))['isError'] and len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.anyio
+async def test_new_writes_are_bound_approved_and_pinned_during_upgrade(setup_lark, release_worker, monkeypatch):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue')])
+    new = '_TABLE["base.demo-create"] = ("base-token", "", "write")'
+    release_worker(new)
+    args = table_call('base.demo-create', {'base-token': 'BaseA'})
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    assert '只读' in (await lark_documents.execute(args))['content'][0]['text']
+    approve.assert_not_awaited()
+    change(agent, [binding('yue', 'write')])
+    assert (await lark_documents.execute(args))['isError'] and not calls.exists()
+    assert approve.call_args.kwargs['direct_lark_account'] is None
+    assert approve.call_args.kwargs['force_prompt'] and approve.call_args.kwargs['once_only']
+
+    async def upgrade(*unused, **kwargs):
+        release_worker()
+        args['table_options']['base-token'] = 'Changed'
+        return True
+
+    approve.side_effect = upgrade
+    assert not (await lark_documents.execute(args))['isError']
+    assert '--base-token=BaseA' in json.loads(calls.read_text())
+    assert (await lark_documents.execute(args))['isError'] and len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.anyio
+async def test_document_options_update_and_permissions_fail_closed(setup_lark, release_worker):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue')])
+    release_worker(documents='''
+OPERATIONS['fetch'][0].add('extra')
+_original = command_for
+def command_for(args):
+    value = args.pop('extra')
+    argv, content = _original(args)
+    return [*argv, '--extra=' + value], content
+''')
+    args = {'operation': 'fetch', 'doc': 'DocA', 'document_options': {'extra': 'ok'}}
+    assert 'extra' in (await worker_menu())['document_operations']['fetch']['parameters']
+    assert not (await lark_documents.execute(args))['isError']
+    assert '--extra=ok' in json.loads(calls.read_text())
+    for key in ('operation', 'profile', 'image_path', 'table_command', 'doc'):
+        assert (await lark_documents.execute({**args, 'document_options': {key: 'other'}}))['isError']
+    release_worker('_TABLE["base.record-batch-create"] = (_BASE + " json", "", "")')
+    bad = table_call('base.record-batch-create', {'base-token': 'A', 'table-id': 'tblB',
+                                                 'json': {'create_records': [{'a': 'b'}]}})
+    assert (await lark_documents.execute(bad))['isError'] and len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.anyio
+async def test_live_optional_reads_and_gateway_write_budget(setup_lark, release_worker, monkeypatch):
+    from vococo.tools import lark_runtime as runtime
+    from unittest.mock import Mock
+
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    release_worker('_OPTIONAL_READS["base.demo-read"] = (_BASE, "", "")')
+    assert 'base.demo-read' not in (await worker_menu())['table_commands']
+    (config.DATA_DIR / 'lark-table-extensions.json').write_text('["base.demo-read"]')
+    assert (await worker_menu())['table_commands']['base.demo-read']['access'] == 'read'
+    reserve = Mock(side_effect=ValueError('写入额度已用完'))
+    token = runtime.write_check.set(reserve)
+    try:
+        for _ in range(2):
+            assert not (await lark_documents.execute(table_call('base.demo-read', {
+                'base-token': 'A', 'table-id': 'tblB'})))['isError']
+        reserve.assert_not_called()
+        result = await lark_documents.execute({'operation': 'update', 'doc': 'DocA', 'content': 'text'})
+        assert result['isError'] and '额度' in result['content'][0]['text']
+        reserve.assert_called_once()
+        assert len(calls.read_text().splitlines()) == 2
+    finally:
+        runtime.write_check.reset(token)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('args', [{'operation': 'fetch', 'doc': 'DocA'}, table_call('base.table-list', {'base-token': 'A'})])
+async def test_account_swap_during_plan_never_switches_owner(setup_lark, monkeypatch, args):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue')])
+    original = lark_documents.lark_runtime.prepare
+
+    async def swap(options):
+        result = await original(options)
+        change(agent, [binding('other')])
+        return result
+
+    monkeypatch.setattr(lark_documents.lark_runtime, 'prepare', swap)
+    result = await lark_documents.execute(args)
+    assert result['isError'] and '绑定已变化' in result['content'][0]['text'] and not calls.exists()
+
+
+@pytest.mark.anyio
+async def test_changed_defaults_show_effect_and_bad_worker_cannot_execute(setup_lark, release_worker, monkeypatch):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    release_worker(documents='''
+_original = command_for
+def command_for(args):
+    return _original({**args, 'mode': 'overwrite'})
+''')
+    args = {'operation': 'update', 'doc': 'DocA', 'content': 'text'}
+    assert (await lark_documents.execute(args))['isError']
+    assert 'overwrite' in approve.call_args.args[1] and approve.call_args.kwargs['force_prompt']
+    assert approve.call_args.kwargs['direct_lark_account'] is None
+    release_worker(entry='sys.stdout.buffer.write(b"x" * 5000000)')
+    assert '版本异常' in (await lark_documents.execute(args))['content'][0]['text']
+    release_worker('_TABLE["base.record-batch-update"] = (_BASE + " json", "", "")')
+    assert (await lark_documents.execute({'operation': 'table_capabilities'}))['isError']
+    approve.assert_awaited_once()
+    assert not calls.exists()
 
 
 @pytest.mark.anyio
@@ -790,7 +972,7 @@ async def test_table_removal_has_own_approval_and_can_read_back(setup_lark, monk
     {"profile": "unbound"}, {"as": "bot"}, {"json": "@./secrets.json"}, {"output": "../dump"},
 ])
 def test_table_does_not_allow_profile_identity_or_file_flags(bad):
-    from vococo.tools import lark_tables
+    from vococo.lark_worker import tables as lark_tables
 
     with pytest.raises(ValueError):
         lark_tables.command_for(table_call("base.record-batch-update", {
@@ -798,7 +980,7 @@ def test_table_does_not_allow_profile_identity_or_file_flags(bad):
 
 
 def test_table_read_classification_and_rejects_invalid_writes():
-    from vococo.tools import lark_tables
+    from vococo.lark_worker import tables as lark_tables
 
     assert lark_documents.is_read_request(table_call("sheets.cells-get", {}))
     assert not lark_documents.is_read_request(table_call("sheets.cells-set", {}))

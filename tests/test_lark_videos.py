@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from vococo.lark_worker import documents
 from vococo.tools import lark_documents as lark
 
 
@@ -21,7 +22,7 @@ def video_request():
 
 
 def test_video_command_only_inserts_controlled_preview(video_request):
-    argv, content = lark.command_for(video_request)
+    argv, content = documents.command_for(video_request)
     assert argv[argv.index("--command") + 1] == "block_insert_after"
     assert argv[argv.index("--block-id") + 1] == "blk123"
     assert content == ('<figure view-type="Preview"><source path="@./video.mp4" '

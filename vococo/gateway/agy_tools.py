@@ -433,7 +433,7 @@ def _publishes_handoff_context(source: str, cwd: str | None, *, directory: bool)
 
 async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
     from ..tools import danger
-    from ..tools.lark_documents import is_read_request
+    from ..tools import lark_runtime
     from .agy_trial import VOCOCO_MCP_READ, VOCOCO_MCP_WRITE, _APPROVAL_SECRET, _AUTH_HEADER, _approve_vococo_tool
     from .settings_store import vococo_enabled
     from referencing import Registry
@@ -466,15 +466,22 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
             return _result("本轮已结束或工具已关闭，操作未执行。", error=True)
         if not _brain_available(binding, name):
             return _result("后台进度会自动回传，或该工具已被禁用，本次未执行。", error=True)
-        read_only = internal and (name in (*_READ, *VOCOCO_MCP_READ, "inspect_agent_access")
-                                  or (name == "lark_document" and is_read_request(args)))
-        if not read_only:
-            fingerprint = _fingerprint(name, args)
+        deferred_lark = internal and name == 'lark_document'
+        read_only = internal and name in (*_READ, *VOCOCO_MCP_READ, 'inspect_agent_access')
+        fingerprint = _fingerprint(name, args) if not read_only or deferred_lark else None
+
+        def reserve_write():
             if fingerprint in binding.writes:
-                return _result("本轮已请求相同操作，请先核对结果，不要重复提交。", error=True)
+                raise ValueError('本轮已请求相同操作，请先核对结果，不要重复提交。')
             if len(binding.writes) >= 32:
-                return _result("本轮写操作已到上限。", error=True)
+                raise ValueError('本轮写操作已到上限。')
             binding.writes.add(fingerprint)
+
+        if not read_only and not deferred_lark:
+            try:
+                reserve_write()
+            except ValueError as exc:
+                return _result(str(exc), error=True)
         guard = await danger.pretool_guard_hook(
             {"tool_name": f"mcp__{'vococo' if internal else binding.server_name}__{name}", "tool_input": args}, "", None)
         if guard.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
@@ -500,6 +507,12 @@ async def _invoke(binding: _Binding, name: str, args: dict) -> dict:
         if binding.external:
             result = await tool.handler(args, is_current=lambda: (
                 _active(binding) and external_is_enabled(binding.session_key, binding.external)))
+        elif deferred_lark:
+            token = lark_runtime.write_check.set(reserve_write)
+            try:
+                result = await tool.handler(args)
+            finally:
+                lark_runtime.write_check.reset(token)
         else:
             result = await tool.handler(args)
             if name == "prepare_repository" and binding.repository_setup is not None:

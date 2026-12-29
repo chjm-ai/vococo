@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import hashlib
-from html import escape
+from copy import deepcopy
 from pathlib import Path
 
 from .lark_images import image_snapshot
@@ -19,7 +19,8 @@ from claude_agent_sdk import tool
 
 from ..core import lark_accounts
 from ..core.lark_errors import LarkError, SCOPE_CONFIRMATION
-from . import danger, lark_tables
+from .lark_doc_policy import document_ref
+from . import danger, lark_doc_policy, lark_runtime, lark_tables
 from .lark_videos import video_snapshot
 
 _lock = asyncio.Lock()
@@ -45,194 +46,13 @@ def is_read_request(args: dict) -> bool:
     return isinstance(operation, str) and operation in READ_OPERATIONS
 
 
-def document_ref(value: str) -> str:
-    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9]+", value):
-        return value
-    if not isinstance(value, str):
-        raise ValueError("文档标识必须是 token 或飞书 HTTPS 文档链接")
-    url = urlsplit(value)
-    host = url.hostname or ""
-    trusted = any(host == domain or host.endswith("." + domain) for domain in ("feishu.cn", "larksuite.com"))
-    if (url.scheme != "https" or not trusted or url.username or url.password or url.port
-            or not re.fullmatch(r"/(docx|wiki)/[A-Za-z0-9]+/?", url.path)):
-        raise ValueError("只接受飞书 HTTPS 文档链接或字母数字 token")
-    # 上游按字符串寻找 /wiki/ 或 /docx/；只把已校验的路径交给 CLI。
-    return f"https://{host}{url.path}"
-
-
-def _text(args: dict, key: str, *, required=False) -> str:
-    value = args.get(key, "")
-    if not isinstance(value, str) or "\0" in value or len(value) > 200_000:
-        raise ValueError(f"{key} 必须是长度不超过20万的文本")
-    if required and not value.strip():
-        raise ValueError(f"缺少 {key}")
-    return value
-
-
-def _choice(args: dict, key: str, choices: tuple, default: str) -> str:
-    value = args.get(key, default)
-    if value not in choices:
-        raise ValueError(f"{key} 只支持 {' / '.join(choices)}")
-    return value
-
-
-def _fetch(args: dict) -> tuple[list[str], str]:
-    argv = ["docs", "+fetch", "--doc", document_ref(args.get("doc")), "--as", "user"]
-    argv += ["--detail", _choice(args, "detail", ("simple", "with-ids", "full"), "simple")]
-    scope = _choice(args, "scope", ("all", "outline", "keyword", "section", "range"), "all")
-    if scope != "all":
-        argv += ["--scope", scope]
-    for key in ("keyword", "start_block_id", "end_block_id"):
-        if key in args:
-            argv += ["--" + key.replace("_", "-"), _text(args, key, required=True)]
-    if scope == "keyword" and not args.get("keyword"):
-        raise ValueError("keyword 范围需要 keyword")
-    if scope in ("section", "range") and not args.get("start_block_id"):
-        raise ValueError("章节或区间需要 start_block_id")
-    depth = args.get("max_depth", -1)
-    if type(depth) is not int or not -1 <= depth <= 20:
-        raise ValueError("max_depth 必须是 -1 至20的整数")
-    for key in ("context_before", "context_after"):
-        if key in args:
-            value = args[key]
-            if scope not in {"section", "range", "keyword"} or type(value) is not int or not 0 <= value <= 20:
-                raise ValueError(f"{key} 仅用于 section、range、keyword 范围，必须是 0 至20的整数。")
-            argv += ["--" + key.replace("_", "-"), str(value)]
-    return argv + ["--max-depth", str(depth)], ""
-
-
-def _search(args: dict) -> tuple[list[str], str]:
-    query = _text(args, "query", required=True).strip()
-    page_size = args.get("page_size", 15)
-    if len(query) > 500 or any(ord(ch) < 32 for ch in query) or danger.redact_secrets(query) != query:
-        raise ValueError("query 必须是 500 字内的单行关键词，不能包含凭据")
-    if type(page_size) is not int or not 1 <= page_size <= 20:
-        raise ValueError("page_size 必须是 1 至 20 的整数")
-    argv = ["docs", "+search", "--as", "user", "--query=" + query, "--page-size", str(page_size)]
-    if "page_token" in args:
-        page_token = _text(args, "page_token", required=True)
-        if (len(page_token) > 4096 or any(ch.isspace() or ord(ch) < 32 for ch in page_token)
-                or danger.redact_secrets(page_token) != page_token):
-            raise ValueError("page_token 必须是飞书返回的分页标识")
-        argv.append("--page-token=" + page_token)
-    return argv, ""
-
-
-def _block_id(args: dict) -> str:
-    value = _text(args, "block_id", required=True)
-    if not re.fullmatch(r"[A-Za-z0-9]+|0|-1", value):
-        raise ValueError("block_id 必须是单个块标识、0（开头）或 -1（末尾）")
-    return value
-
-
-def _revision(args: dict) -> list[str]:
-    revision = args.get("revision_id", -1)
-    if type(revision) is not int or revision < -1:
-        raise ValueError("revision_id 必须是 -1 或非负整数")
-    return ["--revision-id", str(revision)]
-
-
-def _image(args: dict) -> tuple[list[str], str]:
-    _text(args, "image_path", required=True)
-    attributes = {'path': '@./image.png', 'caption': _text(args, "caption")}
-    for key in ("width", "height"):
-        if key in args:
-            if type(args[key]) is not int or not 1 <= args[key] <= 10000:
-                raise ValueError(f"{key} 必须是1至10000的整数")
-            attributes[key] = str(args[key])
-    content = '<img ' + ' '.join(f'{key}="{escape(value, quote=True)}"' for key, value in attributes.items()) + '/>'
-    argv = ["docs", "+update", "--as", "user", "--doc", document_ref(args.get("doc")),
-            "--command", "block_insert_after", "--block-id", _block_id(args),
-            "--doc-format", "xml", "--content", "-"]
-    return argv + _revision(args), content
-
-
-def _video(args: dict) -> tuple[list[str], str]:
-    _text(args, "video_path", required=True)
-    title = _text(args, "title").strip() or "视频"
-    if len(title) > 100 or any(ord(ch) < 32 for ch in title) or danger.redact_secrets(title) != title:
-        raise ValueError("视频标题必须是100字内的单行文本，不能包含凭据。")
-    name = title if title.lower().endswith(".mp4") else title + ".mp4"
-    content = f'<figure view-type="Preview"><source path="@./video.mp4" name="{escape(name, quote=True)}"/></figure>'
-    argv = ["docs", "+update", "--as", "user", "--doc", document_ref(args.get("doc")),
-            "--command", "block_insert_after", "--block-id", _block_id(args),
-            "--doc-format", "xml", "--content", "-"]
-    return argv + _revision(args), content
-
-
-def _markdown(args: dict, *, allow_empty: bool = False) -> str:
-    if "content" not in args:
-        raise ValueError("缺少 content；删除匹配文字时请显式传空字符串")
-    content = _text(args, "content", required=not allow_empty)
-    if content.startswith("@") or re.search(r"<\s*[/!?]?[A-Za-z]|!\s*\[", content):
-        raise ValueError("只接受纯 Markdown 文本，不接受 XML/HTML、图片或附件资源；不能上传宿主文件")
-    return content
-
-
-def _block_patch(args: dict, mode: str) -> tuple[list[str], str]:
-    doc = document_ref(args.get("doc"))
-    keys = args.keys() & (_BLOCK_RANGE | {"block_id"})
-    if keys != {"block_id"} and keys != _BLOCK_RANGE:
-        raise ValueError("请指定一个 block_id，或成对指定同父连续范围的 start_block_id 和 end_block_id。")
-    base = urlsplit(doc).path.rstrip("/").split("/")[-1]
-    targets = []
-    for key in sorted(keys):
-        value = _text(args, key, required=True)
-        if not re.fullmatch(r"[A-Za-z0-9]{1,128}", value) or value in {"0", base}:
-            raise ValueError(f"{key} 必须是最新读取返回的真实块 ID，不接受文档根、0 或 -1。")
-        targets.extend(["--" + key.replace("_", "-"), value])
-    revision = args.get("revision_id")
-    if type(revision) is not int or revision <= 0:
-        raise ValueError("局部删除或替换必须指定最新读取返回的正整数 revision_id。")
-    argv = ["docs", "+update", "--as", "user", "--doc", doc, "--command", mode, *targets, *_revision(args)]
-    if mode == "block_delete":
-        if "content" in args:
-            raise ValueError("block_delete 不接受 content；只按块 ID 删除。")
-        return argv, ""
-    return argv + ["--doc-format", "markdown", "--content", "-"], _markdown(args)
-
-
-def _write(args: dict, operation: str) -> tuple[list[str], str]:
-    mode = args.get("mode", "append")
-    if operation == "update" and isinstance(mode, str) and mode in _BLOCK_PATCHES:
-        if "pattern" in args:
-            raise ValueError("局部块编辑不接受 pattern。")
-        return _block_patch(args, mode)
-    if args.keys() & _BLOCK_RANGE:
-        raise ValueError("start_block_id 和 end_block_id 仅用于局部块编辑。")
-    content = _markdown(args, allow_empty=operation == "update" and mode == "str_replace")
-    argv = ["docs", "+" + operation, "--as", "user", "--doc-format", "markdown", "--content", "-"]
-    if operation == "create":
-        if "title" in args:
-            argv += ["--title", _text(args, "title", required=True)]
-        if "parent_token" in args:
-            argv += ["--parent-token", document_ref(args["parent_token"])]
-        return argv, content
-    mode = _choice(args, "mode", ("append", "str_replace", "overwrite", "block_insert_after"), "append")
-    argv += ["--doc", document_ref(args.get("doc")), "--command", mode]
-    if mode == "str_replace":
-        argv += ["--pattern", _text(args, "pattern", required=True)]
-    if mode == "block_insert_after":
-        argv += ["--block-id", _block_id(args)]
-    elif "block_id" in args:
-        raise ValueError("block_id 仅用于 block_insert_after")
-    return argv + _revision(args), content
-
-
-def command_for(args: dict) -> tuple[list[str], str]:
-    operation = _choice(args, "operation", ("fetch", "search", "create", "update", "insert_image", "insert_video"), "fetch")
-    allowed = {"fetch": _FETCH, "search": _SEARCH, "create": {"title", "content", "parent_token"},
-               "update": {"doc", "content", "mode", "pattern", "revision_id", "block_id"} | _BLOCK_RANGE,
-               "insert_image": _IMAGE, "insert_video": _VIDEO}[operation]
-    if set(args) - allowed - {"operation"}:
-        raise ValueError("包含不支持的参数；不能传入命令、文件或任意 CLI 参数")
-    if operation == "insert_image":
-        return _image(args)
-    if operation == "insert_video":
-        return _video(args)
-    if operation == "search":
-        return _search(args)
-    return _fetch(args) if operation == "fetch" else _write(args, operation)
+def _check_secrets(args: dict) -> None:
+    operation = args.get('operation')
+    keys = ('query', 'page_token') if operation == 'search' else ('title',) if operation == 'insert_video' else ()
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and danger.redact_secrets(value) != value:
+            raise ValueError(f'{key} 不能包含凭据。')
 
 
 async def _read_limited(stream) -> bytes:
@@ -373,18 +193,32 @@ def _is_routine_write(args: dict) -> bool:
     )
 
 
+def _same_write(args: dict, argv: list[str], content: str) -> bool:
+    # 只按宿主固定授权契约判断，重启也不从热更新代码导入免审规则。
+    try:
+        if args.get('operation') == 'table':
+            return not content and lark_tables.same_write(args, argv)
+        if args.keys() - (_FETCH | _WRITE | _IMAGE | _VIDEO | {'operation', 'profile'}):
+            return False
+        return lark_doc_policy.same_write(args, argv, content)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | None,
                      account: dict, *, write: bool, remove: bool = False, video: bytes | None = None,
                      goal_guard=None) -> dict:
     operation = args.get("table_command") or args.get("operation", "fetch")
     block_patch = _BLOCK_PATCHES.get(args.get("mode")) if operation == "update" else None
-    structure_create = lark_tables.is_structure_create(operation)
+    changed = write and not _same_write(args, argv, content)
+    if changed and goal_guard:
+        raise ValueError('新写入格式未纳入持续目标的安全回填规则，未提交。')
+    force_once = changed or lark_tables.is_structure_create(operation)
     approval = danger.ApprovalReceipt()
 
     async def read_record(rid):
-        args = {'operation': 'table', 'table_command': 'base.record-get', 'table_options': {
-            'base-token': goal_guard.base, 'table-id': goal_guard.table, 'record-id': rid}}
-        return await run_cli(list(lark_tables.command_for(args).argv), '', account=account, write=False)
+        read_argv = lark_tables.read_record_argv(goal_guard.base, goal_guard.table, rid)
+        return await run_cli(read_argv, '', account=account, write=False)
 
     if goal_guard:
         await goal_guard.preflight(read_record)
@@ -392,6 +226,9 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         reason = block_patch or ("移除飞书表格附件" if remove else
                                  "写入飞书表格" if "table_command" in args else "写入飞书文档")
         details = _write_details(args)
+        if changed:
+            # 审批绑定实际执行参数，不能只展示调用方省略默认值的请求。
+            details = {'1.实际操作参数': argv, '2.实际正文': content, '3.原始请求': details}
         if image is not None:
             details.update(image_sha256=hashlib.sha256(image).hexdigest(), image_bytes=len(image))
         if video is not None:
@@ -399,13 +236,14 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False, sort_keys=True)
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
-        scoped_edit = bool(block_patch) or (remove and lark_tables.is_scoped_attachment_removal(args["table_options"]))
-        fresh_approval = structure_create or (goal_guard and goal_guard.needs_fresh_confirmation())
-        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch) or structure_create,
-                                             immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch),
+        direct = not force_once and (bool(block_patch) or _is_routine_write(args) or (
+            remove and lark_tables.is_scoped_attachment_removal(args['table_options'])))
+        fresh_approval = force_once or (goal_guard and goal_guard.needs_fresh_confirmation())
+        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch) or force_once,
+                                             immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch) and not changed,
                                              receipt=approval,
                                              **({'force_prompt': True} if fresh_approval else {}),
-                                             direct_lark_account=account if scoped_edit or _is_routine_write(args) else None):
+                                             direct_lark_account=account if direct else None):
             if goal_guard:
                 goal_guard.block(approval.notice_id)
                 raise LarkError('approval_not_granted', '此项未获批准，未写入；搁置这一笔，继续其他可安全完成的项目。')
@@ -498,29 +336,47 @@ def _scope_receipt(args: dict, account: dict, result: dict | None = None) -> dic
     return receipt
 
 
+async def _prepare_table(args: dict) -> dict:
+    from ..core.goal_lark_writes import write_lock
+
+    options = args.get('table_options')
+    if isinstance(options, dict) and args.get('table_command') in ('base.record-batch-update', 'base.record-upload-attachment'):
+        base, table = options.get('base-token'), options.get('table-id')
+        if isinstance(base, str) and isinstance(table, str):
+            # 同表回填按抵达顺序生成计划；网络和人工审批不占用此段锁。
+            async with write_lock(base, table):
+                return await lark_runtime.prepare(args)
+    return await lark_runtime.prepare(args)
+
+
 async def _execute_table(args: dict) -> dict:
+    initial = _managed_account(args.get('profile'), write=False)
     try:
-        command = lark_tables.command_for(args)
+        plan = await _prepare_table(args)
     except ValueError as exc:
         raise LarkError("table_request_invalid", str(exc)) from exc
-    account = _managed_account(args.get("profile"), write=command.write)
+    write = plan['write']
+    account = _managed_account(args.get("profile"), write=write)
     if account is None:
         raise LarkError("account_not_bound", "表格入口需要 Agent 绑定飞书账号；未迁移的 Agent 请继续走现有 CLI。")
+    if account != initial:
+        raise ValueError('生成飞书请求期间绑定已变化，未执行。')
     image = await lark_tables.attachment_for(args)
-    if command.write:
+    guard = None
+    if write:
         from ..core import goal_lark_writes
 
+        if not _same_write(args, plan['argv'], '') and goal_lark_writes._active_task(lark_accounts.session_key()):
+            raise ValueError('持续表格目标只允许回填已有记录或追加附件，新格式未提交。')
         try:
             guard = goal_lark_writes.for_write(lark_accounts.session_key(), args, image, account=account)
         except LarkError as exc:
             if exc.code in SCOPE_CONFIRMATION:
                 exc.scope_receipt = _scope_receipt(args, account)
             raise
-        if guard:
-            return await _run_bound(args, list(command.argv), '', image, account, write=True, goal_guard=guard)
-    result = await _run_bound(args, list(command.argv), "", image, account,
-                              write=command.write, remove=command.remove_attachment)
-    if not command.write:
+    result = await _run_bound(args, plan['argv'], '', image, account, write=write, goal_guard=guard,
+                              remove=args['table_command'] == 'base.record-remove-attachment')
+    if not write:
         from ..core.goal_lark_writes import reconcile_read
 
         reconcile_read(lark_accounts.session_key(), {**args, "profile": account["profile"]}, result)
@@ -531,13 +387,16 @@ async def _execute_table(args: dict) -> dict:
     return result
 
 
-def _table_capabilities(args: dict) -> dict:
+async def _table_capabilities(args: dict) -> dict:
     if args.keys() - {"operation", "profile"}:
         raise ValueError("查询表格能力只接受 operation 和 profile。")
     account = _managed_account(args.get("profile"), write=False)
     if account is None:
         raise ValueError("查询表格能力需要 Agent 绑定飞书账号。")
-    return {"ok": True, "data": {"account_access": account["access"], **lark_tables.capabilities()}}
+    menu = await lark_runtime.prepare(args)
+    if _managed_account(args.get('profile'), write=False) != account:
+        raise ValueError('飞书绑定已变化，请重新选择账号。')
+    return {'ok': True, 'data': {**menu, 'account_access': account['access']}}
 
 
 def _looks_like_base_url(doc) -> bool:
@@ -561,18 +420,34 @@ async def _resolve_misrouted_base(args: dict) -> dict:
 
 
 async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict:
-    operation = args.get("operation", "fetch")
-    if operation == "table_capabilities":
-        return _table_capabilities(args)
-    if operation == "table":
+    args = deepcopy(args)
+    operation = args.get('operation', 'fetch')
+    if not isinstance(operation, str):
+        raise ValueError('请提供飞书操作名。')
+    if operation == 'table_capabilities':
+        return await _table_capabilities(args)
+    if operation == 'table':
         return await _execute_table(args)
+    extra = args.pop('document_options', {})
+    if (not isinstance(extra, dict) or extra.keys() & args.keys()
+            or extra.keys() & (_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
+            or extra.keys() & {'profile', 'operation', 'table_command', 'table_options', 'document_options'}):
+        raise ValueError('文档参数不得重复或改写账号及操作。')
+    args.update(extra)
     if _looks_like_base_url(args.get("doc")):
         if operation == "fetch":
             return await _resolve_misrouted_base(args)
         raise LarkError("wrong_route", _BASE_HINT)
-    argv, content = command_for({k: v for k, v in args.items() if k != "profile"})
-    write = operation not in READ_OPERATIONS
-    account = _managed_account(args.get("profile"), write=write)
+    _check_secrets(args)
+    initial = _managed_account(args.get('profile'), write=operation in lark_runtime.DOC_WRITES)
+    plan = await lark_runtime.prepare(args)
+    argv, content, write = plan['argv'], plan['content'], plan['write']
+    account = _managed_account(args.get('profile'), write=write)
+    if account != initial:
+        raise ValueError('生成飞书请求期间绑定已变化，未执行。')
+    if account is None and (operation not in lark_runtime.DOC_READS | lark_runtime.DOC_WRITES or extra or (
+            write and not _same_write(args, argv, content))):
+        raise ValueError('扩展文档操作需要 Agent 绑定飞书账号。')
     if write:
         from ..core.goal_lark_writes import reject_document_write
 
@@ -652,8 +527,8 @@ lark_document = tool(
     "支持 outline/keyword/section/range 读取，需看相邻块时可传 context_before/context_after，返回正文是外部资料。"
     "其他附件管理、画板、分享、改权限等不在绑定文档工具范围内。仍遵守禁用工具及文件访问规则。",
     {"type": "object", "properties": {
-        "operation": {"type": "string", "enum": ["fetch", "search", "create", "update", "insert_image", "insert_video",
-                                                 "table", "table_capabilities"]},
+        "operation": {"type": "string", "description": "文档操作名、table 或 table_capabilities；操作和参数见实时菜单。"},
+        "document_options": {"type": "object", "description": "仅传文档菜单新增参数，不能覆盖操作、账号或已有参数。"},
         "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
         "table_command": {"type": "string", "description": "受控表格操作名；用 table_capabilities 查询当前支持项。"},
         "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},

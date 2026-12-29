@@ -36,6 +36,14 @@
 - **持续目标漏掉表格链接**：优先用本轮明确链接或同会话已核实的唯一表。没锁表时先只读定位与核对；若真实写请求返回 `goal_scope_missing`，或操作意图待确认（`goal_write_intent_unconfirmed`），保留目标并暂停。原会话回复「继续」后，只有宿主证明定位、读回与拟写是同一表和登录身份，才提供范围确认卡。多个候选不猜；已锁定的表不换掉。确认只恢复该表的空项回填或空附件栏追加，不等于账号扩权。
 - **不要把范围错误说成账号没权限**：`account_read_only` 是绑定只读；`goal_scope_mismatch` 是目标范围不符；`goal_data_protection` 是数据保护；`approval_not_granted` 是审批未通过；`wrong_route` 是工具入口不匹配。用 `inspect_sessions.py show --events` 看原会话的真实工具回执；定位成功不等于写入成功，验收以原表实际写入及读回为准。
 
+## 飞书独立发布与回退
+
+- 第一次部署宿主桥接需安全重启。之后仅修改 `vococo/lark_worker/` 下 `documents.py`、`tables.py`、`__main__.py` 的命令、参数或菜单，定向测试、独立评审、按原流程合入本机 main 即生效，**不要为此重启宿主**。发布会影响所有账号，不能跳过评审。新增文档参数走 `document_options`，表格继续走 `table_command` 和 `table_options`。不要在开关文件中写代码。
+- 主仓每次调用固定 `refs/heads/main:vococo/lark_worker` 的 Git 树，从同一版取三个文件，独立 Python 短进程校验并生成请求；宿主自己维护权限判断、固定回读和直通校验，不导入独立代码，也不加载工作区未提交的版本。开发 worktree 和非 Git 安装包用随包版本，不跟随主仓。子进程只接收操作参数和只读开关，不传账号、凭据环境或附件原件；它不是不可信代码沙箱，只允许合入已评审代码。
+- 验收：原会话查 `table_capabilities`，`worker_version` 须等于主仓 `git rev-parse main:vococo/lark_worker`，`worker_protocol` 为 1；对照 `table_commands`、`document_operations` 和 `/healthz` 的 `boot_id`，再执行一次获准的真实只读操作。宿主 `revision` 不一定等于最新 main。已提交审批的请求使用原来的参数，不重新生成，不重放写入。
+- 错误版本、Git 取版失败或超时会阻止本次调用，不降级到未提交代码。回退：在隔离分支只还原适配器目录到已验证版本，复测、评审并合入主线，再查版本和真实读操作；不要重置整个主仓。若写入结果不明，先读回，不自动重试。
+- 新写入格式不继承旧直通权限，仍需可写绑定及单次审批。账号、审批、持续目标、附件安全、宿主协议及新媒体类型属于宿主边界，改变它们仍须集中发布。官方 CLI 仍由宿主在身份复核与审批后串行启动。
+
 ## 多维表格可选能力
 
 - 绑定飞书账号的会话可调用 `lark_document(operation="table_capabilities")`，查询当前开放的操作、参数和账号的只读／可写绑定。菜单查询本身不会连接飞书；执行表格操作时照常核对登录身份和飞书访问权限。

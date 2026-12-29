@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
+from vococo.lark_worker import documents
 from vococo.tools import lark_documents as lark
 
 
@@ -15,7 +16,7 @@ def anyio_backend():
 
 
 def test_image_command_is_generated_xml_not_user_xml():
-    argv, content = lark.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
+    argv, content = documents.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
                                       "image_path": "test.png", "caption": '图"<&', "width": 320})
     assert argv[argv.index("--command") + 1] == "block_insert_after"
     assert argv[argv.index("--block-id") + 1] == "blk123"
@@ -26,10 +27,10 @@ def test_image_command_is_generated_xml_not_user_xml():
 
 
 def test_local_text_patch_and_empty_replacement():
-    argv, content = lark.command_for({"operation": "update", "doc": "abc", "mode": "str_replace",
+    argv, content = documents.command_for({"operation": "update", "doc": "abc", "mode": "str_replace",
                                       "pattern": "重复文字", "content": ""})
     assert content == ""
-    argv, _ = lark.command_for({"operation": "update", "doc": "abc", "mode": "block_insert_after",
+    argv, _ = documents.command_for({"operation": "update", "doc": "abc", "mode": "block_insert_after",
                                 "block_id": "blk123", "content": "新增段落"})
     assert "--block-id" in argv and "overwrite" not in argv
 
@@ -38,7 +39,7 @@ def test_local_text_patch_and_empty_replacement():
                                    {"mode": "overwrite"}, {"caption": "x" * 200001}])
 def test_image_invalid_parameters(extra):
     with pytest.raises(ValueError):
-        lark.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
+        documents.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
                           "image_path": "test.png", **extra})
 
 
@@ -88,7 +89,7 @@ async def test_real_staging_only_contains_approved_snapshot_and_is_cleaned(tmp_p
     binary.chmod(0o700)
     monkeypatch.setattr(lark.shutil, "which", lambda _: str(binary))
     lark._lock = asyncio.Lock()
-    argv, content = lark.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
+    argv, content = documents.command_for({"operation": "insert_image", "doc": "abc", "block_id": "blk123",
                                       "image_path": "/never/pass/this/to/cli.png"})
     result = await lark.run_cli(argv, content, image_bytes())
     assert result["files"] == ["image.png"]
