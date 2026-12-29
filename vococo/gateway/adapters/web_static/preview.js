@@ -169,24 +169,20 @@ function artifactDownload(node,bar,entry,conv){
   button.onclick=()=>downloadArtifact(entry,conv,button,status);
   bar.append(button); node.append(status);
 }
-function artifactRetentionButton(node,bar,entry,conv){
-  if(!entry.retention || entry.retention==="purged") return;
+function artifactRestoreButton(node,bar,entry,conv){
   const button=document.createElement("button"); button.type="button"; button.className="artifact-retention";
+  button.textContent="恢复并保留";
   const status=document.createElement("div"); status.className="artifact-note";
   status.setAttribute("role","status"); status.hidden=true;
-  const sync=()=>{button.textContent=entry.retention==="expired"?"恢复并保留":entry.retention==="pinned"?"取消保留":"长期保留";};
-  sync();
   button.onclick=async()=>{
-    const action=entry.retention==="expired"?"restore":entry.retention==="pinned"?"unpin":"pin";
     button.disabled=true; status.hidden=true;
     try{
       const response=await api("/artifacts/"+encodeURIComponent(entry.id)+"/retention",{
-        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv,action}),
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv,action:"restore"}),
       });
       const next=await response.json().catch(()=>({}));
-      if(!response.ok) throw new Error(next.error||"未能更新附件，请刷新后重试");
-      if(action==="restore"){node.replaceWith(makeArtifactCard(next,conv));return;}
-      entry.retention=next.retention; sync();
+      if(!response.ok) throw new Error(next.error||"未能恢复附件，请刷新后重试");
+      node.replaceWith(makeArtifactCard(next,conv));
     }catch(error){status.textContent=error.message;status.hidden=false;}
     finally{button.disabled=false;}
   };
@@ -200,6 +196,7 @@ function makeArtifactCard(entry,conv){
     const note=document.createElement("div"); note.className="artifact-note";
     note.textContent=entry.retention==="expired"?"已过期，可恢复":"已过期，文件已清除";
     card.append(note);
+    if(entry.retention==="expired") artifactRestoreButton(card,bar,entry,conv);
   }else{
     const open=document.createElement("button"); open.type="button"; open.className="artifact-open";
     open.setAttribute("aria-label","预览文件 "+entry.filename);
@@ -207,7 +204,6 @@ function makeArtifactCard(entry,conv){
     open.onclick=()=>{ if(conv===S.conv) openDocPreview({kind:"artifact",target:entry.id,title:entry.filename}); };
     bar.append(open); artifactDownload(card,bar,entry,conv);
   }
-  artifactRetentionButton(card,bar,entry,conv);
   return card;
 }
 function appendArtifacts(target, entries, conv=S.conv){
@@ -542,7 +538,6 @@ function buildPreviewToolbar(node){
   if(node._artifact){
     artifactHeading(bar,node._artifact.entry); bar.append(state.status,toggle);
     artifactDownload(node,bar,node._artifact.entry,node._artifact.conv);
-    artifactRetentionButton(node,bar,node._artifact.entry,node._artifact.conv);
     addArtifactMenu(node,bar);
   }else{
     bar.append(label,state.status,toggle);
