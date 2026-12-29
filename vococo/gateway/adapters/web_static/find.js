@@ -415,7 +415,7 @@ const turnNav=(()=>{
     const rect=main.getBoundingClientRect();
     const top=Math.max(findVisTop(),box.getBoundingClientRect().top);
     const height=composer.getBoundingClientRect().top-top;
-    nav.hidden=rows.length<2 || height<120 || !rect.width || box.scrollHeight<=box.clientHeight+1;
+    nav.hidden=rows.length<4 || height<120 || !rect.width || box.scrollHeight<=box.clientHeight+1;
     if(nav.hidden){ close(); return; }
     readLine=top+height/5;
     nav.style.top=top-rect.top+height/2+"px";
