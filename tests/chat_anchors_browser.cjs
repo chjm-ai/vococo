@@ -1,6 +1,33 @@
 // 使用真实本地服务和正式页面;只有竞态场景延迟请求,不替换接口数据。
 const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
+
+async function checkTurnDrag(page,send){
+  const touch=(type,x,y)=>send('Input.dispatchTouchEvent',{type:'touch'+type,touchPoints:x==null?[]:[{x,y}]});
+  await send('Emulation.setTouchEmulationEnabled',{enabled:true});
+  const [x,y,top]=await page.evaluate(()=>{
+    const r=$('#turnTicks').getBoundingClientRect();
+    return [r.right-12,r.top+r.height/2,$('#messages').scrollTop];
+  });
+  await touch('Start',x,y);
+  await touch('Move',x,y-40);
+  await page.waitForFunction(()=>!!$('#turnList .aim'));
+  await touch('Cancel');
+  assert.ok(await page.evaluate(()=>$('#turnList').hidden),'取消滑动收起目录');
+  assert.equal(await page.evaluate(()=>$('#messages').scrollTop),top,'预览和取消不移动正文');
+  await touch('Start',x,y);
+  await touch('Move',x,y+48);
+  await page.waitForFunction(()=>!!$('#turnList .aim'));
+  const index=await page.evaluate(()=>[...$('#turnList').children].indexOf($('#turnList .aim')));
+  await touch('End');
+  await page.waitForFunction(()=>$('#turnList').hidden);
+  assert.ok(await page.evaluate(i=>{
+    const y=$('#wrap').querySelectorAll('.row.me')[i].getBoundingClientRect().top;
+    return y>findVisTop() && y<$('#composer').getBoundingClientRect().top;
+  },index),'松手后选中的提问位于正文可视区');
+  await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+}
+
 (async()=>{
   const [origin,token,rawId,taskId,width]=process.argv.slice(2), turnId=Number(rawId);
   const browser=await chromium.launch({headless:true,
@@ -97,6 +124,11 @@ const assert=require('node:assert/strict');
     assert.equal(await page.locator('#turnList [aria-current]').textContent(),question,'重新展开定位到刚才选中的问题');
     await page.keyboard.press('Escape');
     assert.ok(await page.locator('#turnList').isHidden());
+    if(Number(width)===390){
+      const session=await page.context().newCDPSession(page);
+      await checkTurnDrag(page,(method,params)=>session.send(method,params));
+      await session.detach();
+    }
     await page.evaluate(()=>openConv('local-scroll-test'));
     assert.ok(await page.locator('#turnNav').isHidden(),'空会话不残留旧对话刻度');
     await page.evaluate(()=>openConv('main'));

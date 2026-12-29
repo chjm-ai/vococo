@@ -276,8 +276,13 @@ const turnNav=(()=>{
   const nav=$("#turnNav"), ticks=$("#turnTicks"), list=$("#turnList");
   const box=$("#messages"), wrap=$("#wrap"), main=$("#chatMain"), composer=$("#composer");
   let rows=[], current=-1, frame=0, readLine=0, selected=null;
+  let drag=null, edgeFrame=0, suppressClick=false;
 
   function close(){
+    cancelAnimationFrame(edgeFrame);
+    edgeFrame=0;
+    drag=null;
+    list.classList.remove("scrubbing");
     if(list.hidden) return false;
     ticks.tabIndex=0;
     if(list.contains(document.activeElement)) ticks.focus({preventScroll:true});
@@ -325,6 +330,65 @@ const turnNav=(()=>{
     const active=list.children[current];
     list.scrollTop=active.offsetTop+(active.offsetHeight-list.clientHeight)/2;
     if(keyboard) active.focus({preventScroll:true});
+  }
+  // 只从刻度起手时接管滑动。点开后的文字列表仍由浏览器原生滚动。
+  function startDrag(e){
+    suppressClick=false;
+    if(!e.isPrimary || e.pointerType==="mouse" || !list.hidden) return;
+    ticks.setPointerCapture(e.pointerId);
+    drag={id:e.pointerId,start:e.clientY,y:e.clientY};
+  }
+  function moveDrag(e){
+    if(drag?.id!==e.pointerId) return;
+    drag.y=e.clientY;
+    if(list.hidden){
+      if(Math.abs(drag.y-drag.start)<5) return;
+      suppressClick=true;
+      open(false);
+      list.classList.add("scrubbing");
+      // 以刻度中心反算采样位置，不能把触控热区上下的留白也算进长目录。
+      const first=ticks.firstElementChild.getBoundingClientRect();
+      const last=ticks.childElementCount-1;
+      const mark=Math.max(0,Math.min(last,Math.round((drag.start-first.top)/first.height-.5)));
+      const item=list.children[Math.round(mark*(rows.length-1)/last)];
+      list.scrollTop=item.offsetTop+item.offsetHeight/2-(drag.start-list.getBoundingClientRect().top);
+    }
+    if(!edgeFrame) previewDrag(performance.now());
+  }
+  function itemAt(y){
+    const first=list.firstElementChild;
+    const point=Math.max(0,Math.min(list.clientHeight-1,y));
+    const index=Math.floor((point+list.scrollTop-first.offsetTop)/first.offsetHeight);
+    return list.children[Math.max(0,Math.min(rows.length-1,index))];
+  }
+  function previewDrag(now){
+    edgeFrame=0;
+    const rect=list.getBoundingClientRect(), y=drag.y-rect.top;
+    // 停在上下边缘可继续翻页，越靠外越快；到头即停。
+    const step=list.firstElementChild.offsetHeight;
+    const edge=y-Math.max(step,Math.min(rect.height-step,y));
+    const limit=list.scrollHeight-list.clientHeight;
+    if((edge>0 && list.scrollTop<limit) || (edge<0 && list.scrollTop>0)){
+      const speed=Math.sign(edge)*Math.max(.25,Math.min(1,Math.abs(edge)/step));
+      const elapsed=Math.max(0,Math.min(40,now-(drag.time??now)));
+      list.scrollTop+=speed*step*elapsed/80;
+      edgeFrame=requestAnimationFrame(previewDrag);
+    }
+    drag.time=now;
+    const item=itemAt(y);
+    if(item===drag.item) return;
+    drag.item?.classList.remove("aim");
+    item.classList.add("aim");
+    drag.item=item;
+  }
+  function endDrag(e){
+    if(drag?.id!==e.pointerId) return;
+    drag=null;
+    if(list.hidden) return;  // 短按走 click 打开目录。
+    if(e.type!=="pointerup"){ close(); return; }
+    // 快速划回松手可能比下一帧早，按最终落点选取而不是沿用上次预览。
+    cancelAnimationFrame(edgeFrame);
+    itemAt(e.clientY-list.getBoundingClientRect().top).click();
   }
   function syncCurrent(){
     if(nav.hidden) return;
@@ -388,9 +452,12 @@ const turnNav=(()=>{
   const resize=new ResizeObserver(schedule);
   [box,wrap,composer,$("header.bar"),main].forEach(node=>resize.observe(node));
   box.addEventListener("scroll",syncCurrent,{passive:true});
-  nav.onpointerenter=e=>{ if(e.pointerType==="mouse") open(false); };
-  nav.onpointerleave=e=>{ if(e.pointerType==="mouse" && !list.contains(document.activeElement)) close(); };
-  ticks.onclick=e=>open(e.detail===0);
+  nav.onpointerenter=e=>{ if(!drag && e.pointerType==="mouse") open(false); };
+  nav.onpointerleave=e=>{ if(!drag && e.pointerType==="mouse" && !list.contains(document.activeElement)) close(); };
+  ticks.onpointerdown=startDrag;
+  ticks.onpointermove=moveDrag;
+  ticks.onpointerup=ticks.onpointercancel=ticks.onlostpointercapture=endDrag;
+  ticks.onclick=e=>{ if(!suppressClick || !e.detail) open(e.detail===0); };
   document.addEventListener("pointerdown",e=>{ if(!nav.contains(e.target)) close(); });
   nav.addEventListener("focusout",e=>{ if(!nav.contains(e.relatedTarget)) close(); });
   list.onkeydown=e=>{
