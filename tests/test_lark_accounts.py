@@ -312,6 +312,8 @@ async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark
     ('base.base-create', {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
                           'fields': [{'name': '编号', 'type': 'text'}, {'name': '主图', 'type': 'attachment'}]},
      '--folder-token=FolderA'),
+    ('base.base-create', {'name': '辅料产品库', 'use-default-folder': True, 'table-name': '产品',
+                          'fields': [{'name': '编号', 'type': 'text'}, {'name': '主图', 'type': 'attachment'}]}, None),
     ('base.table-create', {'base-token': 'BaseA', 'name': '产品',
                            'fields': [{'name': '编号', 'type': 'text'}]}, '--base-token=BaseA'),
     ('base.field-create', {'base-token': 'BaseA', 'table-id': 'tblA',
@@ -334,11 +336,17 @@ async def test_bound_base_structure_create_requires_fresh_approval(setup_lark, m
     assert not (await lark_documents.execute(args))['isError']
     argv = json.loads(calls.read_text())
     assert argv[:7] == ['--profile', 'yue', 'base', '+' + command.split('.')[1], '--as', 'user', '--format=json']
-    assert target_flag in argv and '--yes' not in argv
+    assert '--yes' not in argv
+    if target_flag is None:
+        assert not any(flag.startswith(('--use-default-folder', '--folder-token')) for flag in argv)
+        assert '"use-default-folder": true' in approve.call_args.args[1]
+    else:
+        assert target_flag in argv
 
 
 @pytest.mark.parametrize('params', [
     {'folder-token': '../other'},
+    {'use-default-folder': True},
     {'folder-token': None},
     {'fields': '@external.json'},
     {'fields': [{'name': '编号', 'type': 'attachment'}]},
@@ -353,6 +361,16 @@ def test_base_structure_rejects_unscoped_or_unsupported_inputs(params):
     opts = {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
             'fields': [{'name': '编号', 'type': 'text'}], **params}
     with pytest.raises(ValueError):
+        lark_tables.command_for(table_call('base.base-create', opts))
+
+
+@pytest.mark.parametrize('location', [{}, {'use-default-folder': False}, {'use-default-folder': 'true'}])
+def test_base_create_requires_explicit_default_placement(location):
+    from vococo.tools import lark_tables
+
+    opts = {'name': '辅料产品库', 'table-name': '产品',
+            'fields': [{'name': '编号', 'type': 'text'}], **location}
+    with pytest.raises(ValueError, match='use-default-folder'):
         lark_tables.command_for(table_call('base.base-create', opts))
 
 

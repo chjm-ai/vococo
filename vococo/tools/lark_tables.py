@@ -12,7 +12,7 @@ from .lark_images import MAX_BYTES, image_snapshot
 _BASE = "base-token table-id"
 _ATTACHMENT = f"{_BASE} record-id field-id"
 _STRUCTURE_CREATES = {
-    "base.base-create": ("name folder-token table-name fields", "", "write"),
+    "base.base-create": ("name table-name fields", "folder-token use-default-folder", "write"),
     "base.table-create": ("base-token name fields", "", "write"),
     "base.field-create": (f"{_BASE} json", "", "write"),
 }
@@ -245,6 +245,11 @@ def _basic_field(field) -> bool:
 
 def _check_structure_create(command: str, options: dict) -> None:
     add_fields = command == 'base.field-create'
+    if command == 'base.base-create':
+        has_folder = 'folder-token' in options
+        has_default = 'use-default-folder' in options
+        if has_folder == has_default or (has_default and options['use-default-folder'] is not True):
+            raise ValueError('新建多维表格须在指定 folder-token 与明确 use-default-folder=true 之间二选一。')
     if any(not _structure_name(options[key]) for key in ('name', 'table-name') if key in options):
         raise ValueError('多维表格和数据表名称必须为 1 至 100 个可见字符。')
     targets = {'folder-token': r'[A-Za-z0-9]{1,128}', 'base-token': r'[A-Za-z0-9]{1,128}',
@@ -298,6 +303,8 @@ def command_for(args: dict) -> TableCommand:
     domain, name = command.split(".")
     argv = [domain, "+" + name, "--as", "user", "--format=json"]
     for key, value in sorted(options.items()):
+        if key == 'use-default-folder':
+            continue  # 仅用于声明审批目标；官方命令不传 folder-token 即使用默认位置。
         values = _option_values(key, value)
         if key == "url":
             _validate_url(values[0], base=domain == "base")
