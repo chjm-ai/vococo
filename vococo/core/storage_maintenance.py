@@ -10,6 +10,7 @@ import stat
 import tempfile
 import time
 
+from ..memory import artifact_retention
 from . import image_copy_cleanup
 
 _DAY = 86400
@@ -140,6 +141,15 @@ def _maintain_image_copies(data: Path, now: float, report: dict) -> None:
         report["errors"].append("图片副本养护未全部完成；未能安全核验的文件已保留")
 
 
+def _maintain_artifacts(data: Path, now: float, report: dict) -> None:
+    try:
+        if row := artifact_retention.maintain(data, now):
+            report["artifact_retention"] = row
+    except (OSError, ValueError, sqlite3.Error):
+        report["artifact_retention"] = {"errors": 1}
+        report["errors"].append("下载件养护失败；本轮数据库改动已回滚")
+
+
 def maintain(data: Path, *, worktrees: list[Path] | None = None,
              repositories: Path | None = None, worktree_scan_ok: bool = True, now: float | None = None) -> dict:
     now = time.time() if now is None else now
@@ -154,6 +164,7 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
         except (OSError, ValueError):
             report["errors"].append(f"{kind}缓存回收失败；已保留未处理文件")
     _maintain_image_copies(data, now, report)
+    _maintain_artifacts(data, now, report)
     for name, paths in _groups(data, worktrees or [], repositories).items():
         if name == "工作树" and not worktree_scan_ok:
             # 漏扫外部仓库的结果不能当成占用减少，也不能拿来做下次增长的基线。
@@ -171,9 +182,11 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
     try:
         write_report(report_path, report)
     except OSError:
-        copies = report.get("image_copies", {})
-        if not any(copies.get(key) for key in ("quarantined", "purged", "errors")):
+        changed = False
+        for concern in ("image_copies", "artifact_retention"):
+            row = report.get(concern, {})
+            if any(row.get(key) for key in ("quarantined", "expired", "purged", "errors")):
+                row["report_failed"] = changed = True
+        if not changed:
             raise
-        # 图片可能已移动，回执写不出也要把计数交给通知入口。
-        copies["report_failed"] = True
     return report

@@ -416,6 +416,24 @@ async def _notify_image_copies(report: dict) -> None:
         await PUSH.notify("图片副本养护", body, kind="proactive", tag="image-copy-cleanup")
 
 
+async def _notify_artifact_retention(report: dict) -> None:
+    row = report.get("artifact_retention", {})
+    expired, purged, errors = (row.get(key, 0) for key in ("expired", "purged", "errors"))
+    if not (expired or purged or errors):
+        return
+    body = f"{expired} 个下载件已过期（至少保留 14 天可恢复），{purged} 个已清除快照内容。"
+    logger.info("聊天下载件养护：%s", body)
+    if errors or row.get("report_failed"):
+        from .alerts import alert
+
+        detail = "下载件清理未完成。" if errors else "存储养护回执写入失败，请检查磁盘。"
+        await alert("artifact-retention", "聊天下载件养护异常", body + detail)
+    elif config.PUSH_ON_PROACTIVE:
+        from ..gateway.adapters.web_push import PUSH
+
+        await PUSH.notify("聊天下载件养护", body, kind="proactive", tag="artifact-retention")
+
+
 async def sweep_loop() -> None:
     # 不阻塞启动；服务自带每日纯代码巡检，不派模型、不产生新工作副本。
     await asyncio.sleep(60)
@@ -437,6 +455,7 @@ async def sweep_loop() -> None:
             )
             if report:
                 await _notify_image_copies(report)
+                await _notify_artifact_retention(report)
         except Exception:
             logger.exception("存储养护失败，已保留文件")
         await asyncio.sleep(_DAY)

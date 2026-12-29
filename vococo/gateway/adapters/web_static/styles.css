@@ -76,6 +76,7 @@
   .artifact-icon{display:inline-flex;color:var(--dim);flex-shrink:0}
   .artifact-note{font-size:var(--fs-sm);color:var(--warn);padding:var(--sp-3) var(--sp-4);overflow-wrap:anywhere}
   .artifact-note[hidden]{display:none}
+  .preview-toolbar button.artifact-retention{width:auto;padding-inline:var(--sp-2);white-space:nowrap}
   .artifact-card button:disabled,.artifact-preview button:disabled{cursor:wait;color:var(--dim)}
   .chat-preview{border:1px solid var(--line);border-radius:var(--r-md);margin-block:var(--sp-4);overflow:hidden;max-width:100%;min-width:0;background:var(--panel)}
   .preview-toolbar{display:flex;align-items:center;flex-wrap:nowrap;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line);font-size:var(--fs-sm);color:var(--dim)}

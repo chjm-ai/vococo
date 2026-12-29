@@ -138,6 +138,7 @@ ROOT_DIR: Path = _ROOT
 # 运行时数据目录(prompt_toolkit 历史等)
 DATA_DIR: Path = _ROOT / "data"
 LARK_TABLE_EXTENSIONS_FILE = "lark-table-extensions.json"
+ARTIFACT_RETENTION_FILE = "artifact-retention.enabled"
 # 新建 Agent 没指定目录时,默认工作目录建在这下面(<此目录>/<agent id>)。
 # 不能放进 DATA_DIR:它在 vococo 仓库里,目录会被当成 git 项目——每个会话都开一份 vococo worktree,
 # 还会注入 vococo 的开发指南(2026-10-12 Deepleaper 踩坑)。

@@ -52,6 +52,17 @@ CREATE TABLE IF NOT EXISTS artifacts(
   content BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_turn ON artifacts(session_key, turn_id);
+CREATE TABLE IF NOT EXISTS artifact_retention(
+  artifact_id TEXT PRIMARY KEY,
+  delivered_at REAL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  expired_at REAL,
+  purged INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS delete_artifact_retention AFTER DELETE ON artifacts
+BEGIN
+  DELETE FROM artifact_retention WHERE artifact_id=OLD.id;
+END;
 CREATE TRIGGER IF NOT EXISTS delete_turn_artifacts AFTER DELETE ON turns
 BEGIN
   DELETE FROM artifacts WHERE turn_id=OLD.id AND session_key=OLD.session_key;

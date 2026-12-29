@@ -169,29 +169,71 @@ function artifactDownload(node,bar,entry,conv){
   button.onclick=()=>downloadArtifact(entry,conv,button,status);
   bar.append(button); node.append(status);
 }
+function artifactRetentionButton(node,bar,entry,conv){
+  if(!entry.retention || entry.retention==="purged") return;
+  const button=document.createElement("button"); button.type="button"; button.className="artifact-retention";
+  const status=document.createElement("div"); status.className="artifact-note";
+  status.setAttribute("role","status"); status.hidden=true;
+  const sync=()=>{button.textContent=entry.retention==="expired"?"恢复并保留":entry.retention==="pinned"?"取消保留":"长期保留";};
+  sync();
+  button.onclick=async()=>{
+    const action=entry.retention==="expired"?"restore":entry.retention==="pinned"?"unpin":"pin";
+    button.disabled=true; status.hidden=true;
+    try{
+      const response=await api("/artifacts/"+encodeURIComponent(entry.id)+"/retention",{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({conv,action}),
+      });
+      const next=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(next.error||"未能更新附件，请刷新后重试");
+      if(action==="restore"){node.replaceWith(makeArtifactCard(next,conv));return;}
+      entry.retention=next.retention; sync();
+    }catch(error){status.textContent=error.message;status.hidden=false;}
+    finally{button.disabled=false;}
+  };
+  bar.append(button); node.append(status);
+}
+function makeArtifactCard(entry,conv){
+  const card=document.createElement("section"); card.className="artifact-card"; card.dataset.artifact=entry.id;
+  const bar=document.createElement("div"); bar.className="preview-toolbar"; card.append(bar);
+  if(entry.retention==="expired" || entry.retention==="purged"){
+    artifactHeading(bar,entry);
+    const note=document.createElement("div"); note.className="artifact-note";
+    note.textContent=entry.retention==="expired"?"已过期，可恢复":"已过期，文件已清除";
+    card.append(note);
+  }else{
+    const open=document.createElement("button"); open.type="button"; open.className="artifact-open";
+    open.setAttribute("aria-label","预览文件 "+entry.filename);
+    artifactHeading(open,entry);
+    open.onclick=()=>{ if(conv===S.conv) openDocPreview({kind:"artifact",target:entry.id,title:entry.filename}); };
+    bar.append(open); artifactDownload(card,bar,entry,conv);
+  }
+  artifactRetentionButton(card,bar,entry,conv);
+  return card;
+}
 function appendArtifacts(target, entries, conv=S.conv){
   if(!target) return;
   for(const entry of entries||[]){
     if(!/^[A-Za-z0-9_-]{43}$/.test(entry.id) || typeof entry.filename!=="string") continue;
     if([...target.querySelectorAll('[data-artifact]')].some(n=>n.dataset.artifact===entry.id)) continue;
-    const card=document.createElement("section"); card.className="artifact-card"; card.dataset.artifact=entry.id;
-    const bar=document.createElement("div"); bar.className="preview-toolbar";
-    const open=document.createElement("button"); open.type="button"; open.className="artifact-open";
-    open.setAttribute("aria-label","预览文件 "+entry.filename);
-    artifactHeading(open,entry);
-    open.onclick=()=>{ if(conv===S.conv) openDocPreview({kind:"artifact",target:entry.id,title:entry.filename}); };
-    bar.append(open); card.append(bar); artifactDownload(card,bar,entry,conv); target.append(card);
+    target.append(makeArtifactCard(entry,conv));
   }
 }
 async function downloadArtifact(entry,conv,button,status){
   button.disabled=true; button.setAttribute("aria-busy","true"); status.textContent=""; status.hidden=true;
   try{
     let file=button._artifactFile;
-    if(!file){
-      const response=await api("/artifacts/"+encodeURIComponent(entry.id)+"/download?"+new URLSearchParams({conv:conv||""}));
-      if(!response.ok) throw new Error(response.status===401?"请重新登录":response.status===404?"附件不存在或不属于当前会话":"下载失败，请重试");
-      const blob=await response.blob();
-      file=new File([blob],entry.filename,{type:blob.type});
+    const path="/artifacts/"+encodeURIComponent(entry.id)+"/download?"+new URLSearchParams({conv:conv||""});
+    if(!file || entry.retention){
+      // iOS 可能需要再次点保存。可复用已取的字节，但每次仍由服务端确认附件未过期。
+      const response=await api(path,{method:file?"HEAD":"GET"});
+      if(!response.ok){
+        if(response.status===404 || response.status===410) button._artifactFile=null;
+        throw new Error(response.status===410?"附件已过期，请刷新聊天查看恢复选项":response.status===404?"附件不存在或不属于当前会话":"下载失败，请重试");
+      }
+      if(!file){
+        const blob=await response.blob();
+        file=new File([blob],entry.filename,{type:blob.type});
+      }
     }
     if(!IS_DESKTOP_SAVE){
       if(!navigator.canShare?.({files:[file]})) throw new Error("当前浏览器不支持保存附件，请使用桌面浏览器");
@@ -500,6 +542,7 @@ function buildPreviewToolbar(node){
   if(node._artifact){
     artifactHeading(bar,node._artifact.entry); bar.append(state.status,toggle);
     artifactDownload(node,bar,node._artifact.entry,node._artifact.conv);
+    artifactRetentionButton(node,bar,node._artifact.entry,node._artifact.conv);
     addArtifactMenu(node,bar);
   }else{
     bar.append(label,state.status,toggle);

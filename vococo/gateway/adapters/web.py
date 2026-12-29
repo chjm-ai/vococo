@@ -369,6 +369,7 @@ class _WebSink(Sink):
         # converse() 已在此之前写好 token 计量,读回最新明细推给前端(实时刷新顶栏)
         key = config.resolve_session_key("web", self.conv)
         meta = session_store.session_summary(key)
+        artifacts, previews = session_store.turn_file_cards(key, turn_id)
         self.a._emit(
             {
                 "conv": self.conv,
@@ -386,8 +387,8 @@ class _WebSink(Sink):
                 "turn_id": turn_id,
                 "can_regenerate": (_can_regenerate(key, turn_id) and bool(
                     session_store.retry_text(key, turn_id, _retry_model(key)))),
-                "html_previews": session_store.turn_html_previews(key, turn_id),
-                "artifacts": session_store.turn_artifacts(key, turn_id),
+                "html_previews": previews,
+                "artifacts": artifacts,
                 "ctx_tokens": meta.get("ctx_tokens", 0),
                 "total_tokens": meta.get("total_tokens", 0),
                 "ctx_window": meta.get("ctx_window", 0),
@@ -947,8 +948,14 @@ class WebAdapter:
         if not conv or not re.fullmatch(r"[A-Za-z0-9_-]{43}", artifact_id):
             raise web.HTTPNotFound()
         key = config.resolve_session_key("web", conv)
-        row = session_store.artifact_content(key, artifact_id)
+        row = session_store.artifact_content(key, artifact_id) if request.method != "HEAD" else None
         if row is None:
+            state = session_store.artifact_availability(key, artifact_id)
+            if state == "expired":
+                return web.json_response({"error": "附件已过期，请返回聊天查看恢复选项。"}, status=410,
+                                         headers={"Cache-Control": "private, no-store"})
+            if state == "available" and request.method == "HEAD":
+                return web.Response(headers={"Cache-Control": "private, no-store"})
             raise web.HTTPNotFound(text="附件不存在或不属于当前会话。")
         filename, content = row
         if request.query.get("format") == "office":
@@ -960,6 +967,26 @@ class WebAdapter:
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox; default-src 'none'",
         })
+
+    @_authed
+    @_json_body
+    async def _handle_artifact_retention(self, request: web.Request, body: dict) -> web.Response:
+        artifact_id = request.match_info.get("artifact_id", "")
+        if request.content_type != "application/json" or not isinstance(body, dict):
+            raise web.HTTPBadRequest()
+        conv, action = body.get("conv"), body.get("action")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", artifact_id) or not isinstance(conv, str) or not conv:
+            raise web.HTTPNotFound()
+        if action not in ("pin", "unpin", "restore"):
+            raise web.HTTPBadRequest()
+        key = config.resolve_session_key("web", conv)
+        try:
+            entry = session_store.update_artifact_retention(key, artifact_id, action)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        if entry is None:
+            raise web.HTTPNotFound()
+        return web.json_response(entry, headers={"Cache-Control": "private, no-store"})
 
     async def show_html(self, chat_id: object, session_key: str, turn_id: int,
                         source: str, title: str = "", *, filename: str = "preview.html",
@@ -5055,6 +5082,7 @@ class WebAdapter:
                 web.get("/file/read", self._handle_file_read),
                 web.post("/file/save", self._handle_file_save),
                 web.get("/artifacts/{artifact_id}/download", self._handle_artifact_download),
+                web.post("/artifacts/{artifact_id}/retention", self._handle_artifact_retention),
                 web.get("/doc/preview", self._handle_doc_preview),
                 web.get("/doc-preview.html", self._handle_doc_preview_page),
             ]

@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, NamedTuple
 
-from . import _db
+from . import _db, artifact_retention
 from .audio import (  # noqa: F401 (re-export)
     audio_path,
     clone_turn_audio,
@@ -406,10 +406,9 @@ def load_history(
             entry["videos"] = user_vids
         if ai_vids:
             entry["ai_videos"] = ai_vids
-        previews = turn_html_previews(session_key, tid)
+        artifacts, previews = _turn_file_cards(session_key, tid, htmls)
         if previews:
             entry["html_previews"] = previews
-        artifacts = turn_artifacts(session_key, tid)
         if artifacts:
             entry["artifacts"] = artifacts
         out.append(entry)
@@ -418,12 +417,12 @@ def load_history(
 
 def turn_artifacts(session_key: str, turn_id: int | None) -> list:
     rows = _conn().execute(
-        "SELECT a.id, a.filename, a.title, a.size FROM artifacts a "
+        f"SELECT {artifact_retention.FIELDS} FROM artifacts a {artifact_retention.JOIN}"
         "JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key "
         "WHERE a.session_key=? AND a.turn_id=? ORDER BY a.rowid",
         (session_key, turn_id),
     ).fetchall()
-    return [dict(zip(("id", "filename", "title", "size"), row)) for row in rows]
+    return [artifact_retention.card(row) for row in rows]
 
 
 def append_artifact(session_key: str, turn_id: int, filename: str, title: str, content: bytes) -> dict:
@@ -439,61 +438,89 @@ def append_artifact(session_key: str, turn_id: int, filename: str, title: str, c
         if not active:
             raise ValueError("执行回合已结束或不属于当前会话。")
         existing = c.execute(
-            "SELECT id,filename,title,size FROM artifacts WHERE session_key=? AND turn_id=? AND filename=? AND content=?",
+            f"SELECT {artifact_retention.FIELDS} FROM artifacts a {artifact_retention.JOIN}"
+            "WHERE a.session_key=? AND a.turn_id=? AND a.filename=? AND a.content=?",
             (session_key, turn_id, filename, content),
         ).fetchone()
         if existing:
-            return dict(zip(("id", "filename", "title", "size"), existing))
+            return artifact_retention.card(existing)
         entries = turn_artifacts(session_key, turn_id)
         if len(entries) >= 10 or sum(e["size"] for e in entries) + len(content) > MAX_BYTES * 2:
             raise ValueError("每轮最多 10 个成果、合计不超过 128MB。")
-        entry = {"id": secrets.token_urlsafe(32), "filename": filename, "title": title, "size": len(content)}
+        entry = artifact_retention.card((secrets.token_urlsafe(32), filename, title, len(content), 0, None, 0))
         c.execute("INSERT INTO artifacts(id,session_key,turn_id,filename,title,size,content) VALUES(?,?,?,?,?,?,?)",
                   (entry["id"], session_key, turn_id, filename, title, len(content), content))
+        if entry.get("retention") == "active":
+            c.execute("INSERT INTO artifact_retention(artifact_id,delivered_at) VALUES(?,?)",
+                      (entry["id"], time.time()))
     return entry
 
 
 def artifact_content(session_key: str, artifact_id: str) -> tuple | None:
     return _conn().execute(
-        "SELECT a.filename, a.content FROM artifacts a "
+        "SELECT a.filename, a.content FROM artifacts a " + artifact_retention.JOIN +
         "JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key "
-        "WHERE a.id=? AND a.session_key=?", (artifact_id, session_key),
+        "WHERE a.id=? AND a.session_key=? AND r.expired_at IS NULL", (artifact_id, session_key),
     ).fetchone()
 
 
-def _artifact_html_previews(session_key: str, turn_id: int | None) -> list:
-    from ..tools.html_preview import MAX_BYTES, snapshot_id, validate_source
+def artifact_availability(session_key: str, artifact_id: str) -> str:
+    row = _conn().execute(
+        "SELECT r.expired_at FROM artifacts a " + artifact_retention.JOIN +
+        "JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key "
+        "WHERE a.id=? AND a.session_key=?", (artifact_id, session_key),
+    ).fetchone()
+    return "missing" if row is None else "expired" if row[0] is not None else "available"
 
-    rows = _conn().execute(
-        "SELECT id,filename,title,content FROM artifacts WHERE session_key=? AND turn_id=? "
-        "AND size<=? AND (lower(filename) LIKE '%.html' OR lower(filename) LIKE '%.htm')",
-        (session_key, turn_id, MAX_BYTES),
-    ).fetchall()
-    entries = []
-    for artifact_id, filename, title, content in rows:
+
+def update_artifact_retention(session_key: str, artifact_id: str, action: str) -> dict | None:
+    return artifact_retention.set_status(_conn(), session_key, artifact_id, action)
+
+
+def _render_artifact_previews(rows, legacy: str | None) -> tuple[list, list]:
+    from ..tools.html_preview import snapshot_id, validate_source
+
+    cards = []
+    previews = _loads_list(legacy)
+    by_id = {row["id"]: row for row in previews if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    for *metadata, content in rows:
+        card = artifact_retention.card(metadata)
+        cards.append(card)
+        if content is None:
+            continue
         try:
             source = validate_source(content)
         except (ValueError, UnicodeError):
             continue
-        entries.append({"id": snapshot_id(filename, content),
-                        "html": source, "title": title, "artifact": {
-                            "id": artifact_id, "filename": filename, "title": title, "size": len(content)}})
-    return entries
+        item_id = snapshot_id(card["filename"], content)
+        if item_id in by_id:
+            by_id[item_id]["artifact"] = card
+        else:
+            previews.append({"id": item_id, "html": source, "title": card["title"], "artifact": card})
+    return cards, previews
+
+
+def _turn_file_cards(session_key: str, turn_id: int | None, legacy: str | None) -> tuple[list, list]:
+    from ..tools.html_preview import MAX_BYTES
+
+    # 一条查询中同时判断卡片状态和预览内容，避免巡检恰好夹在两次读取之间。
+    rows = _conn().execute(
+        f"SELECT {artifact_retention.FIELDS}, CASE WHEN r.expired_at IS NULL AND a.size<=? "
+        "AND (lower(a.filename) LIKE '%.html' OR lower(a.filename) LIKE '%.htm') THEN a.content END "
+        f"FROM artifacts a {artifact_retention.JOIN} JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key "
+        "WHERE a.session_key=? AND a.turn_id=? ORDER BY a.rowid", (MAX_BYTES, session_key, turn_id),
+    ).fetchall()
+    return _render_artifact_previews(rows, legacy)
+
+
+def turn_file_cards(session_key: str, turn_id: int | None) -> tuple[list, list]:
+    row = _conn().execute("SELECT html_previews FROM turns WHERE id=? AND session_key=?",
+                          (turn_id, session_key)).fetchone()
+    return _turn_file_cards(session_key, turn_id, row[0] if row else None)
 
 
 def turn_html_previews(session_key: str, turn_id: int | None) -> list:
-    row = _conn().execute(
-        "SELECT html_previews FROM turns WHERE id=? AND session_key=?",
-        (turn_id, session_key),
-    ).fetchone()
-    entries = _loads_list(row[0]) if row else []
-    for entry in _artifact_html_previews(session_key, turn_id):
-        existing = next((item for item in entries if item["id"] == entry["id"]), None)
-        if existing is None:
-            entries.append(entry)
-        else:
-            existing["artifact"] = entry["artifact"]
-    return entries
+    return turn_file_cards(session_key, turn_id)[1]
 
 
 def append_html_preview(session_key: str, turn_id: int, entry: dict,
@@ -1370,12 +1397,18 @@ def _clone_artifacts(c, source_key: str, source_turn: int, target_key: str, targ
     rows = c.execute("SELECT id FROM artifacts WHERE session_key=? AND turn_id=? ORDER BY rowid",
                      (source_key, source_turn)).fetchall()
     for (artifact_id,) in rows:
-        # 不共享下载 ID 或生命周期；在数据库内复制，避免把大附件再载入 Python 内存。
+        # 新下载 ID 独立存放，但不能用复制会话让已过期的副本重新可下载。
+        new_id = secrets.token_urlsafe(32)
         c.execute(
             "INSERT INTO artifacts(id,session_key,turn_id,filename,title,size,content) "
             "SELECT ?,?,?,filename,title,size,content FROM artifacts WHERE id=? AND session_key=?",
-            (secrets.token_urlsafe(32), target_key, target_turn, artifact_id, source_key),
+            (new_id, target_key, target_turn, artifact_id, source_key),
         )
+        c.execute("INSERT INTO artifact_retention(artifact_id,delivered_at,pinned,expired_at,purged) "
+                  "SELECT ?,COALESCE(r.delivered_at,t.ts),COALESCE(r.pinned,0),r.expired_at,COALESCE(r.purged,0) "
+                  "FROM artifacts a " + artifact_retention.JOIN + "JOIN turns t ON t.id=a.turn_id "
+                  "AND t.session_key=a.session_key WHERE a.id=? AND a.session_key=?",
+                  (new_id, artifact_id, source_key))
 
 
 def duplicate_session(src_key: str, dst_key: str, title: str) -> None:

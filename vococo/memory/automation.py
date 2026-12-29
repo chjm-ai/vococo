@@ -8,7 +8,7 @@ from statistics import median
 import time
 
 from .. import config
-from . import agents, library, session_store
+from . import agents, artifact_retention, library, session_store
 
 
 def metrics(rows: list[dict]) -> dict:
@@ -255,16 +255,17 @@ def _tools(source: dict | None) -> list[dict]:
 def artifacts(agent_id: str, before: int = 0, limit: int = 30) -> dict:
     limit = max(1, min(limit, 100))
     c = session_store._conn()
-    rows = c.execute('SELECT a.rowid,a.id,a.filename,a.title,a.size,a.session_key,a.turn_id,t.ts '
-                     'FROM artifacts a JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key '
+    rows = c.execute(f'SELECT a.rowid,a.session_key,a.turn_id,t.ts,{artifact_retention.FIELDS} '
+                     f'FROM artifacts a {artifact_retention.JOIN} '
+                     'JOIN turns t ON t.id=a.turn_id AND t.session_key=a.session_key '
                      'WHERE (?=0 OR a.rowid<?) ORDER BY a.rowid DESC', (before, before))
     items = []
-    for row in rows:
-        owner = session_store._ownership_fields(row[5]).get('agent_id') or ''
+    for cursor, key, turn_id, ts, *metadata in rows:
+        owner = session_store._ownership_fields(key).get('agent_id') or ''
         if owner != agent_id:
             continue
-        item = dict(zip(('cursor', 'id', 'filename', 'title', 'size', 'key', 'turn_id', 'ts'), row))
-        item['conv'] = conv_for_key(item.pop('key'))
+        item = dict(cursor=cursor, turn_id=turn_id, ts=ts, conv=conv_for_key(key),
+                    **artifact_retention.card(metadata))
         items.append(item)
         if len(items) > limit:
             break

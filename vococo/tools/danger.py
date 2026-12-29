@@ -318,7 +318,8 @@ _ESCALATE_BASH: list[tuple[re.Pattern, str, bool]] = [
 # 完全访问档也照样问(core/permissions.KEEP_ASKING),堵住「AI 自己给自己提权」。
 # Bash 这条是启发式:命令里提到 agent.json 且带写入动作,或用 sqlite3/UPDATE 改 perm_mode/perm_until。
 PERMISSION_CONFIG_REASON = "改 Agent/实例配置或会话权限(agent.json / instance_config.json / perm_mode)"
-_INSTANCE_CONFIG_FILES = ("instance_config.json", config.LARK_TABLE_EXTENSIONS_FILE)
+_INSTANCE_CONFIG_FILES = ("instance_config.json", config.LARK_TABLE_EXTENSIONS_FILE,
+                          config.ARTIFACT_RETENTION_FILE)
 _PROTECTED_JSON_RE = re.compile(
     r"\b(?:" + "|".join(map(re.escape, ("agent.json", *_INSTANCE_CONFIG_FILES))) + r")\b", re.IGNORECASE
 )
