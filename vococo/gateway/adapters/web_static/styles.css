@@ -989,12 +989,13 @@
     font-size:var(--fs-lg);text-align:right;color:var(--dim);transition:color var(--t-fast)}
   #turnList button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transform-origin:right center;
     transform:scale(var(--turn-scale,.8));transition:transform var(--t-fast) ease-out}
-  #turnList button::after{flex:none;width:var(--turn-mark,var(--sp-3))}
-  #turnList button:where(:hover,:focus-visible,.aim) + button,
-  #turnList button:where(:has(+ button:is(:hover,:focus-visible,.aim))){--turn-scale:.9;--turn-mark:var(--sp-4);--tick-color:var(--dim2)}
+  #turnList button::after{flex:none;width:var(--sp-3)}
   #turnList button[aria-current]{color:var(--text);font-weight:600}
   #turnList button[aria-current]::after{width:calc(var(--sp-5) + var(--sp-1));background:var(--text)}
-  #turnList button:is(:hover,:focus-visible,.aim){--turn-scale:1;color:var(--text)}
+  /* 指针和键盘焦点可能落在不同行，只放大正在指向的那一行。 */
+  #turnList.scrubbing button.aim,
+  #turnList:not(.scrubbing) button:hover,
+  #turnList:not(.scrubbing):not(:has(button:hover)) button:focus-visible{--turn-scale:1;color:var(--text)}
   #turnList button:is(:hover,:focus-visible,.aim)::after{width:calc(2 * var(--sp-4));background:var(--text)}
   #turnNav button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
   #turnNav:has(#turnList:not([hidden])) ~ #scrollDownBtn{visibility:hidden;pointer-events:none}
