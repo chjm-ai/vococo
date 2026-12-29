@@ -545,6 +545,32 @@ def append_html_preview(session_key: str, turn_id: int, entry: dict,
     return True
 
 
+def history_outline(session_key: str, before_id: int, page_size: int = 40) -> list[dict]:
+    """只读旧提问的短标题。按原始轮次划页，系统消息和后台结果占位置但不列为提问。"""
+    from .agents import SYS_MARKER
+
+    c = _conn()
+    rows = c.execute(
+        "SELECT id, ts, substr(user_text,1,160), CASE WHEN trim(user_text)='' THEN CASE "
+        "WHEN images NOT IN ('','[]') THEN '图片' WHEN audios NOT IN ('','[]') THEN '语音' "
+        "WHEN videos NOT IN ('','[]') THEN '视频' WHEN files NOT IN ('','[]') THEN '附件' END END "
+        "FROM turns WHERE session_key=? AND id>? AND id<? ORDER BY id DESC",
+        (session_key, _watermark(c, session_key), before_id),
+    )
+    pages = []
+    for i, (tid, ts, text, media) in enumerate(rows):
+        if i % page_size == 0:
+            pages.append({"before": before_id, "items": []})
+        before_id = tid
+        pages[-1]["first"] = tid
+        label = " ".join(text.split()) or media
+        if label and not text.startswith(SYS_MARKER):
+            pages[-1]["items"].append({"id": tid, "ts": ts, "label": label})
+    for page in pages:
+        page["items"].reverse()
+    return pages[::-1]
+
+
 def has_history_before(session_key: str, before_id: int) -> bool:
     """判断水位线之后、指定轮次之前是否还有更早历史。"""
     c = _conn()

@@ -253,6 +253,7 @@ async function send(text, display, opts){
     return;
   }
   _chatAnchor=null;
+  if(typeof historyOutline!=="undefined") historyOutline.cancel();
   S.sending[sendConv]=true;
   S.inflightComposer[sendConv]=snapshot;
   const resumeText=resuming;

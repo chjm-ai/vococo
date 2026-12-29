@@ -18,13 +18,14 @@ async function checkTurnDrag(page,send){
   await touch('Start',x,y);
   await touch('Move',x,y+48);
   await page.waitForFunction(()=>!!$('#turnList .aim'));
-  const index=await page.evaluate(()=>[...$('#turnList').children].indexOf($('#turnList .aim')));
+  const question=await page.evaluate(()=>$('#turnList .aim').textContent);
   await touch('End');
-  await page.waitForFunction(()=>$('#turnList').hidden);
-  assert.ok(await page.evaluate(i=>{
-    const y=$('#wrap').querySelectorAll('.row.me')[i].getBoundingClientRect().top;
+  await page.waitForFunction(()=>$('#turnList').hidden && $('#turnNavStatus').hidden);
+  assert.ok(await page.evaluate(text=>{
+    const row=[...$('#wrap').querySelectorAll('.user-message-text')].find(n=>n.textContent===text);
+    const y=row?.getBoundingClientRect().top;
     return y>findVisTop() && y<$('#composer').getBoundingClientRect().top;
-  },index),'松手后选中的提问位于正文可视区');
+  },question),'松手后选中的提问位于正文可视区');
   await send('Emulation.setTouchEmulationEnabled',{enabled:false});
 }
 
@@ -115,10 +116,13 @@ async function checkTurnDrag(page,send){
     await page.waitForFunction(()=>!S.histPaging.main.loading);
     assert.equal(cursors.length,1,'滚到顶部才加载一页更早记录');
     await page.locator('#turnTicks').hover();
-    assert.equal(await page.locator('#turnList button').count(),await page.locator('#wrap .row.me').count(),'目录包含已加载的全部提问');
-    const target=page.locator('#turnList button').nth(3), question=await target.textContent();
+    await page.waitForFunction(()=>$('#turnList').childElementCount===85);
+    assert.equal(await page.locator('#wrap .row.me').count(),80,'目录包含第一条提问，展开不加载旧正文');
+    const target=page.locator('#turnList button').first(), question=await target.textContent();
+    assert.equal(question,'问题 0');
     await target.click();
-    await page.waitForFunction(()=>$('#turnList').hidden && !followMessageBottom);
+    await page.waitForFunction(()=>$('#turnList').hidden && !followMessageBottom && $('#wrap .user-message-text')?.textContent==='问题 0');
+    assert.equal(cursors.length,2,'点击旧提问才请求目标页');
     await page.locator('#turnTicks').focus();
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('#turnList [aria-current]').textContent(),question,'重新展开定位到刚才选中的问题');

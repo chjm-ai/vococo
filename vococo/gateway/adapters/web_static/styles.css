@@ -964,6 +964,10 @@
   #scrollDownBtn.show{opacity:1;transform:translateY(0);pointer-events:auto}
   #scrollDownBtn:hover{background:var(--hover);color:var(--text)}
   /* 定位条贴消息区内侧，展开不挤动正文。两种状态下刻度的右端对齐。 */
+  #turnNavStatus{position:absolute;z-index:7;top:50%;left:50%;transform:translate(-50%,-50%);
+    padding:var(--sp-2) var(--sp-4);font-size:var(--fs-sm);color:var(--text);background:var(--card);
+    border:1px solid var(--line);border-radius:var(--r-pill);box-shadow:var(--shadow);white-space:nowrap}
+  #turnNavStatus:disabled{color:var(--dim);pointer-events:none}
   #turnNav{position:absolute;right:var(--sbw);z-index:8;transform:translateY(-50%);
     --tick-pad:var(--sp-3);--tick-color:color-mix(in srgb,var(--text) 30%,transparent)}
   #turnTicks{display:flex;flex-direction:column;justify-content:center;align-items:flex-end;touch-action:none;

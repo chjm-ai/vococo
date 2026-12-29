@@ -3448,6 +3448,21 @@ class WebAdapter:
         t.add_done_callback(self._video_preview_tasks.discard)
 
     @_authed
+    async def _handle_history_outline(self, request: web.Request) -> web.Response:
+        """定位条按页索引，正文仍由 /history?before= 按需加载。"""
+        key = config.resolve_session_key("web", request.query.get("conv", "main"))
+        try:
+            before = int(request.query.get("before", ""))
+        except ValueError:
+            before = 0
+        if not 0 < before < 2**63:
+            return web.json_response({"error": "bad cursor"}, status=400)
+        pages = await asyncio.to_thread(session_store.history_outline, key, before)
+        response = _compressed_json({"pages": pages})
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    @_authed
     async def _handle_history(self, request: web.Request) -> web.Response:
         conv = request.query.get("conv", "main")
         key = config.resolve_session_key("web", conv)
@@ -5048,6 +5063,7 @@ class WebAdapter:
                 web.get("/stats", self._handle_stats),
                 web.get("/commands", self._handle_commands),
                 web.get("/history", self._handle_history),
+                web.get("/history/outline", self._handle_history_outline),
                 web.get("/conv/documents", self._handle_conv_documents),
                 web.get("/turn_events", self._handle_turn_events),
                 web.post("/turn/regenerate", self._handle_turn_regenerate),

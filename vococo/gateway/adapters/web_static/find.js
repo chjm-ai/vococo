@@ -136,6 +136,7 @@ function findVisTop(){ return $("header.bar").getBoundingClientRect().bottom; }
 // 把当前命中滚到消息区上 1/3 处(顶栏是浮在上面的,滚到正中偏上最不容易被挡)
 function findScrollTo(h){
   if(!h) return;
+  historyOutline.cancel();
   const box=$("#messages");
   const r=h.range.getBoundingClientRect(), b=box.getBoundingClientRect();
   if(!r.height && !r.width) return;
@@ -271,11 +272,136 @@ $("#findInput").onkeydown=e=>{
   }else if(e.key==="Escape"){ e.preventDefault(); closeFind(); }
 };
 
-// 只索引已加载的用户气泡。历史回合包在 turn-block 里，新发出的气泡直接挂在 wrap 下。
+// 目录只取旧提问。跳读的页放在连续历史之前，不把有缺口的正文写入分页缓存。
+const historyOutline=(()=>{
+  const wrap=$("#wrap"), box=$("#messages"), prefix=el("div","history-prefix");
+  const status=$("#turnNavStatus");
+  let pages=[], indexRequest=null, pageRequest=null;
+
+  function notice(text,action=null){
+    status.hidden=!text;
+    status.textContent=text||"";
+    status.disabled=!action;
+    status.onclick=action;
+  }
+  function cancel(){
+    pageRequest?.abort();
+    pageRequest=null;
+    notice();
+  }
+  function reset(){
+    cancel();
+    indexRequest?.abort();
+    indexRequest=null;
+    pages=[];
+    prefix.replaceChildren();
+    prefix.remove();
+  }
+  async function load(conv,before){
+    if(!before || pages.length || indexRequest || S.surface!=="chat") return;
+    const ctl=indexRequest=new AbortController();
+    try{
+      const r=await api("/history/outline?"+new URLSearchParams({conv,before}),{signal:ctl.signal});
+      if(r.status===404) return;  // 旧服务尚未重启，继续使用已加载气泡。
+      if(!r.ok) throw new Error();
+      const data=await r.json();
+      if(ctl.signal.aborted || S.conv!==conv) return;
+      const first=Number(wrap.querySelector(":scope > .turn-block")?.dataset.tid);
+      pages=data.pages.filter(page=>page.first<first);
+      for(const page of pages) for(const item of page.items) item.page=page;
+      notice();
+      turnNav.collect();
+    }catch(e){
+      if(ctl.signal.aborted || S.conv!==conv) return;
+      notice("目录加载失败，点击重试",()=>{ notice(); load(conv,before); });
+    }finally{
+      if(indexRequest===ctl) indexRequest=null;
+    }
+  }
+  function gap(page,text){
+    const row=el("div","row sys history-gap"), button=el("button","sysnote link");
+    button.type="button";
+    button.textContent=text;
+    button.onclick=()=>readPage(page);
+    row.append(button);
+    return row;
+  }
+  function gaps(){
+    prefix.querySelectorAll(":scope > .history-gap").forEach(n=>n.remove());
+    let previous=-1;
+    pages.forEach((page,i)=>{
+      if(!page.node) return;
+      if(previous<0 && i) page.node.before(gap(pages[i-1],"加载更早消息"));
+      if(i+1<pages.length && !pages[i+1].node) page.node.after(gap(pages[i+1],"加载后续消息"));
+      previous=i;
+    });
+    if(!prefix.childElementCount) prefix.remove();
+  }
+  // 正常上翻或查找已补齐的页面以连续历史为准，避免出现两份气泡。
+  function reconcile(first){
+    if(!first){ reset(); return null; }
+    let changed=false;
+    while(pages.length && pages.at(-1).first>=first){
+      pages.pop().node?.remove();
+      changed=true;
+    }
+    if(changed) gaps();
+    return prefix.parentElement===wrap ? prefix : null;
+  }
+  function insert(page,turns){
+    const index=pages.indexOf(page);
+    const next=pages.slice(index+1).find(p=>p.node)?.node;
+    // 向下补缺口时保留上一页的末尾；向上补页时保留原来的首条。
+    const anchor=pages[index-1]?.node || next || wrap.querySelector(":scope > .turn-block");
+    const top=anchor.getBoundingClientRect().top;
+    const group=el("div","history-page");
+    for(const turn of turns){
+      const node=buildTurnBlock(turn,S.conv,false);
+      node.dataset.tid=turn.id;
+      group.append(node);
+    }
+    page.node=group;
+    if(!prefix.parentElement) wrap.prepend(prefix);
+    prefix.insertBefore(group,next||null);
+    gaps();
+    if(top<box.getBoundingClientRect().bottom) box.scrollTop+=anchor.getBoundingClientRect().top-top;
+    turnNav.collect();
+  }
+  async function readPage(page,target){
+    cancel();
+    const conv=S.conv, ctl=pageRequest=new AbortController();
+    notice("正在加载历史消息…");
+    try{
+      const r=await api("/history?"+new URLSearchParams({conv,before:page.before}),{signal:ctl.signal});
+      if(!r.ok) throw new Error();
+      const {turns}=await r.json();
+      if(ctl.signal.aborted || S.conv!==conv) return;
+      if(turns[0]?.id!==page.first || (target && !turns.some(t=>t.id===target.id && t.ts===target.ts))){
+        notice("记录已变化，点击刷新会话",()=>openConv(conv));
+        return;
+      }
+      if(pages.includes(page)) insert(page,turns);
+      notice();
+      if(target) turnNav.reveal(target);
+    }catch(e){
+      if(!ctl.signal.aborted && S.conv===conv) notice("历史加载失败，点击重试",()=>readPage(page,target));
+    }finally{
+      if(pageRequest===ctl) pageRequest=null;
+    }
+  }
+  function loadAbove(){
+    const first=pages.findIndex(p=>p.node);
+    if(first>0 && !pageRequest) readPage(pages[first-1]);
+    return first>=0;
+  }
+  return {load,reset,cancel,reconcile,readPage,loadAbove,items:()=>pages.flatMap(p=>p.items)};
+})();
+
+// 历史回合包在 turn-block 里，新发出的气泡直接挂在 wrap 下。
 const turnNav=(()=>{
   const nav=$("#turnNav"), ticks=$("#turnTicks"), list=$("#turnList");
   const box=$("#messages"), wrap=$("#wrap"), main=$("#chatMain"), composer=$("#composer");
-  let rows=[], current=-1, frame=0, readLine=0, selected=null;
+  let rows=[], loaded=[], current=-1, frame=0, readLine=0, selected=null;
   let drag=null, edgeFrame=0, suppressClick=false;
 
   function close(){
@@ -299,8 +425,18 @@ const turnNav=(()=>{
     if(row.querySelector(".vids")) return "视频";
     return "附件";
   }
+  function reveal(item){
+    const row=wrap.querySelector('.turn-block[data-tid="'+item.id+'"] > .row.me');
+    if(row) jump(row);
+  }
   function jump(row){
     close();
+    historyOutline.cancel();
+    if(row.page){
+      if(row.page.node) reveal(row);
+      else historyOutline.readPage(row.page,row);
+      return;
+    }
     if(!wrap.contains(row)) return;
     stopMessageScroll();
     _chatAnchor=null;
@@ -308,14 +444,14 @@ const turnNav=(()=>{
     box.scrollTop+=row.getBoundingClientRect().top-readLine;
     // 多个短回合可能都只能滚到同一个底部，手动滚动前保留选中的那一条。
     selected={top:box.scrollTop,index:rows.indexOf(row)};
-    if(box.scrollTop>0) lastMessageScrollTop=box.scrollTop;
+    lastMessageScrollTop=box.scrollTop;
     syncCurrent();
     updateScrollBtn();
   }
   function makeItem(row){
     const button=el("button"), text=el("span");
     button.type="button";
-    text.textContent=label(row);
+    text.textContent=row.page ? row.label : label(row);
     button.append(text);
     button.onclick=()=>jump(row);
     return button;
@@ -393,15 +529,15 @@ const turnNav=(()=>{
   function syncCurrent(){
     if(nav.hidden) return;
     // 长对话滚动时只二分查找阅读线前最后一条提问，不逐个测量全部气泡。
-    let lo=0, hi=rows.length;
+    let lo=0, hi=loaded.length;
     while(lo<hi){
       const mid=(lo+hi)>>1;
-      if(rows[mid].getBoundingClientRect().top<=readLine+1) lo=mid+1;
+      if(rows[loaded[mid]].getBoundingClientRect().top<=readLine+1) lo=mid+1;
       else hi=mid;
     }
     const atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<=1;
     if(selected && selected.top!==box.scrollTop) selected=null;
-    const next=selected?.index ?? (atEnd ? rows.length-1 : Math.max(0,lo-1));
+    const next=selected?.index ?? (atEnd ? rows.length-1 : loaded[Math.max(0,lo-1)] ?? rows.length-1);
     if(next===current) return;
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
     current=next;
@@ -415,7 +551,8 @@ const turnNav=(()=>{
     const rect=main.getBoundingClientRect();
     const top=Math.max(findVisTop(),box.getBoundingClientRect().top);
     const height=composer.getBoundingClientRect().top-top;
-    nav.hidden=rows.length<4 || height<120 || !rect.width || box.scrollHeight<=box.clientHeight+1;
+    const allVisible=loaded.length===rows.length && box.scrollHeight<=box.clientHeight+1;
+    nav.hidden=rows.length<4 || height<120 || !rect.width || allVisible;
     if(nav.hidden){ close(); return; }
     readLine=top+height/5;
     nav.style.top=top-rect.top+height/2+"px";
@@ -431,7 +568,12 @@ const turnNav=(()=>{
   }
   function schedule(){ if(!frame) frame=requestAnimationFrame(layout); }
   function collect(){
-    const next=[...wrap.querySelectorAll(":scope > .row.me, :scope > .turn-block > .row.me")];
+    const visible=new Map();
+    for(const row of wrap.querySelectorAll(".history-page > .turn-block > .row.me")){
+      visible.set(Number(row.parentElement.dataset.tid),row);
+    }
+    const next=historyOutline.items().map(item=>visible.get(item.id) || item);
+    next.push(...wrap.querySelectorAll(":scope > .row.me, :scope > .turn-block > .row.me"));
     if(next.length===rows.length && next.every((row,i)=>row===rows[i])) return;
     const added=next.length-rows.length;
     if(!list.hidden && added>0 && rows.every((row,i)=>row===next[i+added])){
@@ -444,6 +586,8 @@ const turnNav=(()=>{
       nav.hidden=true;
     }
     rows=next;
+    loaded=[];
+    rows.forEach((row,i)=>{ if(!row.page) loaded.push(i); });
     selected=null;
     current=-1;
     schedule();
@@ -467,5 +611,5 @@ const turnNav=(()=>{
     next?.focus();
   };
   collect();
-  return {close};
+  return {close,collect,reveal};
 })();

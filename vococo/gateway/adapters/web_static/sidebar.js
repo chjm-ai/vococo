@@ -1809,7 +1809,9 @@ $("#messages").addEventListener("scroll", ()=>{
   const movedUp=trackMessageScroll();
   updateScrollBtn();
   // 换会话清空 DOM 也会触发 scroll，不能把它当成用户上翻。
-  if(movedUp && $("#messages").scrollTop<100 && S.histLoading!==S.conv && typeof loadEarlierHistory === "function") loadEarlierHistory();
+  if(movedUp && $("#messages").scrollTop<100 && S.histLoading!==S.conv && typeof loadEarlierHistory === "function"){
+    if(!historyOutline.loadAbove()) loadEarlierHistory();
+  }
 }, {passive:true}); // 流式时用户上翻→显示↓按钮
 
 // 按 conv id 找会话对象:普通会话在 S.convs,后台任务(语音/cron)行分别在 S.voiceSidebar.tasks / S.cronJobs

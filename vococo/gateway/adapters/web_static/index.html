@@ -346,6 +346,7 @@ try{
         <div class="fbchips" id="findChips" hidden></div>
       </div>
     </header>
+    <button id="turnNavStatus" type="button" aria-live="polite" hidden></button>
     <nav id="turnNav" aria-label="对话定位" hidden>
       <button id="turnTicks" type="button" aria-label="按提问定位" aria-controls="turnList" aria-expanded="false"></button>
       <div id="turnList" hidden></div>
@@ -1907,7 +1908,7 @@ let _wrapConv=null;
 let _convOpenSeq=0, _chatAnchor=null;
 // 清空消息区的唯一入口:DOM 和 _wrapConv 这个"消息区现在装的是哪个会话"的记号必须同步改,
 // 谁也别单独动其中一半(见 renderTurns / openConv 里的说明)。
-function clearWrap(conv){ $("#wrap").innerHTML=""; _wrapConv=(conv!==undefined?conv:null); }
+function clearWrap(conv){ historyOutline.reset(); $("#wrap").innerHTML=""; _wrapConv=(conv!==undefined?conv:null); }
 function mergeHistoryTurns(current, incoming){
   if(!incoming || !incoming.length) return [];
   if(!current || !current.length) return incoming.slice();
@@ -1924,10 +1925,36 @@ function mergeLatestHistory(current, incoming){
   const older=firstId==null ? [] : current.filter(t=>t.id!=null && t.id<firstId);
   return mergeHistoryTurns(older, incoming);
 }
+function cacheLatestHistory(conv,d){
+  const state=S.histPaging[conv]||(S.histPaging[conv]={loading:false,hasMore:true});
+  // 两次打开间新增超过一页时，旧缓存和最新页可能不相交，直接拼接会漏掉中间的提问。
+  const cached=S.histCache[conv], first=d.turns[0];
+  const overlaps=first && cached?.some(t=>t.id===first.id && t.ts===first.ts);
+  const turns=d.has_more && overlaps ? mergeLatestHistory(cached,d.turns) : d.turns;
+  if(!overlaps) historyOutline.reset();
+  if(!d.has_more || turns[0]===first) state.hasMore=d.has_more===true;
+  histCacheSet(conv,turns);
+  idbSetHist(conv,turns);
+  if(state.hasMore) historyOutline.load(conv,turns[0]?.id);
+  else historyOutline.reset();
+  return turns;
+}
+function historyScrollAnchor(wrap){
+  if(!wrap.firstElementChild?.classList.contains("history-prefix")) return wrap.firstElementChild;
+  // 连续分页补齐缺口时，跳读页可能被同一批正式气泡替换，按可见轮次 ID 保持阅读位置。
+  const nodes=wrap.querySelectorAll(".turn-block[data-tid]"), top=findVisTop();
+  let lo=0, hi=nodes.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>1;
+    if(nodes[mid].getBoundingClientRect().bottom<top) lo=mid+1;
+    else hi=mid;
+  }
+  return nodes[lo] || nodes[nodes.length-1];
+}
 function renderTurns(turns, conv, opts={}){
   const wrap=$("#wrap");
   const preserveScroll=!!opts.preserveScroll || _chatAnchor?.conv===conv;
-  const oldAnchor=preserveScroll ? wrap.firstElementChild : null;
+  const oldAnchor=preserveScroll ? historyScrollAnchor(wrap) : null;
   const oldAnchorTop=oldAnchor ? oldAnchor.getBoundingClientRect().top : 0;
   let changed=(conv!==_wrapConv);
   if(changed){ wrap.innerHTML=""; _wrapConv=conv; }
@@ -1958,7 +1985,7 @@ function renderTurns(turns, conv, opts={}){
     if(!existing.has(tid)) existing.set(tid, []);
     existing.get(tid).push(node);
   }
-  let anchor=null;
+  let anchor=historyOutline.reconcile(turns[0]?.id);
   turns.forEach((t,idx)=>{
     // id 理论上都有(turns 表主键);兜底给个按位置区分的 key,防止万一没有时
     // 多轮全撞在同一个 key 上、互相顶掉导致陈旧节点删不干净。
@@ -1989,9 +2016,9 @@ function renderTurns(turns, conv, opts={}){
   // reviveSSE(切标签页回来/网络恢复/窗口聚焦)重新拉一次历史但内容没变时,不该
   // 打断用户正在向上翻看历史的滚动位置(2026-08-18 修复:曾经无条件 scrollDown(true))。
   if(changed && !preserveScroll) scrollDown(true, opts.smoothScroll);
-  if(preserveScroll && oldAnchor && oldAnchor.isConnected){
-    // 向顶部插入更早轮次后,把原来第一轮的位置顶回来,避免加载历史时画面跳动。
-    const delta=oldAnchor.getBoundingClientRect().top-oldAnchorTop;
+  if(oldAnchor){
+    const restored=oldAnchor.isConnected ? oldAnchor : wrap.querySelector('.turn-block[data-tid="'+oldAnchor.dataset.tid+'"]');
+    const delta=restored ? restored.getBoundingClientRect().top-oldAnchorTop : 0;
     if(delta) $("#messages").scrollTop += delta;
     updateScrollBtn();
   }
@@ -2006,7 +2033,7 @@ function setEarlierHistoryLoading(on){
   node.classList.toggle("on", on);
 }
 async function loadEarlierHistory(){
-  const conv=S.conv;
+  const conv=S.conv, seq=_convOpenSeq;
   if(!conv || isDraftConv(conv)) return;
   const current=S.histCache[conv]||[];
   const first=current[0];
@@ -2019,8 +2046,10 @@ async function loadEarlierHistory(){
   state.promise=(async()=>{
   try{
     const r=await api("/history?conv="+encodeURIComponent(conv)+"&before="+encodeURIComponent(first.id));
+    if(!r.ok) return;
     const d=await r.json();
-    if(S.conv!==conv) return;
+    const cursor=S.histCache[conv]?.[0];
+    if(S.conv!==conv || seq!==_convOpenSeq || cursor?.id!==first.id || cursor.ts!==first.ts) return;
     const older=d.turns||[];
     state.hasMore=d.has_more===true;
     if(!older.length) return;
@@ -2215,6 +2244,9 @@ async function readOpeningHistory(conv, ctl){
 
 async function openConv(conv, silentGroup, inCall=false){
   const openSeq=++_convOpenSeq;
+  historyOutline.reset();
+  turnNav.close();
+  turnNav.collect();
   setLatestHistoryStatus();
   cancelHistoryPrefetch();
   // 在读取磁盘缓存之前取消旧请求,包括切到本地草稿和重复打开同一会话。
@@ -2272,15 +2304,17 @@ async function openConv(conv, silentGroup, inCall=false){
   if(!cached && !isLocal){
     cached = await idbGet("hist:"+conv);        // 内存没有(刷新页面后的第一次打开)→ 试磁盘
     if(S.conv!==conv || openSeq!==_convOpenSeq) return;  // 丢弃切走或同会话重复打开的旧请求
-    if(cached) histCacheSet(conv, cached);
   }
+  // 每次打开只信缓存尾页，旧版落盘的多页历史中间可能有断档。
+  if(cached){ cached=cached.slice(-40); histCacheSet(conv,cached); }
+  S.histPaging[conv]={loading:false,hasMore:(cached?.length||0)>=40};
+  setEarlierHistoryLoading(false);
   const hasMsgs = c && c.turns > 0;             // 侧栏记录里该会话有历史消息
   // 历史快照中的草稿可能已经收尾，只用已完成的轮次起屏。
   const cachedTurns=cached?.filter(turn=>!turn.pending);
   const showingCached=!!cachedTurns?.length;
   if(showingCached){
     $("#convLoading").classList.remove("on");
-    if(!S.histPaging[conv]) S.histPaging[conv]={loading:false,hasMore:cached.length>=40};
     setLatestHistoryStatus("loading");
     renderTurns(cachedTurns, conv);
     scrollDown(true);  // 重开同一会话也回到最新消息，不依赖 DOM 是否变化。
@@ -2309,11 +2343,7 @@ async function openConv(conv, silentGroup, inCall=false){
       if(!owns()) return;  // 连点同会话锚点也只接受最新一次
       $("#convLoading").classList.remove("on");
       setLatestHistoryStatus();
-      const state=S.histPaging[conv]||(S.histPaging[conv]={loading:false,hasMore:true});
-      const turns=mergeLatestHistory(S.histCache[conv], d.turns);
-      if(state.hasMore!==false) state.hasMore=d.has_more===true;
-      histCacheSet(conv, turns);
-      idbSetHist(conv, turns);  // 落盘,下次刷新页面这个会话也能秒开
+      const turns=cacheLatestHistory(conv,d);
       // renderTurns 内部按轮 diff,没变的轮直接跳过——不用再在这里整包比对一次
       const lastCachedId=cachedTurns?.at(-1)?.id;
       const appendedReply=lastCachedId!=null && turns.some(turn=>!turn.pending && turn.id>lastCachedId);
@@ -2400,11 +2430,7 @@ async function reloadHistory(force){
       staleRow.remove();
       refreshEventSidebar({conv});
     }
-    const state=S.histPaging[conv]||(S.histPaging[conv]={loading:false,hasMore:true});
-    const turns=mergeLatestHistory(S.histCache[conv], d.turns);
-    if(state.hasMore!==false) state.hasMore=d.has_more===true;
-    histCacheSet(conv, turns);
-    idbSetHist(conv, turns);
+    const turns=cacheLatestHistory(conv,d);
     if(S.histLoading!==conv) setLatestHistoryStatus();
     renderTurns(turns, conv);  // 内部按轮 diff,没变的轮直接跳过
     if(S.historyRefreshPending) delete S.historyRefreshPending[conv];

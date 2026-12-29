@@ -465,6 +465,7 @@ function updateScrollBtn(){
 }
 // 点↓按钮:平滑滚到底(流式跟滚仍用瞬时,否则追不上不断增长的内容)
 function scrollDownSmooth(){
+  historyOutline.cancel();
   stopMessageScroll();
   _chatAnchor=null;
   const m=$("#messages");
