@@ -1,13 +1,16 @@
-"""每日存储养护：只回收明确可重建的缓存，成果只统计、不按年龄删除。"""
+"""每日存储养护：回收可重建缓存及已启用的作品副本，不删除成果原件。"""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import tempfile
 import time
+
+from . import image_copy_cleanup
 
 _DAY = 86400
 _MIB = 1024 * 1024
@@ -95,7 +98,7 @@ def _groups(data: Path, worktrees: list[Path], repositories: Path | None) -> dic
     copies = [repositories] if repositories is not None else []
     return {"工作树": [data / "worktrees", *worktrees, *copies],
             "附件": [data / name for name in ("audio", "images", "videos", "files")],
-            "恢复备份": [data / "private" / "session-recovery"],
+            "恢复备份": [data / "private" / "session-recovery", data / "image-copy-trash"],
             "数据库": _database_files(data),
             "日志": [data / "logs"], "提示词缓存": [data / "prompt_cache"],
             "视频预览": [data / "videos" / "preview"]}
@@ -126,6 +129,17 @@ def write_report(path: Path, report: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _maintain_image_copies(data: Path, now: float, report: dict) -> None:
+    try:
+        if not image_copy_cleanup.enabled(data):
+            return
+        report["image_copies"] = image_copy_cleanup.sweep(data, now=now, apply=True)
+    except (OSError, ValueError, sqlite3.Error):
+        report["image_copies"] = {"errors": 1}
+    if report["image_copies"]["errors"]:
+        report["errors"].append("图片副本养护未全部完成；未能安全核验的文件已保留")
+
+
 def maintain(data: Path, *, worktrees: list[Path] | None = None,
              repositories: Path | None = None, worktree_scan_ok: bool = True, now: float | None = None) -> dict:
     now = time.time() if now is None else now
@@ -139,6 +153,7 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
             report["caches"][kind] = _expire_cache(data, folder, kind, now)
         except (OSError, ValueError):
             report["errors"].append(f"{kind}缓存回收失败；已保留未处理文件")
+    _maintain_image_copies(data, now, report)
     for name, paths in _groups(data, worktrees or [], repositories).items():
         if name == "工作树" and not worktree_scan_ok:
             # 漏扫外部仓库的结果不能当成占用减少，也不能拿来做下次增长的基线。
@@ -153,5 +168,12 @@ def maintain(data: Path, *, worktrees: list[Path] | None = None,
     if not samples or now - samples[-1]["at"] >= 20 * 3600:
         samples.append({"at": now, "sizes": report["sizes"]})
     report["samples"] = samples[-31:]
-    write_report(report_path, report)
+    try:
+        write_report(report_path, report)
+    except OSError:
+        copies = report.get("image_copies", {})
+        if not any(copies.get(key) for key in ("quarantined", "purged", "errors")):
+            raise
+        # 图片可能已移动，回执写不出也要把计数交给通知入口。
+        copies["report_failed"] = True
     return report

@@ -394,6 +394,28 @@ async def _sweep_and_report() -> tuple[list[dict], bool]:
     return results, worktree_scan_ok
 
 
+async def _notify_image_copies(report: dict) -> None:
+    row = report.get("image_copies", {})
+    moved, removed, errors = (row.get(key, 0) for key in ("quarantined", "purged", "errors"))
+    if not (moved or removed or errors):
+        return
+    body = (f"移入回收区 {moved} 张（保留 14 天），清除 {removed} 张"
+            f"（约 {row.get('purged_bytes', 0) / 1024**2:.1f} MiB）。")
+    logger.info("图片副本养护：%s", body)
+    if errors or row.get("report_failed"):
+        from .alerts import alert
+
+        if errors:
+            body += "未能核验的文件已保留。"
+        if row.get("report_failed"):
+            body += "存储养护回执写入失败，请检查磁盘。"
+        await alert("image-copy-cleanup", "图片副本养护未全部完成", body)
+    elif config.PUSH_ON_PROACTIVE:
+        from ..gateway.adapters.web_push import PUSH
+
+        await PUSH.notify("图片副本养护", body, kind="proactive", tag="image-copy-cleanup")
+
+
 async def sweep_loop() -> None:
     # 不阻塞启动；服务自带每日纯代码巡检，不派模型、不产生新工作副本。
     await asyncio.sleep(60)
@@ -408,11 +430,13 @@ async def sweep_loop() -> None:
             logger.info("仓库回收：移除%s个，保留%s个", sum(r["removed"] for r in results),
                         sum(not r["removed"] for r in results))
         try:
-            await asyncio.to_thread(
+            report = await asyncio.to_thread(
                 storage_maintenance.maintain, config.DATA_DIR, worktrees=_storage_worktrees(results),
                 repositories=config.AGENT_WORKSPACES_DIR.expanduser().absolute() / ".repositories",
                 worktree_scan_ok=worktree_scan_ok,
             )
+            if report:
+                await _notify_image_copies(report)
         except Exception:
             logger.exception("存储养护失败，已保留文件")
         await asyncio.sleep(_DAY)
