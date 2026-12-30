@@ -217,6 +217,106 @@ async def test_lost_upload_receipt_blocks_restart_without_repeating_write(fake_j
 
 
 @pytest.mark.anyio
+async def test_stale_reads_do_not_repeat_writes_or_confuse_full_cell_receipt(fake_job, monkeypatch):
+    job, state = fake_job
+    cli = job.cli
+    delayed = {'fields', 'image', 'before'}
+    tokens = [{'file_token': 'Existing'}]
+    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
+
+    async def lagging(argv, *args, **kwargs):
+        result = await cli(argv, *args, **kwargs)
+        data = result['data']
+        if argv[1] == '+record-list' and state['writes'] and 'fields' in delayed:
+            data['data'][0][1] = None
+            delayed.remove('fields')
+        if argv[1] == '+record-get' and 'before' in delayed:
+            data['data'][0][-1] = None
+            delayed.remove('before')
+        if argv[1] == '+record-get' and 'image' in state['writes'] and 'image' in delayed:
+            data['data'][0][-1] = tokens[:1]
+            delayed.remove('image')
+        if argv[1] == '+record-upload-attachment':
+            tokens.extend(data['attachments']['recA']['fldA'])
+            data['attachments']['recA']['fldA'] = tokens.copy()
+        return result
+
+    job.cli = lagging
+    await job.work()
+    assert job.summary()['images_verified'] == 3 and not delayed
+    assert state['writes'] == ['fields', 'image', 'image']
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('case', ['before', 'empty', 'multiple', 'wrong_cell', 'other_upload', 'changed', 'lost_old', 'mixed', 'size'])
+async def test_attachment_conflicts_fail_closed(fake_job, monkeypatch, case):
+    job, state = fake_job
+    cli = job.cli
+    other = {'file_token': 'Other', 'size': len(b'safe:1')}
+    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
+
+    async def conflicting(argv, *args, **kwargs):
+        result = await cli(argv, *args, **kwargs)
+        if argv[1] == '+record-upload-attachment':
+            receipts = result['data']['attachments']['recA']
+            if case == 'mixed':
+                receipts['fldB'] = [other]
+            if case == 'multiple':
+                receipts['fldA'].append(other)
+            if case == 'empty':
+                receipts['fldA'] = []
+            if case == 'wrong_cell':
+                result['data']['attachments'] = {'recB': {'fldA': [other]}}
+        if argv[1] == '+record-get':
+            cell = result['data']['data'][0][-1]
+            if case == 'before':
+                cell.append(other)
+            if 'image' in state['writes']:
+                cell[-1]['size'] = 999 if case == 'size' else len(b'safe:1')
+                if case == 'other_upload':
+                    cell.append(other)
+                if case == 'changed':
+                    cell[-1] = other
+                if case == 'lost_old':
+                    cell.pop(0)
+        return result
+
+    job.cli = conflicting
+    await job.work()
+    assert job.summary()['status'] == ('stopped' if case == 'before' else 'needs_reconciliation')
+    assert state['writes'].count('image') == (0 if case == 'before' else 1)
+    assert not job.journal()['receipts']
+    assert bool(job.journal()['pending']) == (case != 'before')
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('change', ['removed', 'extra', 'duplicate'])
+async def test_final_check_and_resume_keep_non_manifest_attachments(fake_job, monkeypatch, change):
+    job, state = fake_job
+    cli = job.cli
+    job.manifest['images'] = job.manifest['images'][1:2]
+    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
+
+    async def edited(argv, *args, **kwargs):
+        result = await cli(argv, *args, **kwargs)
+        if argv[1] == '+record-list' and 'image' in state['writes']:
+            cell = result['data']['data'][0][-1]
+            if change == 'removed':
+                cell.pop(0)
+            else:
+                cell.append(cell[-1] if change == 'duplicate' else {'file_token': 'Extra'})
+        return result
+
+    job.cli = edited
+    for candidate in (job, job, replace(job, session='web:another')):
+        await candidate.work()
+        assert candidate.summary()['status'] == 'stopped'
+        assert state['writes'] == ['fields', 'image']
+    with pytest.raises(ValueError):
+        await replace(job, session='web:another').preview()
+
+
+@pytest.mark.anyio
 async def test_changed_image_is_not_uploaded(fake_job):
     job, state = fake_job
     job.manifest['images'][1]['sha256'] = '0' * 64

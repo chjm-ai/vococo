@@ -163,6 +163,23 @@ def _tokens(cell):
     return {v['file_token'] for v in cell if isinstance(v, dict) and isinstance(v.get('file_token'), str)}
 
 
+def _cell(row, name):
+    values = row[name]
+    if values is None:
+        return {}
+    if (not isinstance(values, list) or len(_tokens(values)) != len(values)
+            or not all(TOKEN.fullmatch(v['file_token']) for v in values)):
+        raise _VerificationError('附件验收失败：附件标识缺失、重复或无效。')
+    return {v['file_token']: v.get('size') for v in values}
+
+
+async def _read_delays():
+    for seconds in (0, *VERIFY_DELAYS):
+        if seconds:
+            await asyncio.sleep(seconds)
+        yield
+
+
 def _save(path, state):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.state-', delete=False, mode='w') as f:
@@ -296,43 +313,73 @@ class Job:
         wants = {skus[sku]: values for sku, values in self.manifest['rows'].items()}
         identity = {skus[sku]: sku for sku in self.manifest['rows']}
         pending = self._blank_patch(wants, rows, identity)
-        actual, verified = rows, 0
+        state.update(fields_verified=0, fields_preserved=sum(map(len, wants.values())) - sum(map(len, pending.values())))
         for batch in _batches(pending):
             patch = self._blank_patch(batch, await self.read_all(), identity)
+            count = sum(map(len, patch.values()))
+            state['fields_preserved'] += sum(map(len, batch.values())) - count
             if not patch:
                 continue
             await self.call('base.record-batch-update', {'json': {'update_records': patch}}, write=True)
-            actual = await self.read_all()
-            self._blank_patch(patch, actual, identity)
-            if any(not _matches(actual[rid][k], v) for rid, values in patch.items() for k, v in values.items()):
-                raise ValueError('有明细字段读回不匹配，停止导入。')
-            verified += sum(map(len, patch.values()))
-        state['fields_verified'] = verified
-        state['fields_preserved'] = sum(map(len, wants.values())) - verified
+            async for _ in _read_delays():
+                actual = await self.read_all()
+                self._blank_patch(patch, actual, identity)
+                if all(_matches(actual[rid][k], v) for rid, values in patch.items() for k, v in values.items()):
+                    break
+            else:
+                raise _VerificationError('明细读回不匹配，停止导入。')
+            state['fields_verified'] += count
+            _save(self.state_path, state)
         _save(self.state_path, state)
 
     @staticmethod
     def operation_key(item, rid, field):
         return digest(json.dumps([rid, field, item['sha256']]).encode())
 
-    async def upload(self, item, index, rid, field, state, journal):
+    async def check_cell(self, item, rid, expected):
+        async for _ in _read_delays():
+            try:
+                row = await self.read_record(rid, item['sku'])
+            except (_UnconfirmedResult, TimeoutError):
+                continue
+            current = _cell(row, item['field'])
+            if current.keys() == expected:
+                return current
+            if current.keys() - expected:
+                raise _VerificationError('出现未登记的新增附件。')
+        raise _AttachmentNotVisible('多次读回仍未能核实预期附件。')
+
+    async def confirm_upload(self, result, item, rid, field, expected, size):
+        # 不能只凭大小认领新图；必须有本次写入返回的唯一新标识。
+        receipts = result.get('attachments')
+        if not isinstance(receipts, dict) or set(receipts) != {rid}:
+            raise _VerificationError('未收到唯一目标记录回执。')
+        cell = receipts[rid]
+        if not isinstance(cell, dict) or set(cell) != {field}:
+            raise _VerificationError('未收到唯一目标字段回执。')
+        reported = _cell(cell, field)
+        added = reported.keys() - expected
+        if len(added) != 1:
+            raise _VerificationError('未收到唯一新增附件标识。')
+        token = next(iter(added))
+        actual = await self.check_cell(item, rid, expected | added)
+        if reported[token] not in (None, size) or actual[token] not in (None, size):
+            raise _VerificationError('新增附件大小不符。')
+        return token
+
+    async def upload(self, item, index, rid, field, state, journal, expected):
         name, raw = await snapshot(str(self.root / item['file']), self.session)
         if digest(raw) != item['sha256']:
             raise ValueError('图片与已审批摘要不一致，未上传。')
         image = await asyncio.to_thread(normalize_image, name, raw)
-        previous = await self.read_record(rid, item['sku'])
-        if item['field'] not in previous:
-            raise ValueError('飞书未返回目标附件列。')
+        await self.check_cell(item, rid, expected)
         op_key = self.operation_key(item, rid, field)
         state['inflight'] = {'index': index, 'sku': item['sku'], 'field': item['field']}
         journal['pending'] = {'operation': op_key, 'record': rid, 'field': field, 'sha256': item['sha256']}
         _save(self.journal_path, journal)
         _save(self.state_path, state)
         result = await self.call('base.record-upload-attachment', {'record-id': rid, 'field-id': field}, image, write=True)
-        receipt = _tokens(result.get('attachments', {}).get(rid, {}).get(field)) - _tokens(previous[item['field']])
-        if len(receipt) != 1:
-            raise ValueError('未收到唯一新增附件回执，请人工对账。')
-        token = next(iter(receipt))
+        token = await self.confirm_upload(result, item, rid, field, expected, len(image))
         journal['receipts'][op_key] = token
         journal['pending'] = None
         _save(self.journal_path, journal)
@@ -366,7 +413,26 @@ class Job:
                 raise _AttachmentNotVisible('附件验收未通过：目标格未读到已登记附件，请核对，不要重传。')
             seen.add(cell_token)
             matched[key] = token
+        self.check_baseline(skus, rows, journal, seen)
         return matched
+
+    def check_baseline(self, skus, rows, journal, seen):
+        # 基线与回执共用目标表台账，同一清单换会话也不能重置原有附件。
+        targets = {(skus[i['sku']], i['field']) for i in self.manifest['images']}
+        baselines = journal.setdefault('baselines', {})
+        if self.sha not in baselines:
+            baselines[self.sha] = [[r, n, sorted(_cell(rows[r], n))] for r, n in sorted(targets)]
+        cells = {(r, n): set(tokens) for r, n, tokens in baselines[self.sha]}
+        if cells.keys() != targets:
+            raise _VerificationError('附件验收失败：目标记录变化。')
+        for rid, name, token in seen:
+            cells[rid, name].add(token)
+        for (rid, name), expected in cells.items():
+            current = _cell(rows[rid], name).keys()
+            if current - expected:
+                raise _VerificationError('附件验收失败：出现额外附件。')
+            if expected - current:
+                raise _AttachmentNotVisible('附件验收失败：缺少历史附件。')
 
     async def final_check(self, skus, fields, state, journal):
         # 上传回执可能早于列表可见；只重读，不重入上传或字段写入流程。
@@ -388,13 +454,19 @@ class Job:
                     raise
                 raise _VerificationError('附件验收多次读回失败，请重新预检，不要重传。') from exc
 
-    async def fill_images(self, skus, fields, state, journal):
+    async def fill_images(self, skus, rows, fields, state, journal):
+        cells = {}
         for index, item in enumerate(self.manifest['images']):
-            key, rid = str(index), skus[item['sku']]
+            key, rid, name = str(index), skus[item['sku']], item['field']
             if key in state['done']:
                 continue
-            token = await self.upload(item, index, rid, fields[item['field']]['id'], state, journal)
+            if (rid, name) not in cells:
+                cells[rid, name] = set(_cell(rows[rid], name))
+            expected = cells[rid, name]
+            token = await self.upload(item, index, rid, fields[name]['id'], state, journal, expected)
+            expected.add(token)
             state['done'][key] = token
+            state['images_checked'] = len(state['done'])
             state['inflight'] = None
             _save(self.state_path, state)
         await self.final_check(skus, fields, state, journal)
@@ -408,6 +480,8 @@ class Job:
                 raise ValueError('此表有一笔上传结果待核对，禁止自动重传。')
             skus, rows, fields = await self.scope()
             matched = self.match_images(skus, rows, fields, state, journal)
+            if self.manifest['images']:
+                _save(self.journal_path, journal)
             state['done'].update(matched)
             state['images_checked'] = len(matched)
             state['inflight'] = None
@@ -415,7 +489,7 @@ class Job:
             if self.manifest['rows']:
                 await self.fill_rows(skus, rows, state)
             if self.manifest['images']:
-                await self.fill_images(skus, fields, state, journal)
+                await self.fill_images(skus, rows, fields, state, journal)
             state['status'] = 'completed'
         except (ValueError, OSError, TimeoutError, KeyError, TypeError) as exc:
             state['status'] = 'needs_reconciliation' if state['inflight'] else 'stopped'
