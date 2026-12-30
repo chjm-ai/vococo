@@ -38,6 +38,7 @@ async def env(isolated, monkeypatch):
     state_events = []
     monkeypatch.setattr(task_events, "_main_event_bridge", state_events.append)
     monkeypatch.setattr(agent.providers, "resolve", lambda *_: ("fixture-model", {}))
+    monkeypatch.setattr(agent.providers, "available_models", lambda *a, **kw: [("fixture-model", "测试模型", "api")])
     monkeypatch.setattr(agent.providers, "sidecar_env", lambda *a, **kw: None)
     monkeypatch.setattr(agent.client_pool, "discard", AsyncMock())
     monkeypatch.setattr(agent.client_pool, "_pool", {})

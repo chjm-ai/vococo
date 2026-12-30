@@ -23,7 +23,7 @@ def voice_env(isolated, monkeypatch):
     # 只拦执行和通知，派发、权限捕获、落库、模型选择均走真实代码。
     monkeypatch.setattr(task_runner, "_maybe_start_next", lambda: None)
     monkeypatch.setattr(task_runner, "_notify_activity", lambda *_: None)
-    monkeypatch.setattr(config, "MODEL", "background-default")
+    monkeypatch.setattr(config, "MODEL", "claude-background-default")
     owner = agents.create("语音路由测试")
     source = f"web:p{owner['project_hash']}:voice"
     session_store.bind_session(source, agent_id=owner["id"])
@@ -98,7 +98,7 @@ async def test_voice_routes_real_dispatch_without_resumable_parent(voice_env, mo
     assert row["relation"] == "independent" and row["parent_execution_id"] is None
     assert session_store.get_sdk_session_id(source) is None
     if flag == "1":
-        assert session_store.get_chosen_model(row["session_key"]) == "background-default"
+        assert session_store.get_chosen_model(row["session_key"]) == "claude-background-default"
         assert new_call.call_args.args[:2] == (source, "independent")
         assert new_call.call_args.kwargs["model"] is None
         assert new_call.call_args.kwargs["origin"] == "voice"
@@ -106,7 +106,7 @@ async def test_voice_routes_real_dispatch_without_resumable_parent(voice_env, mo
     else:
         old_call.assert_called_once()
         new_call.assert_not_called()
-        assert not session_store.get_chosen_model(row["session_key"])
+        assert session_store.get_chosen_model(row["session_key"]) == "claude-background-default"
 
 
 @pytest.mark.anyio

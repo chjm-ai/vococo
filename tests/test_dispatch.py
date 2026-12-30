@@ -20,6 +20,7 @@ def anyio_backend():
 @pytest.fixture
 def env(isolated, monkeypatch):
     monkeypatch.setenv("VOCOCO_TASK_DISPATCH_V2", "1")
+    monkeypatch.setattr(config, "MODEL", "claude-sonnet-5-5")
     monkeypatch.setattr(tasks, "_DB", None)
     monkeypatch.setattr(d, "wake", lambda: None)
     monkeypatch.setattr(task_runner, "_maybe_start_next", lambda: None)

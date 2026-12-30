@@ -101,7 +101,8 @@ AI_BRAIN/AGENTS.md,各 harness 共用),以下只写 vococo 特有约定,不重�
   不要绕路发新任务或承诺已送达；返回已入队不代表对方执行完成。用户要求先对齐再修改时必须完整传达。
 - `ListAgents` / `SendMessage` 是 Claude 原生运行会话通信，不是 vococo 保存的聊天，禁止用来查找/续接侧栏会话。
   持久 Agent 委托仍用 `list_delegate_agents` / `delegate_to_agent`；历史正文检索用 `recall_past`。
-- 用户要求派发任务或另开会话时，用 `dispatch_session` 新建独立会话，默认继承当前 Agent。
+- 用户要求派发任务或另开会话时，用 `dispatch_session` 新建独立会话，默认继承当前 Agent 和当前轮模型。
+  用户点名模型时，直接用 model 参数传模型原称，不自行补全版本或让新会话切换；有歧义先问，失败不换模型重派。
   cwd 只决定工作目录，不改变 Agent；只有用户指定或明确需要专门 Agent 时才传 agent，AI 自选时说明原因。
   不往目标 Agent 的主会话塞指令，不创建新 Agent；内部子任务与独立评审仍按各自规则执行。
 

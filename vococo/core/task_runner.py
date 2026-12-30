@@ -716,6 +716,9 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         if goal and goal.get('model') != model:
             error_note = '持续目标的模型已变化，未执行。请重新发起目标。'
             return
+        expected_route = None
+        if row.get("model_plan") and turn_text is None and row["run_version"] == 1:
+            expected_route = dispatching.check_model_plan(json.loads(row["model_plan"]), chosen_at_start)
         # 起跑先记下本轮计划模型：running 期间回执不报上一轮的旧模型，收尾再用 SDK 回报覆盖。
         tasks.set_run_model(task_id, model)
         # 追加的标记指令只喂给模型,不进 turns 表(session_key.start_turn 存的是
@@ -734,6 +737,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
                     raise ValueError(refused)
 
         execution = {"token_budget": token_budget, "usage_callback": track_usage}
+        if expected_route:
+            execution["expected_route"] = expected_route
         instruction = _approval_instruction(approval_retry, row) if approval_retry else prompt_text
         if goal:
             if inline_goal:
@@ -903,7 +908,8 @@ async def _run_with_workspace(task_id: str, turn_text: str | None, *, fresh: boo
         or preferred_model
     )
     try:
-        tasks.set_run_model(task_id, _canonical_run_model(actual_model, preferred_model))
+        if final_reply is not None or not row.get("model_plan"):
+            tasks.set_run_model(task_id, _canonical_run_model(actual_model, preferred_model))
     except Exception as exc:  # noqa: BLE001 —— 模型快照写失败不影响任务收尾
         print(f"[task_runner] 执行模型记录失败:{exc}", flush=True)
 
@@ -1150,6 +1156,7 @@ def dispatch(
     job_id: str | None = None,
     agent: str | None = None,
     goal: dict | None = None,
+    model_plan: dict | None = None,
 ) -> dict:
     """落库 + 尝试立即起跑(并发满则排队)。立即返回任务行,不等待执行。
 
@@ -1181,7 +1188,7 @@ def dispatch(
                "dispatch_platform": dispatch_platform, "dispatch_chat_id": dispatch_chat_id,
                "origin": origin, "task_id": task_id,
                "session_key": session_key, "job_id": job_id,
-               "agent_id": target_id}
+               "agent_id": target_id, "model_plan": model_plan}
     if goal and (access.get('chain_session') or access.get('remote_brain')):
         raise ValueError('持续任务只支持由网页用户直接创建。')
     if access.get("chain_session"):
@@ -1190,13 +1197,11 @@ def dispatch(
         extra = {'kind': 'goal', 'goal': goal} if goal else {}
         task = tasks.create(title, prompt, source_session_key=context_session_key,
                             source_access=access, **options, **extra)
-    if model:
+    if model and not model_plan:
         session_store.set_chosen_model(tasks.session_key(task["id"]), model)
     _maybe_start_next()
-    # 派发瞬间就推给在线页面(状态条立刻出现);重新 get 拿最新状态——
-    # 上一行可能已把它从 queued 拉成 running
     _notify_activity(task["id"])
-    return task
+    return tasks.get(task["id"])
 
 
 def resume_goal(row: dict, model: str, *, scope_confirmation: str | None = None) -> bool:

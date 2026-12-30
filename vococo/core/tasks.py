@@ -207,6 +207,7 @@ def _conn() -> sqlite3.Connection:
             # 任务自己最近一轮实际执行的模型(执行时写死)。会话的 session_meta.model
             # 会被网页端追问改写，回执必须以任务这里记下的为准。
             ("model", "model TEXT NOT NULL DEFAULT ''"),
+            ("model_plan", "model_plan TEXT"),  # 首次派发快照，与后续执行记录分开。
         ):
             try:
                 _DB.execute(f"ALTER TABLE tasks ADD COLUMN {ddl}")
@@ -264,6 +265,7 @@ def create(
     session_key: str | None = None,
     job_id: str | None = None,
     goal: dict | None = None,
+    model_plan: dict | None = None,
 ) -> dict:
     """落库一条 queued 任务,返回完整行。
 
@@ -284,17 +286,21 @@ def create(
         agent_id = _bind_task_session(key, agent_id, cwd, source_session_key)
         from ..memory import session_store
 
+        # 先锁定新会话的模型，再让队列看见任务；写入失败不能留下按默认值启动的任务。
+        if model_plan:
+            session_store.set_chosen_model(key, model_plan["model"])
         if not session_store.get_title(key):
             session_store.set_title(key, title)
     now = time.time()
     c.execute(
         "INSERT INTO tasks(id,title,prompt,cwd,cwd_explicit,status,progress_note,result_summary,"
         "result_full,dispatch_platform,dispatch_chat_id,origin,agent_id,kind,source_session_key,source_access,"
-        "session_key,job_id,created_at,updated_at,goal_state) "
-        "VALUES (?,?,?,?,?,'queued','','','',?,?,?,?,?,?,?,?,?,?,?,?)",
+        "session_key,job_id,created_at,updated_at,goal_state,model,model_plan) "
+        "VALUES (?,?,?,?,?,'queued','','','',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (tid, title, prompt, cwd, int(cwd_explicit), dispatch_platform, dispatch_chat_id, origin,
          agent_id, kind, source_session_key, json.dumps(source_access) if source_access else None,
-         key, job_id, now, now, json.dumps(goal) if goal else None),
+         key, job_id, now, now, json.dumps(goal) if goal else None,
+         model_plan["model"] if model_plan else "", json.dumps(model_plan) if model_plan else None),
     )
     if commit:
         c.commit()

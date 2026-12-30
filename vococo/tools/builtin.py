@@ -1703,7 +1703,8 @@ async def generate_image(args: dict) -> dict:
     "cwd:要在哪个项目目录下干活,不传则跟随当前对话绑定的项目(不绑定项目就落到"
     "vococo 自己的仓库),同样走 worktree 隔离,不会碰主目录。"
     "agent:可选的 Agent 名称或唯一 ID；默认继承当前 Agent，cwd 不改变身份。"
-    "只有用户指定或明确需要专门 Agent 时才传；AI 自选时说明原因。",
+    "只有用户指定或明确需要专门 Agent 时才传；AI 自选时说明原因。"
+    "model: 默认继承当前轮模型。用户点名时必须传原话中的模型名，歧义先问用户；不要只写进 prompt 或让新会话自行切换。",
     {
         "type": "object",
         "properties": {
@@ -1711,40 +1712,42 @@ async def generate_image(args: dict) -> dict:
             "prompt": {"type": "string"},
             "cwd": {"type": "string"},
             "agent": {"type": "string"},
+            "model": {"type": "string"},
         },
         "required": ["title", "prompt"],
     },
 )
 async def dispatch_session(args: dict) -> dict:
-    from ..core import task_runner
+    from ..core import dispatch, task_runner
     from ..gateway import clarify
 
     title = (args.get("title") or "").strip()
     prompt = (args.get("prompt") or "").strip()
     if not (title and prompt):
-        return _ok("dispatch_session 需要 title 和 prompt 都非空。")
+        return _ok("dispatch_session 需要 title 和 prompt 都非空。") | dispatch.TOOL_ERROR
+    source = clarify.get_context()
     ctx = clarify.current()
     # cwd 显式传入时优先;否则由统一后台任务入口按当前会话匹配项目,
     # 匹配不到再落默认项目。任务执行时还会在该根目录下创建独立 worktree。
     cwd = (args.get("cwd") or "").strip() or None
     dispatch_platform = ctx.adapter.platform if (ctx and ctx.adapter) else None
     dispatch_chat_id = str(ctx.chat_id) if (ctx and ctx.chat_id is not None) else None
+    origin = "voice" if dispatch_platform == "voice" else "chat"
+    session = source.session_key if source else None
     try:
+        plan = dispatch.model_plan(session, args.get("model"), origin)
         task = task_runner.dispatch(
             title=title, prompt=prompt, cwd=cwd, agent=(args.get("agent") or "").strip() or None,
             dispatch_platform=dispatch_platform, dispatch_chat_id=dispatch_chat_id,
-            origin="chat", context_session_key=ctx.session_key if ctx else None,
+            origin=origin, model_plan=plan, context_session_key=session,
         )
     except (ValueError, TypeError) as exc:
-        return _ok(f"派发失败:{exc}")
-    from ..core import tasks
-
-    key = tasks.session_key(task["id"])
+        return _ok(f"派发失败:{exc}") | dispatch.TOOL_ERROR
+    key = task["session_key"]
     conv = config.conversation_id_for_key(key)
     return _ok(
         f"已派发一条独立新会话,session_id={key},task_id={task['id']},标题「{title}」,"
-        f"状态:{task['status']}。跑完会推送通知;也可以直接告诉用户 conv={conv}。"
-        "这个新会话已经开始跑,用户可以在网页端搜索这个 id 找到它。"
+        f"模型:{plan['model']}（{plan['source']}）,状态:{task['status']}。跑完会推送通知;也可以直接告诉用户 conv={conv}。"
     )
 
 async def _confirm_force_restart(ctx, others: list[str]) -> bool:
@@ -2002,7 +2005,7 @@ async def set_external_mcp(args: dict) -> dict:
     "指代不明确(如只说「切到 opus」而 opus 有好几档)时会返回候选清单,你据此再向"
     "用户澄清,不要自己替他挑。只影响当前会话,从【下一轮】开始生效——本轮仍由旧"
     "模型把话答完,这一点要如实告诉用户;想回到默认模型时说「恢复默认」即可。"
-    "注意别跟派后台任务时给 voice_dispatch_task 传的 model(只管那一个任务)混淆,"
+    "独立任务请在 dispatch_session 或 voice_dispatch_task 里传 model，"
     "后台任务的模型由派发那一刻决定,不受本工具影响。",
     {
         "type": "object",
@@ -2012,15 +2015,16 @@ async def set_external_mcp(args: dict) -> dict:
 )
 async def switch_model(args: dict) -> dict:
     from .. import providers
+    from ..core.dispatch import TOOL_ERROR
     from ..gateway import clarify
     from ..gateway.core import MODEL_CHOICES
 
     text = (args.get("model") or "").strip()
     if not text:
-        return _ok("switch_model 需要 model 参数:用户想切到的模型名/说法。")
+        return _ok("switch_model 需要 model 参数:用户想切到的模型名/说法。") | TOOL_ERROR
     ctx = clarify.current()
     if ctx is None or not getattr(ctx, "session_key", ""):
-        return _ok("当前轮次没有可切换的会话上下文,无法切换模型。")
+        return _ok("当前轮次无法切换模型。独立任务需在派发时通过 model 指定，不能靠任务自行切换。") | TOOL_ERROR
     # 「恢复默认/自动/切回默认」→ 清掉本会话的模型覆盖,回到设置页/全局默认回落链
     norm = providers.normalize_model_text(text)
     if any(k in norm for k in ("默认", "自动", "default", "auto")):
@@ -2033,13 +2037,13 @@ async def switch_model(args: dict) -> dict:
         return _ok(
             f"已配置的模型里没找到与「{text}」匹配的。目前可用的有:{listing}"
             "——请让用户说得更具体,或从这些里挑一个。"
-        )
+        ) | TOOL_ERROR
     if len(hits) > 1:
         listing = "、".join(f"{i+1}.{mid}" for i, (mid, _l, _g) in enumerate(hits))
         return _ok(
             f"「{text}」同时匹配到多个模型:{listing}。请向用户确认要切哪一个,"
             "或让用户说得更具体(带上系列/版本,如「opus 4.6」「sonnet 5.5」)。"
-        )
+        ) | TOOL_ERROR
     mid, label, _g = hits[0]
     session_store.set_chosen_model(ctx.session_key, mid)
     return _ok(

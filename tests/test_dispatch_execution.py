@@ -8,7 +8,77 @@ from vococo import config
 from vococo.core import dispatch as d, tasks
 from vococo.gateway.adapters.base import Incoming
 from vococo.gateway.run import GatewayRunner
-from vococo.tools import sessions
+from vococo.tools import builtin, sessions
+
+
+@pytest.mark.anyio
+async def test_sdk_dispatch_error_and_first_request_model(env, monkeypatch):
+    from claude_agent_sdk import create_sdk_mcp_server
+    from claude_agent_sdk._internal.sdk_mcp_bridge import SdkMcpBridge
+    from vococo.gateway import clarify
+
+    choices = [('gpt-6.2-sol', 'Sol', 'api'), ('gpt-6.2-astra', 'Astra', 'api')]
+    monkeypatch.setattr(d.providers, 'available_models', lambda *_: choices)
+    monkeypatch.setattr(d.providers, 'resolve', lambda model, default: (model or default, {}))
+    server = create_sdk_mcp_server(name='vococo', tools=[builtin.dispatch_session, builtin.switch_model])
+    bridge = SdkMcpBridge('vococo', server['instance'])
+
+    async def request(method, params, number):
+        response = await bridge.handle({'jsonrpc': '2.0', 'id': number, 'method': method, 'params': params})
+        return response['result']
+
+    token = clarify.bind_turn(env.source, env.turn, model='gpt-6.2-sol')
+    try:
+        await request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                     'clientInfo': {'name': 'test', 'version': '1'}}, 1)
+        await bridge.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        refused = await request('tools/call', {'name': 'switch_model', 'arguments': {'model': 'gpt-6.2-astra'}}, 2)
+        assert refused['isError'] and '无法切换' in str(refused)
+        for index, model in enumerate(('GPT6.2', 'gpt-6.2-astra', None), 3):
+            args = {'title': '积木', 'prompt': '设计海龟'}
+            if model:
+                args['model'] = model
+            result = await request('tools/call', {'name': 'dispatch_session', 'arguments': args}, index)
+            if index == 3:
+                assert result['isError'] and '歧义' in str(result) and not tasks.list_recent(1)
+            else:
+                assert not result.get('isError') and '已派发' in str(result)
+    finally:
+        await bridge.aclose()
+        clarify.unbind_turn(env.source, env.turn, token)
+    await settle()
+    assert sorted(c.options.model for c in env.clients) == ['gpt-6.2-astra', 'gpt-6.2-sol']
+    assert all(row['status'] == 'done' for row in tasks.list_recent(2))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('change', ['default', 'chosen', 'removed', 'provider'])
+async def test_queued_dispatch_rechecks_selection_and_route(env, monkeypatch, change):
+    from vococo.core import task_runner
+    from vococo.memory import session_store
+
+    choices = [('gpt-6.2-sol', 'Sol', 'api')]
+    monkeypatch.setattr(d.providers, 'available_models', lambda *_: choices)
+    monkeypatch.setattr(config, 'TASK_MAX_CONCURRENCY', 0)
+    await builtin.dispatch_session.handler({'title': '积木', 'prompt': '设计海龟', 'model': 'gpt-6.2-sol'})
+    row, = tasks.list_queued()
+    if change == 'default':
+        monkeypatch.setattr(config, 'MODEL', 'other')
+    elif change == 'chosen':
+        session_store.set_chosen_model(row['session_key'], 'other')
+    elif change == 'removed':
+        choices.clear()
+    else:
+        monkeypatch.setattr(d.providers, 'resolve', lambda *_: ('different-upstream', {}))
+    monkeypatch.setattr(config, 'TASK_MAX_CONCURRENCY', 1)
+    task_runner._maybe_start_next()
+    await settle()
+    finished = tasks.get(row['id'])
+    if change == 'default':
+        assert finished['status'] == 'done' and len(env.clients) == 1
+    else:
+        assert finished['status'] == 'failed' and not env.clients
+        assert '模型' in finished['result_summary'] and finished['model'] == 'gpt-6.2-sol'
 
 
 @pytest.mark.anyio
@@ -50,6 +120,7 @@ async def test_resume_startup_failure_releases_claim(env, monkeypatch):
 @pytest.mark.parametrize("exhausted", [False, True])
 async def test_voice_children_and_automatic_resume_keep_daily_budget(env, monkeypatch, exhausted):
     monkeypatch.setenv("VOCOCO_TASK_DISPATCH_V2", "1")
+    monkeypatch.setattr(config, "MODEL", "fixture-model")
     monkeypatch.setattr(config, "BG_DAILY_TOKEN_BUDGET", 10000)
     monkeypatch.setattr(d, "wake", lambda: None)
     from vococo.gateway import web_bridge

@@ -125,9 +125,9 @@ async def voice_dispatch_task(args: dict) -> dict:
     # cwd 显式传入时优先;否则由统一后台任务入口按当前会话匹配项目,
     # 匹配不到再回落默认项目。执行时会在项目根下创建任务专属 worktree。
     cwd = (args.get("cwd") or "").strip() or None
-    model = (args.get("model") or "").strip()
+    model = args.get("model")
     if not (title and prompt):
-        return _ok("voice_dispatch_task 需要 title 和 prompt 都非空。")
+        return _ok("voice_dispatch_task 需要 title 和 prompt 都非空。") | dispatch.TOOL_ERROR
     # 2026-08-04 续接优先(见 voice/prompts.py 规则8):派发前先检测可能承接的
     # 既有语音任务,命中返回候选提示、不派发——把"该不该续接"从模型自觉变成
     # 系统强制过一遍,堵住"规则只是软建议、模型直接新开"的走样。
@@ -150,22 +150,23 @@ async def voice_dispatch_task(args: dict) -> dict:
     try:
         if dispatch.enabled():
             if not ctx or not ctx.session_key:
-                return _ok("派发失败:缺少语音来源会话，请重新发起。")
+                raise ValueError("缺少语音来源会话，请重新发起。")
             # 实时音频没有可恢复的 SDK 父轮，只创建独立会话，不挂自动续跑关系。
             task = dispatch.dispatch(
                 ctx.session_key, "independent", title, prompt, cwd=cwd, agent=agent,
-                model=model or None, origin="voice",
+                model=model, origin="voice",
                 platform=dispatch_platform, chat_id=dispatch_chat_id,
             )
         else:
             task = task_runner.dispatch(
-                title=title, prompt=prompt, cwd=cwd, model=model or None, agent=agent,
+                title=title, prompt=prompt, cwd=cwd, agent=agent,
+                model_plan=dispatch.model_plan(None, model, "voice"),
                 dispatch_platform=dispatch_platform, dispatch_chat_id=dispatch_chat_id,
                 origin="voice", context_session_key=ctx.session_key if ctx else None,
             )
     except (ValueError, TypeError) as exc:
-        return _ok(f"派发失败:{exc}")
-    model_note = f",模型:{model}" if model else ""
+        return _ok(f"派发失败:{exc}") | dispatch.TOOL_ERROR
+    model_note = f",模型:{task['model']}"
     return _ok(f"已派发,session_id={tasks.session_key(task['id'])},标题「{title}」{model_note},状态:{status_word(task['status'])}。")
 
 

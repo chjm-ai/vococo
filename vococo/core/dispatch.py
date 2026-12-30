@@ -175,15 +175,60 @@ def _target(session: str, reference: str | None) -> dict:
     return target or agents.get(agents.GENERAL_ID)
 
 
-def _model(session: str, selection: str | None, origin: str) -> str:
-    if not selection:
-        return (session_store.get_chosen_model(session) if origin != "voice" else "") or config.MODEL
+def _requested_model(selection: str, choices: list[tuple[str, str, str]]) -> str:
+    from ..gateway import settings_store
+
+    if not isinstance(selection, str) or not selection.strip() or len(selection) > 100:
+        raise ValueError("model 必须是非空文本，最多 100 字符")
+    # 先拦停用的完整 ID，避免它被当成第三方同名模型的简称。
+    wanted = providers.normalize_model_text(selection)
+    if any(providers.normalize_model_text(mid) == wanted for mid in settings_store.list_disabled_models()):
+        raise ValueError(f"模型不可用：{selection}，请确认后再派发")
+    hits = providers.match_models_by_text(selection, choices)
+    if not hits:
+        raise ValueError(f"模型不可用：{selection}，请确认后再派发")
+    if len(hits) != 1:
+        raise ValueError(f"模型有歧义，请用户选择：{'、'.join(mid for mid, _, _ in hits)}")
+    return hits[0][0]
+
+
+def _unlisted_official(model: str) -> bool:
+    from ..gateway import settings_store
+
+    # 只有裸 Claude ID 能直接走订阅；第三方缺失时不能回落到官方。
+    return model.startswith('claude-') and '/' not in model and model not in settings_store.list_disabled_models()
+
+
+def model_plan(session: str | None, selection: str | None, origin: str) -> dict:
+    """只在派发时解释简称；入队后不再猜测或改用新默认值。"""
+    from ..gateway import clarify
+    from ..gateway.core import MODEL_CHOICES
+    from .agent import sdk_route_fingerprint
+
+    choices = providers.available_models(MODEL_CHOICES)
+    if selection is not None:
+        model, source = _requested_model(selection, choices), "指定"
+    else:
+        ctx = clarify.get_context()
+        current = ctx.model if ctx and ctx.session_key == session else ""
+        inherited = (current or session_store.get_chosen_model(session)) if session and origin != "voice" else ""
+        model, source = (inherited, "继承") if inherited else (config.MODEL, "默认")
+    listed = any(mid == model for mid, _, _ in choices)
+    if not listed and (model != config.MODEL or not _unlisted_official(model)):
+        raise ValueError(f"{source}模型不可用：{model}，请指定其他模型")
+    return {"requested": selection, "model": model, "source": source, "listed": listed,
+            "route": sdk_route_fingerprint(model)}
+
+
+def check_model_plan(plan: dict, chosen: str) -> str:
     from ..gateway.core import MODEL_CHOICES
 
-    hits = providers.match_models_by_text(selection, providers.available_models(MODEL_CHOICES))
-    if len(hits) != 1:
-        raise ValueError("模型未匹配或存在歧义，请指定完整模型 ID")
-    return hits[0][0]
+    if chosen != plan["model"]:
+        raise ValueError("排队期间任务模型已变化，未执行，请重新确认")
+    listed = any(mid == chosen for mid, _, _ in providers.available_models(MODEL_CHOICES))
+    if not listed and (plan["listed"] or not _unlisted_official(chosen)):
+        raise ValueError(f"派发模型 {chosen} 已不可用，未执行")
+    return plan["route"]
 
 
 def _check_chain(parent: dict, target: dict) -> None:
@@ -215,12 +260,15 @@ def dispatch(session: str, relation: str, title: str, prompt: str, *, agent: str
     from . import task_runner
 
     _validate(relation, title, prompt)
-    parent, target, access, origin = _source(session, relation, denied, agent, origin, capabilities)
-    selected = _model(session, model, origin)
+    # 来源链决定预算；只有语音前台直接派发才使用语音默认模型。
+    if platform == "voice":
+        origin = "voice"
+    parent, target, access, task_origin = _source(session, relation, denied, agent, origin, capabilities)
+    plan = model_plan(session, model, origin)
     root = config.resolve_execution_root(session_key=session, cwd=cwd or target.get("workdir"))
-    row = _persist_task(relation, parent, access, review_cwd, selected,
+    row = _persist_task(relation, parent, access, review_cwd, model_plan=plan,
                         title=title.strip(), prompt=prompt, cwd=root, cwd_explicit=True, agent_id=target["id"],
-                        source_session_key=session, origin=origin,
+                        source_session_key=session, origin=task_origin,
                         dispatch_platform=platform, dispatch_chat_id=chat_id)
     task_runner._maybe_start_next()
     task_runner._notify_activity(row["id"])
@@ -256,7 +304,7 @@ def _source(session, relation, denied, agent, origin, capabilities):
     return parent, target, access, origin
 
 
-def _persist_task(relation, parent, access, review_cwd, selected, **fields):
+def _persist_task(relation, parent, access, review_cwd, **fields):
     c = connection()
     with c:
         row = tasks.create(**fields, source_access=access, commit=False)
@@ -268,9 +316,11 @@ def _persist_task(relation, parent, access, review_cwd, selected, **fields):
         c.execute("UPDATE tasks SET relation=?,parent_execution_id=?,execution_profile=?,review_cwd=?,source_access=? WHERE id=?",
                   (relation, parent["id"] if parent else None, "review" if review_cwd else "", review_cwd,
                    json.dumps(access), row["id"]))
-        # 模型配置失败时回滚任务，不能让队列以后以错误模型执行。
-        session_store.set_chosen_model(row["session_key"], selected)
     return row
+
+
+# SDK 桥读 is_error，原生工具适配器读 isError。
+TOOL_ERROR = {"is_error": True, "isError": True}
 
 
 def _reply(value: dict) -> dict:
@@ -319,6 +369,7 @@ def build_tools(session: str, denied=(), capabilities: dict | None = None, *, pa
 
     def create(name, relation, description):
         description += " Agent 默认继承当前会话，cwd 只决定目录、不改变身份；只有用户指定或明确需要专门 Agent 时才传 agent（名称或唯一 ID），AI 自选时说明原因。"
+        description += " 用户点名模型时把原称传给 model，歧义先问用户；不要只写进 prompt 或让新会话自行切换。"
         @tool(name, description, {"type": "object", "properties": {
             key: {"type": "string"} for key in ("title", "prompt", "agent", "model", "cwd")},
             "required": ["title", "prompt"], "additionalProperties": False})
@@ -339,9 +390,10 @@ def build_tools(session: str, denied=(), capabilities: dict | None = None, *, pa
                                capabilities=capabilities, platform=ctx.adapter.platform if ctx and ctx.adapter else None,
                                chat_id=str(ctx.chat_id) if ctx else None, review_cwd=review)
                 return _reply({"task_id": row["id"], "session_id": row["session_key"], "status": row["status"],
+                               "model": row["model"],
                                "message": "已派发，结果自动回传；本轮结束后系统等待子任务，不要轮询" if relation == "child" else "已另开独立会话，完成后通知"})
             except (ValueError, TypeError) as exc:
-                return _reply({"error": str(exc)})
+                return _reply({"error": str(exc)}) | TOOL_ERROR
         return invoke
     return [create("dispatch_task", "child", "为当前任务派子任务。保存子会话、可查看进度与续聊，不占侧栏；完成后主任务自动继续。完整背景放 prompt；Agent/模型默认继承。派发后可继续其他工作，本轮结束由系统等待并汇总，不要轮询或重复派发。"),
             create("dispatch_session", "independent", "另开独立会话推进新主题，显示在侧栏；完成通知，不自动续跑当前对话。用户要求派发任务、另开会话或独立推进时使用；内部任务分工请用 dispatch_task。")]
