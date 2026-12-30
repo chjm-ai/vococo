@@ -900,13 +900,11 @@ const COMPOSER_PROMPTS=[
 每条写清最早可观察的信号、达到什么程度要停或改，以及现在能做的最低成本验证或补救。最后指出哪一项应该先验证，为什么。`],
   ]},
 ];
-const COMPOSER_PROMPT_CATEGORY_KEY="vococo_composer_prompt_category";
-let composerPromptCategory=COMPOSER_PROMPTS[0].id;
 let composerPromptView=null, composerPromptCache=null, composerPromptWrite=Promise.resolve();
-try{
-  const stored=localStorage.getItem(COMPOSER_PROMPT_CATEGORY_KEY);
-  if(COMPOSER_PROMPTS.some(category=>category.id===stored)) composerPromptCategory=stored;
-}catch(e){}
+
+function composerPromptAddCategory(prefs){
+  return prefs && COMPOSER_PROMPTS.find(category=>readComposerPromptItems(category,prefs));
+}
 
 function closeComposerPrompts(restoreFocus=false){
   const dialog=$("#composerPrompts");
@@ -934,9 +932,6 @@ function insertComposerPrompt(body){
   ta.focus({preventScroll:true});
   ta.setSelectionRange(position,position+(placeholder?.[0].length||0));
 }
-function currentComposerPromptCategory(){
-  return COMPOSER_PROMPTS.find(category=>category.id===composerPromptCategory);
-}
 function composerPromptPrefKey(category){ return "composer_prompts_"+category.id; }
 function readComposerPromptItems(category, prefs){
   const raw=prefs[composerPromptPrefKey(category)];
@@ -963,7 +958,7 @@ function composerPromptAction(icon, label, action){
   button.onclick=action;
   return button;
 }
-function composerPromptRow([name,body], index, canEdit){
+function composerPromptRow([name,body], category, index, canEdit){
   const row=el("div","composer-prompt-entry"), use=el("button","composer-prompt-row");
   const title=el("strong"), hint=el("small");
   use.type="button"; use.title=body; title.textContent=name; hint.textContent=body;
@@ -971,41 +966,44 @@ function composerPromptRow([name,body], index, canEdit){
   use.onclick=()=>insertComposerPrompt(body);
   row.append(use);
   if(canEdit){
-    const edit=composerPromptAction("edit","编辑「"+name+"」",()=>editComposerPrompt(index));
-    const remove=composerPromptAction("trash","删除「"+name+"」",()=>deleteComposerPrompt(index));
+    const edit=composerPromptAction("edit","编辑「"+name+"」",()=>editComposerPrompt(category,index));
+    const remove=composerPromptAction("trash","删除「"+name+"」",()=>deleteComposerPrompt(category,index));
+    edit.dataset.promptKey=composerPromptRowKey(category,index);
     row.append(edit,remove);
   }
   return row;
 }
-function renderComposerPromptCategory(){
-  const view=composerPromptView, category=currentComposerPromptCategory();
-  const items=view.prefs && readComposerPromptItems(category,view.prefs);
-  const cached=composerPromptCache && readComposerPromptItems(category,composerPromptCache);
-  const rows=items ?? cached ?? category.items;
-  $("#composerPromptCategories").querySelectorAll("button").forEach(button=>{
-    button.setAttribute("aria-pressed",String(button.dataset.category===category.id));
+function composerPromptRowKey(category, index){ return category.id+":"+index; }
+function renderComposerPromptRows(){
+  const view=composerPromptView, list=$("#composerPromptRows"), scrollTop=list.scrollTop;
+  let hasFallback=false;
+  const rows=COMPOSER_PROMPTS.flatMap(category=>{
+    const items=view.prefs && readComposerPromptItems(category,view.prefs);
+    const cached=composerPromptCache && readComposerPromptItems(category,composerPromptCache);
+    if(!items) hasFallback=true;
+    return (items ?? cached ?? category.items).map((item,index)=>composerPromptRow(item,category,index,!!items));
   });
-  $("#composerPromptAdd").disabled=!items;
-  const empty=el("div","composer-prompt-empty"); empty.textContent="这个分类还没有提示词";
-  $("#composerPromptRows").replaceChildren(...(rows.length ? rows.map((item,index)=>composerPromptRow(item,index,!!items)) : [empty]));
-  const fallback=cached ? "上次读取的提示词" : "内置提示词";
-  const status=view.loading ? "正在同步，暂时显示"+fallback+"。" :
-    items ? "" : "同步失败，当前仅可使用"+fallback+"。关闭面板后重试同步。";
-  composerPromptStatus(status,!view.loading && !items);
+  $("#composerPromptAdd").disabled=!composerPromptAddCategory(view.prefs);
+  const empty=el("div","composer-prompt-empty"); empty.textContent="还没有提示词";
+  list.replaceChildren(...(rows.length ? rows : [empty]));
+  list.scrollTop=scrollTop;
+  const status=view.loading ? "正在同步，暂时显示上次读取或内置的提示词。" :
+    hasFallback ? "部分或全部提示词同步失败，未同步的条目仅可使用。关闭面板后重试。" : "";
+  composerPromptStatus(status,!view.loading && hasFallback);
 }
 function showComposerPromptEditor(isEditing){
-  $("#composerPromptCategories").hidden=isEditing;
   $("#composerPromptRows").hidden=isEditing;
   $("#composerPromptAdd").hidden=isEditing;
   $("#composerPromptEditor").hidden=!isEditing;
   $("#composerPromptsClose").setAttribute("aria-label",isEditing ? "返回提示词列表" : "关闭提示词");
   $("#composerPromptsTitle").textContent=isEditing ?
-    (composerPromptView.editIndex<0 ? "新增提示词" : "编辑提示词")+" · "+currentComposerPromptCategory().label : "提示词";
+    (composerPromptView.editIndex<0 ? "新增提示词" : "编辑提示词") : "提示词";
 }
-function editComposerPrompt(index){
-  const view=composerPromptView, items=readComposerPromptItems(currentComposerPromptCategory(),view.prefs);
+function editComposerPrompt(category, index){
+  const view=composerPromptView, items=readComposerPromptItems(category,view.prefs);
   if(view.saving || !items) return;
-  view.editIndex=index; view.validationError=false;
+  view.editCategory=category; view.editIndex=index; view.validationError=false;
+  view.listScrollTop=$("#composerPromptRows").scrollTop;
   const [name,body]=items[index] || ["",""];
   $("#composerPromptName").value=name;
   $("#composerPromptBody").value=body;
@@ -1014,16 +1012,18 @@ function editComposerPrompt(index){
   $("#composerPrompts").scrollTop=0;
   $("#composerPromptName").focus();
 }
-function focusComposerPrompt(index){
-  const edit=$("#composerPromptRows").querySelectorAll(".composer-prompt-edit")[index];
+function focusComposerPrompt(category, index){
+  const key=category && index>=0 ? composerPromptRowKey(category,index) : "";
+  const edit=key && $("#composerPromptRows").querySelector(`[data-prompt-key="${key}"]`);
   (edit || $("#composerPromptAdd:enabled") || $("#composerPromptsClose")).focus();
 }
 function cancelComposerPromptEdit(){
   const view=composerPromptView;
   if(view.saving) return;
   showComposerPromptEditor(false);
-  renderComposerPromptCategory();
-  focusComposerPrompt(view.editIndex);
+  renderComposerPromptRows();
+  $("#composerPromptRows").scrollTop=view.listScrollTop;
+  focusComposerPrompt(view.editCategory,view.editIndex);
 }
 async function persistComposerPromptItems(key, expected, value){
   const response=await requestComposerPromptPrefs({method:"PATCH",headers:{"Content-Type":"application/json"},
@@ -1038,10 +1038,10 @@ function resolveComposerPromptConflict(category, latest){
   if(latest===null) delete view.prefs[key];
   else view.prefs[key]=latest;
   const items=readComposerPromptItems(category,view.prefs);
-  renderComposerPromptCategory();
+  renderComposerPromptRows();
   if(!composerPromptEditorOpen()){
-    focusComposerPrompt(-1);
-    composerPromptStatus("其他页面已更新此分类。列表已刷新，请重新选择。",true);
+    focusComposerPrompt();
+    composerPromptStatus("其他页面已更新提示词。列表已刷新，请重新选择。",true);
     return;
   }
   if(!items){ composerPromptStatus("无法读取新版列表，暂时无法保存。",true); return; }
@@ -1049,7 +1049,7 @@ function resolveComposerPromptConflict(category, latest){
   view.editIndex=matches.length===1 ? matches[0] : -1;
   showComposerPromptEditor(true);
   composerPromptStatus(previous && view.editIndex<0 ? "原提示词已更改或删除。再次保存会新增一条。" :
-    "其他页面已更新此分类。编辑内容已保留，请核对后再保存。",true);
+    "其他页面已更新提示词。编辑内容已保留，请核对后再保存。",true);
 }
 function setComposerPromptSaving(view, saving){
   view.saving=saving;
@@ -1067,8 +1067,8 @@ async function saveComposerPromptItems(category, items, focusIndex){
     if(conflict && conflict.current!==encoded){ resolveComposerPromptConflict(category,conflict.current); return; }
     view.prefs[key]=encoded;
     showComposerPromptEditor(false);
-    renderComposerPromptCategory();
-    focusComposerPrompt(focusIndex);
+    renderComposerPromptRows();
+    focusComposerPrompt(category,focusIndex);
   }catch(e){
     if(view===composerPromptView) composerPromptStatus("保存未确认，请检查网络后重试。",true);
   }finally{
@@ -1086,17 +1086,21 @@ function submitComposerPrompt(e){
     $(name ? "#composerPromptBody" : "#composerPromptName").focus();
     return;
   }
-  const category=currentComposerPromptCategory(), current=readComposerPromptItems(category,view.prefs);
+  const category=view.editCategory, current=readComposerPromptItems(category,view.prefs);
   if(!current){ composerPromptStatus("无法读取新版列表，暂时无法保存。",true); return; }
   const items=[...current], index=view.editIndex<0 ? items.length : view.editIndex;
   items[index]=[name,body];
   void saveComposerPromptItems(category,items,index);
 }
-function deleteComposerPrompt(index){
+function deleteComposerPrompt(category, index){
   const view=composerPromptView;
   if(view.saving) return;
-  const category=currentComposerPromptCategory(), items=[...readComposerPromptItems(category,view.prefs)];
-  if(!confirm("删除提示词「"+items[index][0]+"」？")) return;
+  const items=[...readComposerPromptItems(category,view.prefs)];
+  const [name]=items[index];
+  const hasDuplicate=COMPOSER_PROMPTS.some(other=>other!==category &&
+    readComposerPromptItems(other,view.prefs)?.some(([title])=>title===name));
+  const label=hasDuplicate ? category.label+" · "+name : name;
+  if(!confirm("删除提示词「"+label+"」？")) return;
   items.splice(index,1);
   void saveComposerPromptItems(category,items,Math.min(index,items.length-1));
 }
@@ -1106,9 +1110,9 @@ async function openComposerPrompts(){
   closeComposerPopovers();
   const view=composerPromptView={loading:true,prefs:null,saving:false};
   showComposerPromptEditor(false);
-  renderComposerPromptCategory();
+  renderComposerPromptRows();
   if(IS_MOBILE_DEVICE) dialog.showModal(); else dialog.show();
-  dialog.scrollTop=0;
+  $("#composerPromptRows").scrollTop=0;
   $("#composerPromptsClose").focus({preventScroll:true});
   await composerPromptWrite.catch(()=>{});
   if(view!==composerPromptView) return;
@@ -1119,7 +1123,7 @@ async function openComposerPrompts(){
   if(view!==composerPromptView) return;
   if(view.prefs) composerPromptCache=view.prefs;
   view.loading=false;
-  renderComposerPromptCategory();
+  renderComposerPromptRows();
 }
 function dismissComposerPromptPanel(){
   if(composerPromptEditorOpen()) cancelComposerPromptEdit();
@@ -1129,20 +1133,12 @@ function initComposerPrompts(){
   const trigger=$("#composerOpenPrompts"), dialog=$("#composerPrompts"), add=$("#composerPromptAdd");
   setIcon(trigger,"doc");
   setIcon($("#composerPromptsClose"),"close");
-  for(const category of COMPOSER_PROMPTS){
-    const button=el("button"); button.type="button";
-    button.textContent=category.label; button.dataset.category=category.id;
-    button.onclick=()=>{
-      if(composerPromptView.saving) return;
-      composerPromptCategory=category.id;
-      try{ localStorage.setItem(COMPOSER_PROMPT_CATEGORY_KEY,category.id); }catch(e){}
-      renderComposerPromptCategory();
-    };
-    $("#composerPromptCategories").append(button);
-  }
   $("#imgBtn").onclick=()=>{ closeComposerPopovers(); $("#file").click(); };
   trigger.onclick=openComposerPrompts;
-  add.onclick=()=>editComposerPrompt(-1);
+  add.onclick=()=>{
+    const category=composerPromptAddCategory(composerPromptView?.prefs);
+    if(category) editComposerPrompt(category,-1);
+  };
   $("#composerPromptForm").onsubmit=submitComposerPrompt;
   $("#composerPromptEditor").oninput=()=>{
     if(!composerPromptView?.validationError) return;
