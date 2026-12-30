@@ -20,7 +20,8 @@ from claude_agent_sdk import tool
 from ..core import lark_accounts
 from ..core.lark_errors import LarkError, SCOPE_CONFIRMATION
 from .lark_doc_policy import document_ref
-from . import danger, lark_doc_policy, lark_runtime, lark_tables
+from . import danger, lark_doc_policy, lark_import, lark_runtime, lark_tables
+from .artifacts import snapshot
 from .lark_videos import video_snapshot
 
 _lock = asyncio.Lock()
@@ -396,7 +397,61 @@ async def _table_capabilities(args: dict) -> dict:
     menu = await lark_runtime.prepare(args)
     if _managed_account(args.get('profile'), write=False) != account:
         raise ValueError('飞书绑定已变化，请重新选择账号。')
-    return {'ok': True, 'data': {**menu, 'account_access': account['access']}}
+    return {'ok': True, 'data': {**menu, 'account_access': account['access'],
+                                'base_import': {'operations': ['base_import_preview', 'base_import_start', 'base_import_status'],
+                                                'parameters': ['manifest_path', 'profile'], 'access': 'write'}}}
+
+
+def _require_import_turn(session):
+    from ..gateway import clarify
+    from ..memory import session_store
+
+    ctx = clarify.current()
+    if (not session.startswith('web:') or ctx is None or not ctx.human_web or ctx.session_key != session
+            or ctx.turn_id is None or not session_store.has_live_manual_turn(session, ctx.turn_id)):
+        raise ValueError('批量导入只能由真人普通网页会话启动。')
+
+
+async def _base_import(args: dict, receipt: danger.ApprovalReceipt) -> dict:
+    operation = args['operation']
+    path = args.get('manifest_path')
+    if args.keys() - {'operation', 'profile', 'manifest_path'} or not isinstance(path, str):
+        raise ValueError('导入操作只接受绑定账号和本地 JSON 清单路径。')
+    source = Path(path)
+    if not source.is_absolute() or source.suffix != '.json':
+        raise ValueError('请提供已授权目录内 JSON 清单的绝对路径。')
+    session = lark_accounts.session_key()
+    account = _managed_account(args.get('profile'), write=operation != 'base_import_status')
+    if not account:
+        raise ValueError('批量导入要求绑定飞书账号。')
+    _, raw = await snapshot(path, session)
+    manifest = lark_import.load_manifest(raw)
+    fingerprint = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    job = lark_import.Job(manifest, source.parent, session, account, lark_import.digest(fingerprint.encode()), run_cli)
+    if operation == 'base_import_preview':
+        await job.scope()
+    if operation == 'base_import_start':
+        await _approve_base_import(job, receipt)
+    return {'ok': True, 'data': job.summary()}
+
+
+async def _approve_base_import(job, receipt):
+    _require_import_turn(job.session)
+    if job.summary()['status'] == 'completed':
+        return
+    job.require_available()
+    await job.scope()
+    if reserve := lark_runtime.write_check.get():
+        reserve()
+    details = f"账号 {job.account['profile']}\n导入时请暂停编辑该表的产品编号、对应字段与附件列。\n"
+    details += json.dumps(job.summary(), ensure_ascii=False, sort_keys=True)
+    if not await danger.require_approval('启动飞书清单导入（仅补空白与追加图片）', details,
+                                         once_only=True, force_prompt=True, receipt=receipt):
+        raise LarkError('approval_not_granted', '未批准，未启动批量导入。')
+    _require_import_turn(job.session)
+    if _managed_account(job.account['profile'], write=True) != job.account:
+        raise ValueError('飞书绑定已变化，未启动。')
+    job.start()
 
 
 def _looks_like_base_url(doc) -> bool:
@@ -428,6 +483,8 @@ async def _execute_document(args: dict, receipt: danger.ApprovalReceipt) -> dict
         return await _table_capabilities(args)
     if operation == 'table':
         return await _execute_table(args)
+    if operation in {'base_import_preview', 'base_import_start', 'base_import_status'}:
+        return await _base_import(args, receipt)
     extra = args.pop('document_options', {})
     if (not isinstance(extra, dict) or extra.keys() & args.keys()
             or extra.keys() & (_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
@@ -507,6 +564,8 @@ lark_document = tool(
     "普通追加、媒体上传和 Base 非空常规回填不重复审批，其他写操作仍按原权限档。"
     "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
     "不清楚当前支持的表格操作或参数时，用 operation=table_capabilities 查看实时菜单；只需提供绑定账号。"
+    "批量回填使用 base_import_preview/start/status（即 base_import_preview、base_import_start、base_import_status），"
+    "均传同一 manifest_path；启动需原会话真人单次批准，宿主执行，查询汇总不逐张回传。"
     "多维表格链接先用 base.url-resolve（url），再用 base.table-list、base.field-list 或 base.record-list 核对目标。"
     '更新已有记录的 json 用 {"update_records":{"rec记录ID":{"字段名":"新值"}}}，不要传 field_id_list/data 矩阵；'
     "更新用 base.record-batch-update、新增用 base.record-batch-create，传 base-token、table-id、json，写后读回；"
@@ -532,6 +591,7 @@ lark_document = tool(
         "profile": {"type": "string", "description": "Agent 绑定的账号名；多账号时必填。"},
         "table_command": {"type": "string", "description": "受控表格操作名；用 table_capabilities 查询当前支持项。"},
         "table_options": {"type": "object", "description": "表格命令的长参数对象，不接受命令行、任意文件路径或账号参数。"},
+        "manifest_path": {"type": "string", "description": "仅用于 base_import_*：已授权目录内 JSON 导入清单的绝对路径。"},
         **{key: {"type": "string"} for key in sorted((_FETCH | _SEARCH | _WRITE | _IMAGE | _VIDEO)
                                                       - {"max_depth", "context_before", "context_after", "page_size",
                                                          "revision_id", "width", "height"})},
