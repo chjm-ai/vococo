@@ -1174,7 +1174,6 @@ function buildCronJobRow(j, awayFromChat, showSchedule=false){
   const body=el("div","cvbody");
   if(j.reminders_enabled!==false){
     if(sidebarConvLive(j.conv)){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
-    else if(S.runningScripts?.has(j.conv)){ const dot=el("span","livedot"); dot.title="后台脚本运行中"; body.append(dot); }
     else if(cronJobUnread(j)) { const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
   }else{
     const muted=el("span","cron-muted-icon"); muted.innerHTML=ic("bellOff"); muted.title="已关闭提醒";
@@ -1183,8 +1182,10 @@ function buildCronJobRow(j, awayFromChat, showSchedule=false){
   const ct=el("div","ct"); ct.textContent=j.title||"定时任务";
   if(!j.enabled) ct.style.opacity="0.5";
   body.append(ct);
+  // 高频扫描只在悬停时提示，闪点留给真正的 AI 回复。
+  if(S.runningScripts?.has(j.conv)) ct.title=ct.textContent+" · 后台脚本运行中";
+  else if(showSchedule) ct.title=ct.textContent;
   if(showSchedule){
-    ct.title=ct.textContent;
     if(!j.enabled){ const paused=el("span","cron-paused"); paused.textContent="停用"; body.append(paused); }
     const plan=el("span","cron-schedule"); plan.textContent=compactCronSchedule(j.schedule_desc);
     plan.title=plan.textContent; if(plan.textContent) body.append(plan);

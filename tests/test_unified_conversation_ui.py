@@ -470,17 +470,24 @@ def test_cron_row_shows_muted_bell_before_title_instead_of_status_dots():
     live = sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")]
     script = live + sidebar[sidebar.index("function buildCronJobRow("):sidebar.index("function bindCronDrag(")] + """
 const assert=require('node:assert/strict');
-const S={live:{job:[{type:'start'}]},runningScripts:new Set(['job'])}, ic=key=>key, cronJobUnread=()=>true, compactCronSchedule=()=>'';
+let unread=true;
+const S={live:{job:[{type:'start'}]},runningScripts:new Set(['job'])}, ic=key=>key, cronJobUnread=()=>unread, compactCronSchedule=()=>'';
 const el=(_tag,cls)=>({cls,dataset:{},style:{},children:[],append(n){this.children.push(n);},setAttribute(k,v){this[k]=v;}});
 const render=(reminders_enabled)=>buildCronJobRow({conv:'job',title:'巡检',enabled:true,reminders_enabled},true,true).children[0].children;
 const muted=render(false);
 assert.deepEqual(muted.map(n=>n.cls),['cron-muted-icon','ct','more']);
 assert.equal(muted[0].innerHTML,'bellOff');
 assert.equal(muted[0]['aria-label'],'已关闭提醒');
+assert.equal(render(true)[0].cls,'livedot');
 assert.equal(render(true)[0].title,'AI 正在回复中');
 S.live={};
-assert.equal(render(true)[0].title,'后台脚本运行中');
+assert.equal(render(true)[0].cls,'reviewdot','后台扫描不应盖住未读点');
+unread=false;
+assert.deepEqual(render(true).map(n=>n.cls),['ct','more'],'仅脚本运行时不应闪点');
+assert.equal(render(true)[0].title,'巡检 · 后台脚本运行中');
 S.runningScripts.clear();
+assert.equal(render(undefined)[0].title,'巡检');
+unread=true;
 assert.equal(render(undefined)[0].cls,'reviewdot');
 """
     subprocess.run([node, "-e", script], check=True)
