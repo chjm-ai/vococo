@@ -1,6 +1,7 @@
 import json
 from copy import deepcopy
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -326,12 +327,48 @@ async def test_changed_image_is_not_uploaded(fake_job):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('access,resent', [('write', False), ('write', True), ('read', False)])
+async def test_bulk_start_only_skips_prompt_for_live_writable_web_turn(isolated, fake_job, monkeypatch, access, resent):
+    from vococo.gateway import clarify
+    from vococo.memory import approvals, session_store
+
+    job, _ = fake_job
+    key = 'session:' + 'a' * 32
+    turn = session_store.start_turn(key, '导入产品清单')
+    ctx = clarify._Ctx(key, object(), key, turn_id=turn, human_web=not resent)
+    monkeypatch.setattr(clarify, 'current', lambda: ctx)
+    monkeypatch.setattr(session_store, 'active_outbox_resend', lambda _: resent)
+    monkeypatch.setattr(lark_documents.lark_accounts, 'for_session', lambda _: [{**job.account, 'access': access}])
+    job.manifest['table-id'] = 'tbl' + 'a' * 120
+    snapshot = AsyncMock(return_value=('list.json', json.dumps(job.manifest).encode()))
+    monkeypatch.setattr(lark_documents, 'snapshot', snapshot)
+    monkeypatch.setattr(lark_documents, 'run_cli', job.cli)
+    prompt = AsyncMock(return_value=False)
+    monkeypatch.setattr(lark_documents.danger, '_approve_continuation', prompt)
+    started = []
+    monkeypatch.setattr(lark_import.Job, 'start', lambda current: started.append(current))
+
+    result = await lark_documents.execute({'operation': 'base_import_start', 'profile': 'yxx',
+                                           'manifest_path': str(isolated / 'list.json')})
+    prompt.assert_not_awaited()
+    if access == 'read' or resent:
+        assert result['isError'] and not started
+        assert ('真人网页' if resent else '只读') in result['content'][0]['text']
+        return
+    assert not result['isError'] and len(started) == 1
+    audit = approvals.list_audit(session_key=key)[0]
+    assert audit['decision'] == lark_documents.danger.LARK_SCOPED_EDIT_DECISION
+    assert started[0].sha in audit['detail'] and 'yxx' in audit['detail']
+    assert job.manifest['table-id'] in audit['detail'] and '"images_to_upload": 2' in audit['detail']
+
+
+@pytest.mark.anyio
 async def test_unconfirmed_bulk_start_does_not_schedule(fake_job, monkeypatch):
     job, state = fake_job
     monkeypatch.setattr(lark_documents, '_require_import_turn', lambda _: None)
 
     async def deny(*args, **kwargs):
-        assert kwargs['once_only'] and kwargs['force_prompt']
+        assert kwargs['once_only'] and kwargs['direct_lark_account'] == job.account
         assert 'manifest_sha256' in args[1] and 'yxx' in args[1]
         assert '"images_to_upload": 2' in args[1]
         return False

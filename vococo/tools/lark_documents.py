@@ -448,9 +448,11 @@ async def _approve_base_import(job, receipt):
     if reserve := lark_runtime.write_check.get():
         reserve()
     details = f"账号 {job.account['profile']}\n导入时请暂停编辑该表的产品编号、对应字段与附件列。\n"
-    details += json.dumps(preview, ensure_ascii=False, sort_keys=True)
+    # 审计只保留前 500 字，优先保留目标、清单摘要和本次待传数量。
+    audit_fields = {key: preview[key] for key in ('base-token', 'table-id', 'manifest_sha256', 'images_to_upload')}
+    details += json.dumps({**audit_fields, **preview}, ensure_ascii=False)
     if not await danger.require_approval('启动飞书清单导入（仅补空白与追加图片）', details,
-                                         once_only=True, force_prompt=True, receipt=receipt):
+                                         once_only=True, direct_lark_account=job.account, receipt=receipt):
         raise LarkError('approval_not_granted', '未批准，未启动批量导入。')
     _require_import_turn(job.session)
     if _managed_account(job.account['profile'], write=True) != job.account:
@@ -569,7 +571,8 @@ lark_document = tool(
     "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
     "不清楚当前支持的表格操作或参数时，用 operation=table_capabilities 查看实时菜单；只需提供绑定账号。"
     "批量回填使用 base_import_preview/start/status（即 base_import_preview、base_import_start、base_import_status），"
-    "均传同一 manifest_path；启动需原会话真人单次批准，宿主执行，查询汇总不逐张回传。"
+    "均传同一 manifest_path；仅原真人网页会话可启动，可写绑定核验通过后免逐批确认。"
+    "宿主执行，查询汇总不逐张回传；导入期间请勿同时编辑目标列。"
     "多维表格链接先用 base.url-resolve（url），再用 base.table-list、base.field-list 或 base.record-list 核对目标。"
     '更新已有记录的 json 用 {"update_records":{"rec记录ID":{"字段名":"新值"}}}，不要传 field_id_list/data 矩阵；'
     "更新用 base.record-batch-update、新增用 base.record-batch-create，传 base-token、table-id、json，写后读回；"
