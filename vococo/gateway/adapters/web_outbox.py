@@ -14,6 +14,7 @@ _ATTACHMENTS = {"images": ImageAttachment, "audios": AudioAttachment,
                 "files": FileAttachment, "videos": VideoAttachment}
 _MAX_BYTES = 1024 ** 3
 _MAX_PER_SESSION = 3
+_MAX_RECOVERIES = 2
 _MAX_ITEMS = 128
 _RECEIPT_TTL = 86400
 _RESTART_UNCERTAIN = "重启前的发送结果未确认，请核对聊天记录后再决定是否重新发送。"
@@ -91,7 +92,7 @@ class WebOutbox:
             self._prune(db)
             count, used = db.execute("SELECT count(*), coalesce(sum(size), 0) FROM outbox WHERE status!='closed'").fetchone()
             in_session = db.execute("SELECT count(*) FROM outbox WHERE session_key=? AND status IN ('waiting','failed') "
-                                    "AND error!=?", (key, _RETIRED_CHAT_ENGINE)).fetchone()[0]
+                                    "AND error NOT IN (?,?)", (key, _RETIRED_CHAT_ENGINE, _RESTART_UNCERTAIN)).fetchone()[0]
             if in_session >= _MAX_PER_SESSION or count >= _MAX_ITEMS or used + size > _MAX_BYTES:
                 raise QueueFull("待发送队列已满，请等待发送或取消一条后再试。")
             cur = db.execute("""INSERT INTO outbox(session_key,request_id,fingerprint,conv,text,route,names,size,updated)
@@ -99,12 +100,68 @@ class WebOutbox:
                                                json.dumps(route), json.dumps(names), size, time.time()))
             db.executemany("INSERT INTO outbox_attachments VALUES(?,?,?,?,?,?)",
                            ((cur.lastrowid, *attachment) for attachment in attachments))
+            self._manual_waiting(db, key, cur.lastrowid)
+
+    def _manual_waiting(self, db: sqlite3.Connection, key: str, item_id: int) -> None:
+        if not self._merge_recovery_copies(db, item_id):
+            self._supersede_recovery(db, key)
+
+    @staticmethod
+    def _supersede_recovery(db: sqlite3.Connection, key: str) -> None:
+        # 新指令改变了上下文，保留原件供核对，但不能在新指令之后再自动执行旧指令。
+        db.execute("UPDATE outbox SET recovery_of=NULL,priority=0 WHERE session_key=? "
+                   "AND status='failed' AND recovery_of IS NOT NULL", (key,))
+
+    def _merge_recovery_copies(self, db: sqlite3.Connection, item_id: int | None = None) -> bool:
+        # 仅合并重发原件的副本。保留两个请求的回执，不合并普通消息之间的重复文本。
+        pairs = db.execute("""SELECT w.id AS copy_id,r.id,r.session_key,r.status,r.recovery_of,r.text,r.route,r.names
+            FROM outbox w JOIN outbox r ON r.session_key=w.session_key AND r.conv=w.conv AND r.recovery_of IS NOT NULL
+            WHERE w.status='waiting' AND (? IS NULL OR w.id=?) AND w.size=r.size
+              AND w.text=r.text AND w.route=r.route AND w.names=r.names ORDER BY w.id""", (item_id, item_id)).fetchall()
+        merged = False
+        for row in pairs:
+            # 中间还有别的指令时，同文可能是对下一轮的追问。
+            earlier = db.execute("SELECT 1 FROM outbox WHERE session_key=? AND status='waiting' AND id<? LIMIT 1",
+                                 (row["session_key"], row["copy_id"])).fetchone()
+            if earlier or not self._can_merge_recovery(row):
+                continue
+            if self._attachments_match(db, row["copy_id"], row["id"], len(json.loads(row["names"]))):
+                self._close(db, row["copy_id"])
+                merged = True
+        return merged
+
+    @staticmethod
+    def _can_merge_recovery(row: sqlite3.Row) -> bool:
+        from ...core import tasks
+        from ...memory import session_store
+        from .. import core
+
+        if row["status"] == "running":
+            return True
+        key = row["session_key"]
+        task = tasks.task_for_session(key)
+        model = json.loads(row["route"])["model"]
+        return core.supports_web_resend(task) and session_store.can_resend_outbox(
+            key, row["id"], row["recovery_of"], row["text"], core.sdk_route_fingerprint(model), task=task,
+        )
+
+    @staticmethod
+    def _attachments_match(db: sqlite3.Connection, left: int, right: int, count: int) -> bool:
+        query = """SELECT kind,media_type,filename,transcript,data FROM outbox_attachments
+                   WHERE message_id=? ORDER BY rowid"""
+        a, b = db.execute(query, (left,)), db.execute(query, (right,))
+        for _ in range(count):
+            row = a.fetchone()
+            if row is None or row != b.fetchone():
+                return False
+        return a.fetchone() is None and b.fetchone() is None
 
     def items(self, key: str) -> list[dict]:
         with self._db() as db:
             rows = db.execute("""SELECT request_id AS id, text, names,
                 CASE WHEN status='failed' AND recovery_of IS NOT NULL THEN 'waiting' ELSE status END AS status,
-                CASE WHEN recovery_of IS NOT NULL THEN '' ELSE error END AS error, retryable FROM outbox
+                CASE WHEN recovery_of IS NOT NULL THEN '' ELSE error END AS error, retryable,
+                recovery_of IS NOT NULL AS recovery FROM outbox
                 WHERE session_key=? AND status IN ('waiting','failed','claimed') ORDER BY priority DESC, id""", (key,)).fetchall()
         return [{**dict(row), "names": json.loads(row["names"])} for row in rows]
 
@@ -153,9 +210,12 @@ class WebOutbox:
 
     def claim(self, item_id: int, *, linked: bool = False) -> bool:
         with self._db() as db:
-            return bool(db.execute("UPDATE outbox SET status='claimed',linked_claim=? WHERE id=? AND "
-                                   "(status='waiting' OR (status='failed' AND recovery_of IS NOT NULL))",
-                                   (int(linked), item_id)).rowcount)
+            # 检查名额和领取是同一次写入；没有名额时仍可取消，也不占网关的待派发计数。
+            return bool(db.execute("""UPDATE outbox SET status='claimed',linked_claim=? WHERE id=? AND
+                (status='waiting' OR (status='failed' AND recovery_of IS NOT NULL AND
+                    (SELECT count(*) FROM outbox WHERE recovery_of IS NOT NULL
+                     AND status IN ('claimed','running')) < ?))""",
+                (int(linked), item_id, _MAX_RECOVERIES)).rowcount)
 
     def mark_started(self, item_id: int) -> None:
         with self._db() as db:
@@ -191,6 +251,7 @@ class WebOutbox:
                 db.execute("UPDATE outbox SET status='failed',error=?,retryable=0,recovery_of=?,linked_claim=0 WHERE id=?",
                            (_RESTART_UNCERTAIN, recovery_of, item_id))
                 scheduled += int(recovery_of is not None)
+            self._merge_recovery_copies(db)
         return scheduled
 
     def _close(self, db: sqlite3.Connection, item_id: int) -> None:
@@ -204,7 +265,8 @@ class WebOutbox:
 
     def action(self, key: str, request_id: str, action: str) -> bool:
         with self._db() as db:
-            row = db.execute("SELECT id,status,retryable,recovery_of FROM outbox WHERE session_key=? AND request_id=?",
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id,status,retryable FROM outbox WHERE session_key=? AND request_id=?",
                              (key, request_id)).fetchone()
             if not row or row["status"] not in {"waiting", "failed"}:
                 return False
@@ -212,8 +274,11 @@ class WebOutbox:
                 self._close(db, row["id"])
                 return True
             if action == "retry" and row["status"] == "failed" and row["retryable"]:
-                return bool(db.execute("UPDATE outbox SET status='waiting',error='',retryable=0 WHERE id=?", (row["id"],)).rowcount)
-            if action == "now" and (row["status"] == "waiting" or row["recovery_of"] is not None):
+                db.execute("UPDATE outbox SET status='waiting',error='',retryable=0 WHERE id=?", (row["id"],))
+                self._manual_waiting(db, key, row["id"])
+                return True
+            if action == "now" and row["status"] == "waiting":
+                self._supersede_recovery(db, key)
                 db.execute("UPDATE outbox SET priority=0 WHERE session_key=? AND priority!=0", (key,))
                 db.execute("UPDATE outbox SET priority=1 WHERE id=?", (row["id"],))
                 return True

@@ -11,7 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from vococo import config
 from vococo.core import worktree
-from vococo.gateway import clarify
+from vococo.gateway import clarify, core
+from vococo.memory import session_store
 from vococo.gateway.adapters.base import Incoming
 from vococo.gateway.adapters.web import WebAdapter
 from vococo.gateway.run import GatewayRunner
@@ -42,6 +43,189 @@ async def ids(client, conv="main"):
     response = await client.get("/outbox", params={"conv": conv})
     assert response.status == 200
     return [item["id"] for item in (await response.json())["items"]]
+
+
+def interrupt(adapter, conv, *, files=None):
+    key = config.resolve_session_key("web", conv)
+    session_store.set_chosen_model(key, "test-model")
+    route = {"model": "test-model", "segment": None, "marker": "", "codex_refs": []}
+    adapter._outbox.add(key, "original", "fp", Incoming("web", conv, "原指令", files=files or []), route)
+    item_id = adapter._outbox.head(key)["id"]
+    assert adapter._outbox.claim(item_id, linked=True)
+    session_store.start_turn(key, "原指令", restart_route=core.sdk_route_fingerprint("test-model"), outbox_id=item_id)
+    adapter._outbox.mark_started(item_id)
+    return key
+
+
+async def saturate_recovery(adapter):
+    conversations = ("one", "two", "three")
+    for conv in conversations:
+        interrupt(adapter, conv)
+    session_store.recover_interrupted_turns()
+    assert adapter._outbox.recover() == 3
+    await adapter._pump_outbox()
+    first, second = adapter._inbox.get_nowait(), adapter._inbox.get_nowait()
+    assert first.restart_retry and second.restart_retry and adapter._inbox.empty()
+    conv, = set(conversations) - {first.chat_id, second.chat_id}
+    key = config.resolve_session_key("web", conv)
+    assert not adapter.has_queued(key, include_outbox=False)
+    adapter.start_outbox(first, 100)
+    await adapter._pump_outbox()
+    assert adapter._inbox.empty()
+    return first, conv
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["cancel", "send", "release"])
+async def test_waiting_restart_does_not_claim_or_block_manual_send(isolated, monkeypatch, action):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    first, conv = await saturate_recovery(adapter)
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        response = await client.get("/outbox", params={"conv": conv})
+        item, = (await response.json())["items"]
+        assert item["status"] == "waiting" and item["recovery"]
+        if action == "cancel":
+            result = await client.post("/outbox/action", json={"conv": conv, "id": "original", "action": "cancel"})
+            assert result.status == 200 and await ids(client, conv) == []
+        if action == "send":
+            await send(client, "manual", conv=conv)
+            await adapter._pump_outbox()
+            manual = adapter._inbox.get_nowait()
+            assert not manual.restart_retry and manual.text == "manual"
+            adapter._queued_sessions.clear()
+            adapter.start_outbox(manual, 101)
+            adapter.finish_outbox(manual)
+    adapter.finish_outbox(first)
+    await adapter._pump_outbox()
+    if action == "release":
+        resumed = adapter._inbox.get_nowait()
+        assert resumed.restart_retry and resumed.chat_id == conv
+    assert adapter._inbox.empty()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("phase", ["before", "waiting", "claimed", "running"])
+async def test_matching_recovery_has_one_delivery_and_two_receipts(isolated, monkeypatch, phase):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    key = interrupt(adapter, "main")
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        if phase == "before":
+            await send(client, "duplicate", text="原指令")
+        session_store.recover_interrupted_turns()
+        assert adapter._outbox.recover() == 1
+        if phase in ("claimed", "running"):
+            await adapter._pump_outbox()
+            incoming = adapter._inbox.get_nowait()
+            if phase == "running":
+                adapter.start_outbox(incoming, 100)
+        await send(client, "duplicate", text="原指令")
+        assert await ids(client) == ([] if phase == "running" else ["original"])
+        assert adapter._outbox.receipt(key, "duplicate")
+        conflict = await client.post("/outbox/send", json=message("duplicate", text="不同"))
+        assert conflict.status == 409
+        if phase in ("before", "waiting"):
+            await adapter._pump_outbox()
+            incoming = adapter._inbox.get_nowait()
+        assert incoming.restart_retry
+        adapter.start_outbox(incoming, 100)
+        adapter.finish_outbox(incoming)
+        assert not adapter._outbox.ready_keys()
+
+
+@pytest.mark.anyio
+async def test_same_text_after_provider_change_is_a_new_manual_send(isolated, monkeypatch):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    key = interrupt(adapter, "main")
+    session_store.recover_interrupted_turns()
+    assert adapter._outbox.recover() == 1
+    monkeypatch.setattr(core.providers, "resolve", lambda model, default: (model, {
+        "ANTHROPIC_BASE_URL": "https://changed.invalid",
+    }))
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        await send(client, "manual", text="原指令")
+    assert adapter._outbox.head(key)["request_id"] == "manual"
+    await adapter._pump_outbox()
+    assert not adapter._inbox.get_nowait().restart_retry
+
+
+@pytest.mark.anyio
+async def test_same_text_after_intervening_message_survives_restart(isolated, monkeypatch):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    interrupt(adapter, "main")
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        await send(client, "next", text="切换到第二个文件")
+        await send(client, "later", text="原指令")
+        session_store.recover_interrupted_turns()
+        assert adapter._outbox.recover() == 1
+        assert set(await ids(client)) == {"original", "next", "later"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("same", [True, False])
+async def test_explicit_retry_checks_pending_recovery(isolated, monkeypatch, same):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    key = config.resolve_session_key("web", "main")
+    queue = adapter._outbox
+    session_store.set_chosen_model(key, "test-model")
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        await send(client, "failed", text="原指令" if same else "新指令")
+        failed = queue.head(key)["id"]
+        assert queue.claim(failed)
+        queue.fail(failed, "准备失败", retryable=True)
+        await send(client, "original", text="原指令")
+        assert queue.action(key, "original", "now")
+        original = queue.head(key)["id"]
+        assert queue.claim(original)
+        session_store.start_turn(key, "原指令", restart_route=core.sdk_route_fingerprint("test-model"), outbox_id=original)
+        session_store.recover_interrupted_turns()
+        assert queue.recover() == 1
+        assert (await client.post("/outbox/action", json={"id": "failed", "action": "retry"})).status == 200
+    assert queue.head(key)["id"] == (original if same else failed)
+    queue.finish(queue.head(key)["id"])
+    assert not queue.ready_keys()
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_recovery_compares_attachment_contents(isolated, same):
+    adapter = WebAdapter()
+    queue = adapter._outbox
+    original = core.FileAttachment(b"aaaa", "text/plain", "notes.txt")
+    key = interrupt(adapter, "main", files=[original])
+    session_store.recover_interrupted_turns()
+    assert queue.recover() == 1
+    route = {"model": "test-model", "segment": None, "marker": "", "codex_refs": []}
+    file = core.FileAttachment(b"aaaa" if same else b"bbbb", "text/plain", "notes.txt")
+    queue.add(key, "manual", "fp2", Incoming("web", "main", "原指令", files=[file]), route)
+    assert queue.head(key)["request_id"] == ("original" if same else "manual")
+    assert queue.attachments(queue.head(key)["id"])["files"][0].data == file.data
+    assert len(queue.items(key)) == (1 if same else 2)
+
+
+@pytest.mark.anyio
+async def test_manual_priority_supersedes_recovery_but_keeps_ordinary_repeats(isolated, monkeypatch):
+    monkeypatch.setattr(config, "WEB_AUTH_TOKEN", "")
+    adapter = WebAdapter()
+    key = interrupt(adapter, "main")
+    async with TestClient(TestServer(app_for(adapter))) as client:
+        await send(client, "a", text="相同的追问")
+        await send(client, "b", text="相同的追问")
+        session_store.recover_interrupted_turns()
+        assert adapter._outbox.recover() == 1
+        assert adapter._outbox.head(key)["request_id"] == "original"
+        assert (await client.post("/outbox/action", json={"id": "original", "action": "now"})).status == 409
+        assert (await client.post("/outbox/action", json={"id": "b", "action": "now"})).status == 200
+        for name in ("b", "a"):
+            row = adapter._outbox.head(key)
+            assert row["request_id"] == name
+            assert adapter._outbox.claim(row["id"])
+            adapter._outbox.finish(row["id"])
+        assert not adapter._outbox.ready_keys()
+        assert await ids(client) == ["original"]
 
 
 async def start_gateway(adapter, runner, monkeypatch):

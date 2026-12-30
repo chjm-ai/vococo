@@ -30,7 +30,6 @@ class GatewayRunner:
         self._tg: anyio.abc.TaskGroup | None = None  # nursery,用于并发派发
         self._cancel_scopes: dict[str, anyio.CancelScope] = {}  # 每会话当前轮 CancelScope
         self._turn_finished: dict[str, anyio.Event] = {}  # 当前轮收尾信号,删除会话时等待它退出
-        self._restart_resends = anyio.CapacityLimiter(2)
 
     async def push(self, platform: str, chat_id, text: str) -> None:
         adapter = self.adapters.get(platform)
@@ -106,14 +105,6 @@ class GatewayRunner:
         self.models[session_key] = model
 
     async def _dispatch(self, adapter: Adapter, inc: Incoming) -> None:
-        if inc.restart_retry:
-            # 等名额时不占会话锁，但保留待派发计数，避免后续消息超车。
-            async with self._restart_resends:
-                await self._dispatch_ready(adapter, inc)
-        else:
-            await self._dispatch_ready(adapter, inc)
-
-    async def _dispatch_ready(self, adapter: Adapter, inc: Incoming) -> None:
         from ..core import dispatch, task_runner
         from ..tools import sessions
 

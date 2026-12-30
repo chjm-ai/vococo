@@ -512,6 +512,11 @@ function reconcileOutgoing(conv,items){
       if(item.queued || item.graceEnded || remote.status==="failed"){
         item.remote=true; item.row?.remove(); updateEmpty();
       }
+    }else if(item.queued && item.state==="accepted" && item.graceEnded && S.conv===conv && S.stream){
+      // 已确认且已不在服务端队列（如合入正在恢复的消息），不等流式结束才撤掉排队占位。
+      endSidebarSend(conv,item.id);
+      forgetOutgoing(item);
+      reloadHistory();
     }else if(item.state==="accepted" && item.graceEnded && S.conv===conv && S.histLoading!==conv && !item.checkingHistory){
       // 漏掉了实时回显（例如断线）：队列已消失，先拉到权威历史再移除占位。
       item.checkingHistory=true;
@@ -714,9 +719,10 @@ function drawPending(){
     const row=el("div","pi"), clk=el("span","clock"), text=el("span","ptext");
     clk.textContent=item.error ? "⚠️" : "⏳";
     const label=[item.text,...item.names].filter(Boolean).join(" · ");
-    text.textContent=text.title=item.error ? label+" · "+item.error : label;
+    const recovering=item.recovery && item.status==="waiting";
+    text.textContent=text.title=recovering ? "等待自动恢复 · "+label : item.error ? label+" · "+item.error : label;
     row.append(clk); appendPendingThumb(row,mirror); row.append(text);
-    if(item.status==="waiting"){
+    if(item.status==="waiting" && !recovering){
       const now=pendingButton("","停止当前回复并立即发送",()=>changePending(conv,item.id,"now"));
       now.classList.add("pnow"); now.innerHTML=ic("arrowUpToLine"); row.append(now);
     }else if(item.retryable){
