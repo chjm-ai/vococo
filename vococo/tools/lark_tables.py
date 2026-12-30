@@ -11,10 +11,25 @@ from .lark_images import MAX_BYTES, image_snapshot
 # 宿主独占免审条件，不能让独立发布的适配器改变既有操作的权限。
 READS = frozenset('base.url-resolve base.field-list base.table-list base.record-list base.record-get '
                   'base.view-list base.view-get sheets.workbook-info sheets.sheet-info sheets.cells-get sheets.csv-get'.split())
-_CREATES = {'base.base-create', 'base.table-create', 'base.field-create'}
-WRITES = _CREATES | set('base.record-batch-update base.record-batch-create base.record-upload-attachment '
-                        'base.record-remove-attachment sheets.workbook-create sheets.cells-set sheets.cells-set-image '
-                        'sheets.styles-put sheets.sheet-create sheets.dim-insert'.split())
+_BOOK = 'spreadsheet-token url'
+_TAB = f'{_BOOK} sheet-id sheet-name'
+# 宿主只认已核对过的命令和选项。适配器热更新添加的参数不能自动获得旧授权。
+_WRITE_OPTIONS = {
+    'base.base-create': ('name table-name fields', 'folder-token use-default-folder'),
+    'base.table-create': ('base-token name fields', ''),
+    'base.field-create': ('base-token table-id json', ''),
+    'base.record-batch-create': ('base-token table-id json', ''),
+    'base.record-batch-update': ('base-token table-id json', ''),
+    'base.record-upload-attachment': ('base-token table-id record-id field-id', ''),
+    'base.record-remove-attachment': ('base-token table-id record-id field-id file-token', ''),
+    'sheets.workbook-create': ('title', 'folder-token values sheets styles'),
+    'sheets.cells-set': ('', f'{_TAB} range cells writes allow-overwrite copy-to-range'),
+    'sheets.cells-set-image': ('range', f'{_TAB} name'),
+    'sheets.styles-put': ('styles', _BOOK),
+    'sheets.sheet-create': ('title', f'{_BOOK} row-count col-count index'),
+    'sheets.dim-insert': ('position count', f'{_TAB} inherit-style'),
+}
+WRITES = frozenset(_WRITE_OPTIONS)
 
 
 def is_read(command) -> bool:
@@ -22,7 +37,7 @@ def is_read(command) -> bool:
 
 
 def is_structure_create(command) -> bool:
-    return command in _CREATES
+    return command in {'base.base-create', 'base.table-create', 'base.field-create'}
 
 
 def _validate_url(value: str, *, base: bool) -> None:
@@ -61,34 +76,93 @@ def _rows(command, payload):
     return rows
 
 
-def _fixed_argv(command, options):
-    argv = ['base', '+' + command.split('.')[1], '--as', 'user', '--format=json']
-    for key, value in sorted(options.items()):
-        if key == 'json':
+def _option_values(command, key, value):
+    if key in {'json', 'fields', 'cells', 'writes', 'values', 'sheets', 'styles'}:
+        if not isinstance(value, (dict, list)):
+            raise ValueError('表格数据必须是对象或数组。')
+        if command.startswith('base.record-batch-'):
             _rows(command, value)
-            value = json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-        elif key != 'file-token' and not isinstance(value, str):
-            raise ValueError('目标标识类型不正确。')
-        argv.extend(f'--{key}={item}' for item in _tokens(value))
+        return [json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)]
+    if key == 'allow-overwrite' and type(value) is bool:
+        return [str(value).lower()]
+    if key in {'count', 'row-count', 'col-count', 'index'} and type(value) is int:
+        return [str(value)]
+    if key != 'file-token' and not isinstance(value, str):
+        raise ValueError('目标标识类型不正确。')
+    values = _tokens(value)
+    if any(not v.strip() or v.startswith('@') for v in values):
+        raise ValueError('只接受明确的表格参数，不接受外部文件。')
+    return values
+
+
+def _fixed_argv(command, options):
+    domain, name = command.split('.')
+    argv = [domain, '+' + name, '--as', 'user', '--format=json']
+    for key, value in sorted(options.items()):
+        if key == 'use-default-folder' and command == 'base.base-create' and value is True:
+            continue
+        argv.extend(f'--{key}={item}' for item in _option_values(command, key, value))
     if command == 'base.record-upload-attachment':
         argv.append('--file=./image.png')
+    if command == 'sheets.cells-set-image':
+        argv.append('--image=./image.png')
     if command == 'base.record-remove-attachment':
         argv.append('--yes')
     return argv
 
 
+def _structure_name(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 100 and value == value.strip()
+            and value.isprintable() and not value.startswith('@'))
+
+
+def _known_structure(command, options):
+    if any(not _structure_name(options[key]) for key in ('name', 'table-name') if key in options):
+        return False
+    for key in ('base-token', 'folder-token'):
+        if key in options and not re.fullmatch(r'[A-Za-z0-9]{1,128}', options[key]):
+            return False
+    fields = options.get('json') if command == 'base.field-create' else options.get('fields')
+    if command == 'base.field-create' and isinstance(fields, dict):
+        fields = [fields]
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 50:
+        return False
+    seen = set()
+    for field in fields:
+        if not isinstance(field, dict) or not _structure_name(field.get('name')):
+            return False
+        name = field['name'].casefold()
+        if name in seen:
+            return False
+        seen.add(name)
+        if field.get('type') not in ('text', 'number', 'attachment'):
+            return False
+        if set(field) != {'name', 'type'} and not (
+                set(field) == {'name', 'type', 'style'} and field['type'] == 'text' and field['style'] == {'type': 'url'}):
+            return False
+    return command == 'base.field-create' or fields[0]['type'] == 'text'
+
+
 def same_write(args, argv) -> bool:
     command, options = args['table_command'], args['table_options']
-    fields = {'base-token', 'table-id'}
-    if command in {'base.record-batch-create', 'base.record-batch-update'}:
-        fields.add('json')
-    elif command in {'base.record-upload-attachment', 'base.record-remove-attachment'}:
-        fields.update({'record-id', 'field-id'})
-        if command == 'base.record-remove-attachment':
-            fields.add('file-token')
-    else:
+    if command not in WRITES or args.keys() - {'operation', 'profile', 'table_command', 'table_options', 'image_path'}:
         return False
-    return set(options) == fields and _fixed_argv(command, options) == argv
+    required, optional = _WRITE_OPTIONS[command]
+    if not set(required.split()) <= options.keys() <= set((required + ' ' + optional).split()):
+        return False
+    if is_structure_create(command) and not _known_structure(command, options):
+        return False
+    if command == 'base.base-create' and (('folder-token' in options) == ('use-default-folder' in options)
+                                          or options.get('use-default-folder', True) is not True):
+        return False
+    if command.startswith('sheets.') and command != 'sheets.workbook-create':
+        if len(options.keys() & {'spreadsheet-token', 'url'}) != 1:
+            return False
+    if 'table-id' in options and not _exact_base_table(options):
+        return False
+    if command == 'base.record-upload-attachment' and not _exact_attachment_cell(options):
+        return False
+    return _fixed_argv(command, options) == argv
 
 
 def read_record_argv(base, table, record):
@@ -134,15 +208,32 @@ def scoped_attachment_removal_argv(options: dict) -> list[str]:
             "--data=" + json.dumps(body, ensure_ascii=False, separators=(",", ":"))]
 
 
-def is_routine_write(command: str, options: dict) -> bool:
-    """只对已校验且无清空、关系改写或结构变更的操作启用常规写入策略。"""
-    if command not in {"base.record-batch-create", "base.record-batch-update", "base.record-upload-attachment"}:
-        return False
-    if command == "base.record-upload-attachment":
-        return _exact_attachment_cell(options)
-    if not _exact_base_table(options):
-        return False
-    return all(_plain_value(value) for row in _rows(command, options["json"]) for value in row.values())
+def non_plain_fields(command: str, options: dict) -> set[str]:
+    return {name for row in _rows(command, options['json']) for name, value in row.items() if not _plain_value(value)}
+
+
+def check_non_attachment_fields(result: dict, names: set[str]) -> None:
+    """批量清空或关系改写不能代替按 file-token 移除附件。"""
+    data = result.get('data')
+    fields = data.get('fields') if isinstance(data, dict) else None
+    if (result.get('ok') is not True or not isinstance(fields, list) or data.get('has_more')
+            or data.get('result') in {'failed', 'partial_success'}):
+        raise ValueError('无法核实字段类型，未写入。')
+    types = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            raise ValueError('字段信息不完整，未写入。')
+        for key in (field.get('name'), field.get('id')):
+            if key in names:
+                if key in types:
+                    raise ValueError('字段名称或 ID 不唯一，未写入。')
+                types[key] = field.get('type')
+    for name in names:
+        kind = types.get(name)
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError('无法核实字段类型，未写入。')
+        if kind.lower() == 'attachment':
+            raise ValueError('附件不能用批量更新清空或替换；请指定字段 ID 和 file-token 移除。')
 
 
 async def attachment_for(args: dict) -> bytes | None:

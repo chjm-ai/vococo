@@ -789,7 +789,7 @@ function apLarkRow(account, label, available, change, remove){
   access.append(larkOption("read","只读"),write); access.value=account.access;
   access.onchange=()=>{
     const value=access.value;
-    if(value==="write" && !confirm("允许这个 Agent 用「"+label+"」创建和修改飞书文档？")){
+    if(value==="write" && !confirm("允许这个 Agent 用「"+label+"」写入飞书文档和表格？真人网页会话可直接覆盖正文、清空单元格或移除指定附件，不再逐项确认。")){
       access.value=account.access; return;
     }
     change(value);

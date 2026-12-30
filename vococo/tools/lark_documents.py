@@ -185,13 +185,31 @@ def _write_details(args: dict) -> dict:
     return details
 
 
-def _is_routine_write(args: dict) -> bool:
-    operation = args["operation"]
-    if operation == "table":
-        return lark_tables.is_routine_write(args["table_command"], args["table_options"])
-    return operation in {"insert_image", "insert_video"} or (
-        operation == "update" and args.get("mode", "append") in {"append", "block_insert_after"}
-    )
+def _binding_covers_target(args: dict, *, manual: bool) -> bool:
+    operation = args['operation']
+    if operation != 'table':
+        return manual or operation in {'insert_image', 'insert_video'} or (
+            operation == 'update' and args.get('mode', 'append') in {'append', 'block_insert_after', *_BLOCK_PATCHES})
+    command, options = args['table_command'], args['table_options']
+    if command == 'base.record-remove-attachment':
+        return lark_tables.is_scoped_attachment_removal(options)
+    if manual or command == 'base.record-upload-attachment':
+        return True
+    return (command in {'base.record-batch-create', 'base.record-batch-update'}
+            and not lark_tables.non_plain_fields(command, options))
+
+
+async def _check_batch_attachments(args: dict, account: dict) -> None:
+    if args.get('table_command') != 'base.record-batch-update':
+        return
+    options = args['table_options']
+    fields = lark_tables.non_plain_fields(args['table_command'], options)
+    if not fields:
+        return
+    target = {key: options[key] for key in ('base-token', 'table-id')}
+    argv = lark_tables._fixed_argv('base.field-list', target)
+    result = await run_cli(argv, '', account=account, write=False)
+    lark_tables.check_non_attachment_fields(result, fields)
 
 
 def _same_write(args: dict, argv: list[str], content: str) -> bool:
@@ -214,7 +232,9 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
     changed = write and not _same_write(args, argv, content)
     if changed and goal_guard:
         raise ValueError('新写入格式未纳入持续目标的安全回填规则，未提交。')
-    force_once = changed or lark_tables.is_structure_create(operation)
+    manual = write and lark_accounts.manual_web_write(lark_accounts.session_key())
+    force_once = changed or (not manual and (operation.startswith('sheets.') or lark_tables.is_structure_create(operation)))
+    once_only = force_once or remove or bool(block_patch)
     approval = danger.ApprovalReceipt()
 
     async def read_record(rid):
@@ -237,10 +257,9 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         detail = f"账号 {account['profile']} · {operation}\n" + json.dumps(details, ensure_ascii=False, sort_keys=True)
         # 补批锁定登录身份、目标及已快照的视频内容，不复用受限来源的文档补批路径。
         immutable_tool = f"lark_video:{account['identity']}" if video is not None else ""
-        direct = not force_once and (bool(block_patch) or _is_routine_write(args) or (
-            remove and lark_tables.is_scoped_attachment_removal(args['table_options'])))
+        direct = not force_once and _binding_covers_target(args, manual=manual)
         fresh_approval = force_once or (goal_guard and goal_guard.needs_fresh_confirmation())
-        if not await danger.require_approval(reason, detail, once_only=remove or bool(block_patch) or force_once,
+        if not await danger.require_approval(reason, detail, once_only=once_only,
                                              immutable_tool=immutable_tool, allow_task_confirmation=bool(block_patch) and not changed,
                                              receipt=approval,
                                              **({'force_prompt': True} if fresh_approval else {}),
@@ -256,7 +275,11 @@ async def _run_bound(args: dict, argv: list[str], content: str, image: bytes | N
         options["routine_write"] = True
     if remove and approval.decision == danger.LARK_SCOPED_EDIT_DECISION:
         argv = lark_tables.scoped_attachment_removal_argv(args["table_options"])
+
     async def submit():
+        # 校验的是写入目标，与绑定免批或完全访问等放行方式无关。
+        if manual and not changed:
+            await _check_batch_attachments(args, account)
         if goal_guard:
             await goal_guard.preflight(read_record)
             goal_guard.ensure_current(lark_accounts.session_key())
@@ -566,8 +589,8 @@ lark_document = tool(
     "lark_document",
     "飞书文档便捷工具（不代表飞书完整能力）。查文档用 search（query），读正文用 fetch（doc）。"
     "Agent 启用账号绑定后，本工具仅使用绑定账号；多账号时通过 profile 指定，目标不明确就问用户，"
-    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写；可写绑定下，真人网页或其同 Agent 持续目标的"
-    "普通追加、媒体上传和 Base 非空常规回填不重复审批，其他写操作仍按原权限档。"
+    "不能枚举未绑定账号、失败后换号或改走 Bash。只读绑定不能写。真人网页会话按可写绑定直接执行已核验的"
+    "文档、工作表和多维表格操作，不逐项确认；同 Agent 持续目标仍限原任务范围，其他来源沿用原规则。"
     "表格用 operation=table：table_command 选支持的命令，table_options 按 CLI 长参数名传对象（不带 --）。"
     "不清楚当前支持的表格操作或参数时，用 operation=table_capabilities 查看实时菜单；只需提供绑定账号。"
     "批量回填使用 base_import_preview/start/status（即 base_import_preview、base_import_start、base_import_status），"
@@ -583,7 +606,7 @@ lark_document = tool(
     "block_insert_after（需 block_id）。删除/替换指定块用 update 的 block_delete/ block_replace 模式，"
     "先用 fetch with-ids（section/range 可定位）拿最新 revision_id 和真实块 ID；指定单个 block_id，"
     "或同父连续的 start_block_id 和 end_block_id。删除不传 content，替换只传 Markdown；写后必须读回核验。"
-    "明确的指定块删除/替换和指定附件移除在真人网页或其同 Agent 持续目标的可写绑定下直接通过；其他来源仍按原规则。"
+    "移除指定附件须明确提供表、记录、字段 ID 和 file-token，不猜测目标。"
     "局部编辑不要 overwrite，覆盖会丢失资源和评论。"
     "insert_image 传 doc、image_path、block_id（先 fetch with-ids 获取；0开头/-1末尾）、"
     "可选 caption/width/height/revision_id；图片仅限当前工作目录或正式成果目录，PNG/JPEG/WebP≤20MiB，"

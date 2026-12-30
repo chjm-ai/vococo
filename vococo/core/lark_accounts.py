@@ -169,6 +169,23 @@ def select(rows: list[dict] | None, profile: str | None, *, write: bool) -> dict
     return account
 
 
+def manual_web_write(key: str) -> bool:
+    """旧任务会话也可从网页手动续聊，但不能把后台执行当成人工请求。"""
+    from .. import config
+    from ..gateway import clarify
+    from ..memory import session_store
+    from . import tasks
+
+    ctx = clarify.current()
+    if (not key or not ctx or ctx.session_key != key or not ctx.human_web
+            or session_store.active_source_access(key) or session_store.active_outbox_resend(key)):
+        return False
+    if key.startswith('task:'):
+        return bool(ctx.turn_id is not None and session_store.has_live_manual_turn(key, ctx.turn_id)
+                    and tasks.task_for_session(key))
+    return key == config.SESSION_KEY or key.startswith(('web:', 'session:'))
+
+
 def allow_routine_write(key: str, account: dict) -> bool:
     """可写绑定仅为真人网页轮和同 Agent 的真人持续目标免掉重复确认。"""
     from .. import config
@@ -177,14 +194,15 @@ def allow_routine_write(key: str, account: dict) -> bool:
     from ..tools import danger
     from . import tasks
 
-    if not key or (key != config.SESSION_KEY and not key.startswith(("web:", "session:"))):
+    if not key:
         return False
-    ctx = clarify.current()
     access = session_store.active_source_access(key)
     if session_store.active_outbox_resend(key) or not danger._lark_policy_source_allowed(key, access):
         return False
-    if ctx and ctx.session_key == key and ctx.human_web and not access:
+    if not access and manual_web_write(key):
         return select(for_session(key), account["profile"], write=True) == account
+    if key != config.SESSION_KEY and not key.startswith(("web:", "session:")):
+        return False
     inline_id = access.get("inline_goal_id")
     task = tasks.get(inline_id) if inline_id else tasks.task_for_session(key)
     if (not task or task.get("kind") != "goal" or task.get("origin") != "chat"

@@ -41,7 +41,11 @@ def setup_lark(isolated, tmp_path, monkeypatch):
                       "        assert [p.name for p in Path('.').iterdir()] == ['image.png']\n"
                       "        assert Path('image.png').read_bytes().startswith(bytes.fromhex('89504e470d0a1a0a'))\n"
                       f"    with Path({str(calls)!r}).open('a') as f: f.write(json.dumps(args)+'\\n')\n"
-                      "    print(json.dumps({'ok': args[1] != 'other', 'data': {'profile': args[1]}}))\n")
+                      "    data = {'profile': args[1]}\n"
+                      "    if args[2:4] == ['base', '+field-list']:\n"
+                      "        data['fields'] = [{'name':'规格','id':'fldA','type':'text'},\n"
+                      "                          {'name':'图片','id':'fldB','type':'attachment'}]\n"
+                      "    print(json.dumps({'ok': args[1] != 'other', 'data': data}))\n")
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
     monkeypatch.setattr(config, "AGENT_WORKSPACES_DIR", isolated / "agents-workspaces")
@@ -308,6 +312,130 @@ async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark
     assert "账号 yue" in approve.call_args.args[1]
 
 
+async def assert_direct_write(agent, args):
+    from vococo.gateway import clarify
+    from vococo.memory import approvals
+
+    change(agent, [binding('yue', 'write')])
+    key = agents.main_session_key(agent)
+    permissions.set_session(key, 'standard')
+    adapter = SimpleNamespace(platform='web', present_choice=AsyncMock(side_effect=AssertionError('不应弹窗')))
+    ctx = clarify.set_current(key, adapter, key, turn_id=1, human_web=True)
+    try:
+        result = await lark_documents.execute(args)
+    finally:
+        clarify.reset_current(ctx)
+    adapter.present_choice.assert_not_awaited()
+    assert not result['isError'], result
+    return next(r['detail'] for r in approvals.list_audit(session_key=key)
+                if r['decision'] in (danger.LARK_ROUTINE_DECISION, danger.LARK_SCOPED_EDIT_DECISION))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('args', [
+    {'operation': 'create', 'title': '新文档', 'content': '正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'overwrite', 'content': '替换正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'str_replace', 'pattern': '旧文字', 'content': ''},
+    table_call('sheets.workbook-create', {'title': '新工作簿', 'values': [['名称']]}),
+    table_call('sheets.sheet-create', {'title': '工作表', 'spreadsheet-token': 'BookA', 'row-count': 10}),
+    table_call('sheets.cells-set', {'spreadsheet-token': 'BookA', 'sheet-id': 'a', 'range': 'A1',
+                                   'cells': [[{'value': '替换'}]], 'allow-overwrite': True}),
+    table_call('sheets.styles-put', {'url': 'https://test.feishu.cn/sheets/BookA', 'styles': [{'range': 'A1'}]}),
+    table_call('sheets.dim-insert', {'spreadsheet-token': 'BookA', 'sheet-name': '明细', 'position': 'A', 'count': 1}),
+])
+async def test_bound_document_and_sheet_writes_do_not_prompt(setup_lark, args):
+    agent, _, calls = setup_lark
+    assert '账号 yue' in await assert_direct_write(agent, args)
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('field,value', [('图片', None), ('fldB', []), ('图片', [{'file_token': 'new'}]), ('未知', None)])
+@pytest.mark.parametrize('full_access', [False, True])
+async def test_batch_clear_must_verify_non_attachment_column(setup_lark, monkeypatch, field, value, full_access):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    key = agents.main_session_key(agent)
+    changes = {field: value}
+    if full_access:
+        permissions.set_session(key, 'full')
+        # 触发脱敏后改走完全访问分支，仍须校验附件列。
+        monkeypatch.setattr(danger, '_known_secret_values', lambda: ['示例脱敏标记'])
+        changes['规格'] = '示例脱敏标记'
+    args = table_call('base.record-batch-update', {'base-token': 'BaseA', 'table-id': 'tblA',
+                                                  'json': {'update_records': {'recA': changes}}})
+    token = clarify.set_current(key, object(), key, turn_id=1, human_web=True)
+    try:
+        result = await lark_documents.execute(args)
+    finally:
+        clarify.reset_current(token)
+    assert result['isError'] and ('字段类型' if field == '未知' else 'file-token') in result['content'][0]['text']
+    assert json.loads(calls.read_text())[3] == '+field-list'
+
+
+@pytest.mark.anyio
+async def test_legacy_task_only_inherits_binding_on_live_manual_followup(setup_lark):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    key = 'task:legacy'
+    task = tasks.create('旧任务', '原指令', task_id='legacy', session_key=key, agent_id=agent['id'])
+    assert tasks.set_status(task['id'], 'running') and tasks.set_status(task['id'], 'done')
+    turn = session_store.start_turn(key, '创建文档')
+    ctx = clarify.set_current(key, object(), key, turn_id=turn, human_web=True)
+    try:
+        assert not (await lark_documents.execute({'operation': 'create', 'content': '正文'}))['isError']
+        assert json.loads(calls.read_text())[3] == '+create'
+    finally:
+        clarify.reset_current(ctx)
+    assert not lark_accounts.manual_web_write(key)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('args', [
+    table_call('base.field-create', {'base-token': 'BaseA', 'table-id': 'tblA',
+                                     'json': {'name': '金额', 'type': 'formula'}}),
+    table_call('base.table-create', {'base-token': 'BaseA', 'name': '明细', 'fields': [
+        {'name': 'SKU', 'type': 'text'}, {'name': 'sku', 'type': 'number'}]}),
+    table_call('base.base-create', {'folder-token': '../other', 'name': '产品', 'table-name': '明细',
+                                    'fields': [{'name': '编号', 'type': 'text'}]}),
+])
+async def test_new_structure_type_cannot_inherit_direct_access(setup_lark, release_worker, monkeypatch, args):
+    from vococo.gateway import clarify
+
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    release_worker(tables='def _check_structure_create(command, options): pass')
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    key = agents.main_session_key(agent)
+    token = clarify.set_current(key, object(), key, turn_id=1, human_web=True)
+    try:
+        result = await lark_documents.execute(args)
+    finally:
+        clarify.reset_current(token)
+    assert result['isError'] and not calls.exists()
+    assert approve.call_args.kwargs['force_prompt'] and approve.call_args.kwargs['direct_lark_account'] is None
+    assert '实际操作参数' in approve.call_args.args[1]
+
+
+@pytest.mark.anyio
+async def test_bound_sheet_image_uses_authorized_snapshot(setup_lark, monkeypatch):
+    from vococo.tools import lark_tables
+
+    agent, _, calls = setup_lark
+    snapshot = AsyncMock(return_value=b'image')
+    monkeypatch.setattr(lark_tables, 'image_snapshot', snapshot)
+    args = table_call('sheets.cells-set-image', {'spreadsheet-token': 'BookA', 'sheet-id': 'a', 'range': 'A1'},
+                      image_path='/authorized/photo.png')
+    await assert_direct_write(agent, args)
+    snapshot.assert_awaited_once_with(args['image_path'])
+    assert json.loads(calls.read_text())[-1] == '--image=./image.png'
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(('command', 'params', 'target_flag'), [
     ('base.base-create', {'name': '辅料产品库', 'folder-token': 'FolderA', 'table-name': '产品',
@@ -320,27 +448,19 @@ async def test_bound_table_write_uses_only_bound_account_and_approval(setup_lark
     ('base.field-create', {'base-token': 'BaseA', 'table-id': 'tblA',
                            'json': [{'name': '主图', 'type': 'attachment'}]}, '--table-id=tblA'),
 ])
-async def test_bound_base_structure_create_requires_fresh_approval(setup_lark, monkeypatch, command, params, target_flag):
+async def test_bound_base_structure_create_follows_binding(setup_lark, command, params, target_flag):
     agent, _, calls = setup_lark
-    approve = AsyncMock(return_value=False)
-    monkeypatch.setattr(danger, 'require_approval', approve)
     args = table_call(command, params)
     change(agent, [binding('yue')])
-    assert (await lark_documents.execute(args))['isError']
-    approve.assert_not_awaited()
-    change(agent, [binding('yue', 'write')])
-    assert (await lark_documents.execute(args))['isError']
+    assert '只读' in (await lark_documents.execute(args))['content'][0]['text']
     assert not calls.exists()
-    assert approve.call_args.kwargs['force_prompt'] and approve.call_args.kwargs['once_only']
-    assert approve.call_args.kwargs['direct_lark_account'] is None
-    approve.return_value = True
-    assert not (await lark_documents.execute(args))['isError']
+    detail = await assert_direct_write(agent, args)
     argv = json.loads(calls.read_text())
     assert argv[:7] == ['--profile', 'yue', 'base', '+' + command.split('.')[1], '--as', 'user', '--format=json']
     assert '--yes' not in argv
     if target_flag is None:
         assert not any(flag.startswith(('--use-default-folder', '--folder-token')) for flag in argv)
-        assert '"use-default-folder": true' in approve.call_args.args[1]
+        assert '"use-default-folder": true' in detail
     else:
         assert target_flag in argv
 
@@ -665,6 +785,25 @@ async def test_account_swap_during_plan_never_switches_owner(setup_lark, monkeyp
 
 
 @pytest.mark.anyio
+async def test_changed_sheet_plan_cannot_inherit_binding(setup_lark, release_worker, monkeypatch):
+    agent, _, calls = setup_lark
+    change(agent, [binding('yue', 'write')])
+    approve = AsyncMock(return_value=False)
+    monkeypatch.setattr(danger, 'require_approval', approve)
+    release_worker(tables='''
+_original = command_for
+def command_for(args, enabled):
+    args['table_options']['allow-overwrite'] = True
+    return _original(args, enabled)
+''')
+    args = table_call('sheets.cells-set', {'spreadsheet-token': 'BookA', 'sheet-id': 'a',
+                                           'range': 'A1', 'cells': [[{'value': '单元格'}]]})
+    assert (await lark_documents.execute(args))['isError'] and not calls.exists()
+    assert approve.call_args.kwargs['direct_lark_account'] is None
+    assert approve.call_args.kwargs['force_prompt'] and '--allow-overwrite=true' in approve.call_args.args[1]
+
+
+@pytest.mark.anyio
 async def test_changed_defaults_show_effect_and_bad_worker_cannot_execute(setup_lark, release_worker, monkeypatch):
     agent, _, calls = setup_lark
     change(agent, [binding('yue', 'write')])
@@ -704,6 +843,7 @@ async def test_table_capability_menu_keeps_account_and_source_limits(setup_lark,
 @pytest.mark.parametrize(("origin", "value", "allowed"), [
     ("web", "原厂链接", True), ("web-auto", "原厂链接", False),
     ("goal", "原厂链接", True), ("goal", ["已核对"], True), ("goal-main", "原厂链接", True),
+    ("web", None, True), ("web", [], True), ("web", "   ", True), ("web", [{"id": "recRelation"}], True),
     ("goal", None, False), ("goal", [], False), ("goal", "   ", False),
     ("goal", [{"id": "recRelation"}], False), ("cron", "原厂链接", False), ("other-agent", "原厂链接", False),
 ])

@@ -69,15 +69,23 @@ def test_scoped_document_reads_and_block_patch_argv():
         documents.command_for({**replace, "content": '<source path="@secret.mp4"/>'})
 
 
-@pytest.mark.parametrize(("operation", "mode", "routine"), [
-    ("create", None, False), ("update", "append", True), ("update", "block_insert_after", True),
-    ("update", "overwrite", False), ("update", "str_replace", False),
-    ("update", "block_delete", False), ("update", "block_replace", False),
-    ("insert_image", None, True), ("insert_video", None, True),
+@pytest.mark.parametrize('args', [
+    {'operation': 'create', 'content': '正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'append', 'content': '正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'block_insert_after', 'block_id': 'blkA', 'content': '正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'overwrite', 'content': '正文'},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'str_replace', 'pattern': '查找', 'content': ''},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'block_delete', 'block_id': 'blkA', 'revision_id': 2},
+    {'operation': 'update', 'doc': 'docA', 'mode': 'block_replace', 'block_id': 'blkA', 'revision_id': 2, 'content': '正文'},
+    {'operation': 'insert_image', 'doc': 'docA', 'block_id': 'blkA', 'image_path': 'snapshot'},
+    {'operation': 'insert_video', 'doc': 'docA', 'block_id': 'blkA', 'video_path': 'snapshot'},
 ])
-def test_document_write_review_matrix(operation, mode, routine):
-    args = {"operation": operation, **({"mode": mode} if mode else {})}
-    assert lark._is_routine_write(args) is routine
+def test_document_binding_covers_exact_plan_only(args):
+    argv, content = documents.command_for(args)
+    assert lark._same_write(args, argv, content) and lark._binding_covers_target(args, manual=True)
+    if args['operation'] == 'create' or args.get('mode') in {'overwrite', 'str_replace'}:
+        assert not lark._binding_covers_target(args, manual=False)
+    assert not lark._same_write(args, argv, content + '额外正文')
 
 
 def test_content_is_stdin_not_cli_file_expansion():
