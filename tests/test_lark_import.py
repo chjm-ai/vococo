@@ -1,4 +1,5 @@
 import json
+import subprocess
 from copy import deepcopy
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -85,6 +86,213 @@ def fake_job(tmp_path, monkeypatch):
     return lark_import.Job(obj, tmp_path, 'web:test', {'profile': 'yxx', 'identity': 'user'}, 'digest', cli), state
 
 
+@pytest.fixture
+def import_release(tmp_path, monkeypatch):
+    runtime = lark_import.lark_runtime
+    original = (runtime._ROOT / 'vococo/lark_worker/imports.py').read_bytes()
+    root = tmp_path / 'releases'
+    file = root / 'vococo/lark_worker/imports.py'
+    file.parent.mkdir(parents=True)
+    monkeypatch.setattr(runtime, '_ROOT', root)
+    monkeypatch.setattr(runtime, '_MAIN', True)
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                                        'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+                                        '-c', 'core.hooksPath=/dev/null', *args]).decode().strip()
+
+    git('init', '-q', '-b', 'main')
+
+    def publish(prefix=b'', commit=True):
+        file.write_bytes(prefix + original)
+        if commit:
+            git('add', 'vococo/lark_worker/imports.py')
+            git('commit', '-qm', '测试批量执行器独立发布')
+        return git('rev-parse', 'main:vococo/lark_worker/imports.py')
+
+    return publish
+
+
+@pytest.mark.anyio
+async def test_import_hot_release_pins_preview_and_inflight_then_rolls_back(fake_job, import_release):
+    job, state = fake_job
+    first = import_release()
+    assert (await job.preview())['preview_worker_version'] == first
+    import_release(b'invalid syntax\n', commit=False)
+    assert (await replace(job, release=None).preview())['preview_worker_version'] == first
+    second = import_release(b'assert __name__ == "__main__"\n')
+    assert second != first and (await replace(job, release=None).preview())['preview_worker_version'] == second
+    import_release(b'raise SystemExit(2)\n')
+    with pytest.raises(ValueError):
+        await replace(job, release=None).preview()
+    await job.work()
+    assert job.summary()['status'] == 'completed' and job.summary()['import_worker_version'] == first
+    assert import_release() == first
+    assert (await replace(job, release=None).preview())['images_to_upload'] == 0
+    assert state['writes'] == ['fields', 'image', 'image']
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('message', [
+    {'op': 'patch', 'selection': {'recA': ['尺寸']}}, {'op': 'patch', 'selection': {'recB': ['材质']}},
+    {'op': 'upload', 'index': -1}, {'op': 'upload', 'index': 0}, {'op': 'accept_image', 'index': 1},
+    {'op': 'upload', 'index': True}, {'op': 'cli', 'argv': ['other']}, {'op': 'done'},
+])
+async def test_worker_cannot_change_scope_or_write_during_preview(fake_job, message):
+    job, state = fake_job
+    code = b'''import json, sys, os
+plan = json.loads(sys.stdin.buffer.readline())
+assert not set(plan) & {'profile', 'session', 'account', 'root', 'file', 'base-token', 'table-id'}
+assert 'HOME' not in os.environ and 'PATH' not in os.environ
+print(json.dumps({'protocol': 1, 'op': 'ready'}), flush=True)
+sys.stdin.buffer.readline()
+print(''' + repr(json.dumps({'protocol': 1, **message})).encode() + b''', flush=True)
+'''
+    job.release = ('test', code)
+    with pytest.raises(ValueError, match='预检不能'):
+        await job.preview()
+    await job.work()
+    assert not state['writes'] and job.summary()['status'] == 'stopped'
+    assert not job.journal()['receipts']
+
+
+@pytest.mark.anyio
+async def test_worker_crash_after_upload_preserves_pending_and_blocks_replay(fake_job):
+    job, state = fake_job
+    _, code = lark_import.lark_runtime.import_release()
+    job.release = ('test', code.replace(b"token = receipt['token']", b'raise SystemExit(3)'))
+    await job.work()
+    assert job.summary()['status'] == 'needs_reconciliation'
+    assert job.journal()['pending']
+    with pytest.raises(ValueError, match='禁止自动重传'):
+        await replace(job, release=None).preview()
+    assert state['writes'] == ['fields', 'image']
+
+
+@pytest.mark.anyio
+async def test_full_size_import_in_subprocess_and_second_preview(fake_job):
+    job, _ = fake_job
+    job.manifest = manifest(868)
+    rows = {f'rec{i}': [f'S{i}', None, []] for i in range(119)}
+    job.manifest['rows'] = {sku: {'材质': '棉'} for sku, _, _ in rows.values()}
+    for i, item in enumerate(job.manifest['images']):
+        item['sku'] = f'S{i % len(rows)}'
+    columns = ['编号', '材质', '图片']
+    batches, uploads = [], set()
+
+    async def cli(argv, content, image, *, account, write):
+        verb = argv[1]
+        options = dict(v[2:].split('=', 1) for v in argv if '=' in v)
+        if verb == '+field-list':
+            data = {'fields': [{'name': c, 'type': 'attachment' if c == '图片' else 'text', 'id': 'fldA'} for c in columns]}
+        elif verb in ('+record-list', '+record-get'):
+            start = int(options.get('offset', 0))
+            ids = [options['record-id']] if verb == '+record-get' else list(rows)[start:start + 100]
+            data = {'fields': columns, 'record_id_list': ids, 'data': [rows[k] for k in ids],
+                    'has_more': verb == '+record-list' and start + len(ids) < len(rows)}
+        elif verb == '+record-batch-update':
+            patch = json.loads(options['json'])['update_records']
+            batches.append(len(patch))
+            for rid, values in patch.items():
+                assert write and rows[rid][1] is None
+                rows[rid][1] = values['材质']
+            data = {}
+        else:
+            rid = options['record-id']
+            assert verb == '+record-upload-attachment' and write and image not in uploads
+            uploads.add(image)
+            rows[rid][2].append({'file_token': f'Pic{len(uploads)}', 'size': len(image)})
+            data = {'attachments': {rid: {'fldA': rows[rid][2]}}}
+        return {'ok': True, 'data': data}
+
+    job.cli = cli
+    await job.work()
+    assert job.summary()['status'] == 'completed' and job.summary()['images_verified'] == 868
+    assert len(uploads) == 868 and batches == [40, 40, 39]
+    assert (await replace(job, release=None).preview())['images_to_upload'] == 0
+
+
+@pytest.mark.anyio
+async def test_uncertain_patch_persists_before_write_and_blocks_replay(fake_job):
+    job, state = fake_job
+    cli = job.cli
+
+    async def timeout(argv, *args, **kwargs):
+        if argv[1] == '+record-batch-update':
+            assert job.journal()['pending']['selection'] == {'recA': ['材质']}
+            state['writes'].append('timeout')
+            raise TimeoutError
+        return await cli(argv, *args, **kwargs)
+
+    job.cli = timeout
+    await job.work()
+    assert job.summary()['status'] == 'needs_reconciliation'
+    assert job.summary()['pending_check']['kind'] == 'fields'
+    with pytest.raises(ValueError, match='禁止自动重传'):
+        await replace(job, session='web:other', sha='other').preview()
+    await job.work()
+    assert state['writes'] == ['timeout']
+
+
+@pytest.mark.anyio
+async def test_record_identity_checked_after_conversion(fake_job, monkeypatch):
+    job, state = fake_job
+    cli = job.cli
+    changed = False
+
+    def convert(name, raw):
+        nonlocal changed
+        changed = True
+        return raw
+
+    async def moved(argv, *args, **kwargs):
+        result = await cli(argv, *args, **kwargs)
+        if changed and argv[1] == '+record-get':
+            result['data']['data'][0][0] = 'OTHER'
+        return result
+
+    monkeypatch.setattr(lark_import, 'normalize_image', convert)
+    job.cli = moved
+    await job.work()
+    assert job.summary()['status'] == 'stopped' and job.summary()['fields_preserved'] == 1
+    assert state['writes'] == ['fields'] and not job.journal()['pending']
+
+
+@pytest.mark.anyio
+async def test_only_missing_values_sent_and_missing_column_is_controlled(fake_job):
+    job, state = fake_job
+    skus, rows, fields = await job.scope()
+    rows['recA']['尺寸'] = 'sensitive' * 4096
+    host = lark_import._ImportHost(job, job.state(), skus, fields, False)
+    plan = host.plan(rows)
+    assert plan['pending'] == {'recA': {'材质': '厂方资料'}} and 'sensitive' not in json.dumps(plan)
+    cli = job.cli
+
+    async def incomplete(argv, *args, **kwargs):
+        result = await cli(argv, *args, **kwargs)
+        if argv[1] == '+record-list':
+            result['data']['fields'].pop()
+            result['data']['data'][0].pop()
+        return result
+
+    job.cli = incomplete
+    with pytest.raises(ValueError, match='缺少目标列'):
+        await job.preview()
+    assert not state['writes']
+
+
+@pytest.mark.anyio
+async def test_invalid_worker_message_does_not_claim_no_reads(fake_job):
+    job, state = fake_job
+    job.release = ('bad', b'''import sys
+sys.stdin.buffer.readline()
+print('{"protocol":1}')
+''')
+    with pytest.raises(ValueError, match='批量执行器异常'):
+        await job.preview()
+    assert not state['writes']
+
+
 @pytest.mark.anyio
 async def test_import_preserves_existing_cells_and_verified_images_and_is_resumable(fake_job):
     job, state = fake_job
@@ -123,7 +331,6 @@ async def test_final_check_retries_only_reads(fake_job, monkeypatch, fault):
         return response
 
     job.cli = delayed
-    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
     await job.work()
     result = job.summary()
     if fault in ('missing', 'changed_sku'):
@@ -195,7 +402,6 @@ async def test_failed_final_check_does_not_reuse_full_count_on_resume(fake_job, 
                 response['data']['data'][0][-1].pop()
         return response
 
-    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
     job.cli = missing
     await job.work()
     assert job.summary()['status'] == 'stopped'
@@ -223,7 +429,6 @@ async def test_stale_reads_do_not_repeat_writes_or_confuse_full_cell_receipt(fak
     cli = job.cli
     delayed = {'fields', 'image', 'before'}
     tokens = [{'file_token': 'Existing'}]
-    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
 
     async def lagging(argv, *args, **kwargs):
         result = await cli(argv, *args, **kwargs)
@@ -254,7 +459,6 @@ async def test_attachment_conflicts_fail_closed(fake_job, monkeypatch, case):
     job, state = fake_job
     cli = job.cli
     other = {'file_token': 'Other', 'size': len(b'safe:1')}
-    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
 
     async def conflicting(argv, *args, **kwargs):
         result = await cli(argv, *args, **kwargs)
@@ -296,7 +500,6 @@ async def test_final_check_and_resume_keep_non_manifest_attachments(fake_job, mo
     job, state = fake_job
     cli = job.cli
     job.manifest['images'] = job.manifest['images'][1:2]
-    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
 
     async def edited(argv, *args, **kwargs):
         result = await cli(argv, *args, **kwargs)

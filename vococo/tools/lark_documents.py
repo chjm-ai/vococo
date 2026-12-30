@@ -449,7 +449,8 @@ async def _approve_base_import(job, receipt):
         reserve()
     details = f"账号 {job.account['profile']}\n导入时请暂停编辑该表的产品编号、对应字段与附件列。\n"
     # 审计只保留前 500 字，优先保留目标、清单摘要和本次待传数量。
-    audit_fields = {key: preview[key] for key in ('base-token', 'table-id', 'manifest_sha256', 'images_to_upload')}
+    audit_fields = {key: preview[key] for key in ('base-token', 'table-id', 'manifest_sha256', 'images_to_upload',
+                                                  'preview_worker_version')}
     details += json.dumps({**audit_fields, **preview}, ensure_ascii=False)
     if not await danger.require_approval('启动飞书清单导入（仅补空白与追加图片）', details,
                                          once_only=True, direct_lark_account=job.account, receipt=receipt):
