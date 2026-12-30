@@ -773,8 +773,8 @@ async def test_run_script_job_bare_zero_signal_is_silent(cron_env, monkeypatch):
 
     assert pushes == []
     assert session_store.load_recent(job["conv"]) == []
-    assert events[-1] == {"conv": job["conv"], "type": "done", "silent": True,
-                           "task_id": None, "job_id": job["id"], "conversation_id": job["conv"]}
+    activity = {"conv": job["conv"], "type": "script_activity", "job_id": job["id"]}
+    assert events == [{**activity, "running": True}, {**activity, "running": False, "turn_id": None}]
     assert job["id"] not in scheduler._script_running
     updated = next(j for j in scheduler.load_jobs() if j["id"] == job["id"])
     assert updated["last_status"] == "success"

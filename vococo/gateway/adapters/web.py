@@ -1184,7 +1184,7 @@ class WebAdapter:
         from .. import clarify
 
         return (key in self._outbox_stopping or self.has_queued(key, include_outbox=False)
-                or self.outbox_dispatch_busy(key) or task_runner.session_busy(key)
+                or self.outbox_dispatch_busy(key) or task_runner.session_busy(key, include_scripts=False)
                 or clarify.has_pending(key) or key in clarify._active_sessions)
 
     async def _pump_outbox(self) -> None:
@@ -1353,8 +1353,11 @@ class WebAdapter:
             # 顺带带上当前 seq:重启后编号从 0 重新数,前端拿到新进程的编号起点,
             # 把旧的去重游标(上次进程的最大编号)重置掉——否则新事件 id 全小于旧游标,
             # 被前端当"补发的旧事件"丢弃,页面就此静默断流,只能靠手动刷新救回来。
+            from ...cron import scheduler
+
             hello = json.dumps(
                 {"type": "hello", "boot_id": self._boot_id, "seq": self._seq, "active_convs": list(self._live),
+                 "running_scripts": scheduler.running_script_sessions(),
                  "persistent_outbox": True},
                 ensure_ascii=False,
             )

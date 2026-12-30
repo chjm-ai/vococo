@@ -104,9 +104,10 @@ async def test_script_result_stays_in_bound_conversation(links, monkeypatch):
     events = []
     monkeypatch.setattr(task_events, "_main_event_bridge", events.append)
     await scheduler._run_script_job(created, AsyncMock())
-    assert [event["type"] for event in events] == ["start", "done"]
-    assert all(event["job_id"] == created["id"] and event["conversation_id"] == created["conv"]
-               and event["task_id"] is None for event in events)
+    assert [event["running"] for event in events] == [True, False]
+    assert all(event["type"] == "script_activity" and event["job_id"] == created["id"]
+               and event["conv"] == created["conv"] for event in events)
+    assert events[-1]["turn_id"] == session_store.load_history(created["conv"])[0]["id"]
     assert tasks.task_for_job(created["id"]) is None
     assert session_store.load_recent(created["conv"])[0].assistant.strip() == "done"
     assert session_store.session_binding(created["conv"])["agent_id"] == "abcdef1234"

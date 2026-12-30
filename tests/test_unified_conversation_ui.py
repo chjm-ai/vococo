@@ -400,6 +400,39 @@ push({type:'message',conv:'job'});
 assert.deepEqual(marks,[true]); assert.equal(renders,1); assert.equal(reads,0);
 S.surface='chat'; push({type:'message',conv:'job'});
 assert.deepEqual(marks,[true,false]); assert.equal(renders,2); assert.equal(reads,1);
+S.pendingScriptResults={job:9}; push({type:'done',conv:'job',turn_id:8});
+assert.equal(marks.at(-1),true); assert.equal(reads,1,'人工回复结束不能代替脚本结果标已读');
+"""
+    subprocess.run([node, "-e", script], check=True)
+
+
+def test_script_history_waits_for_new_reply_and_only_acknowledges_displayed_results():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node 执行脚本回执补拉逻辑")
+    stream = STATIC_SIDEBAR.with_name("stream.js").read_text(encoding="utf-8")
+    index = STATIC_INDEX.read_text(encoding="utf-8")
+    ack = stream[stream.index("async function acknowledgeScriptResult("):stream.index("function flushHistoryRefresh(")]
+    reload = index[index.index("async function reloadHistory("):index.index("// ── 新会话 / 侧边栏")]
+    script = ack + reload + """
+const assert=require('node:assert/strict');
+const S={conv:'job',surface:'chat',live:{job:[]},streamSnap:{},pendingChoice:{},pendingScriptResults:{job:7}};
+let _convOpenSeq=1, ok=true, renders=0, reads=[];
+const api=async (path,opts)=>{
+  if(path==='/conv/read') reads.push(JSON.parse(opts.body));
+  return {ok,json:async()=>({turns:[{id:7}],cleared:true})};
+};
+const isDraftConv=()=>false,cacheLatestHistory=(_,d)=>d.turns,renderTurns=()=>renders++,
+  streamText=()=>'正在回复', $=()=>({dataset:{}}),setLatestHistoryStatus=()=>{},
+  setSidebarReview=()=>{},scheduleConvsRender=()=>{};
+(async()=>{
+  const old=reloadHistory(); S.stream={tools:[]}; await old;
+  assert.ok(S.live.job); assert.equal(S.historyRefreshPending.job,true); assert.equal(renders,0);
+  S.stream=null; ok=false; await reloadHistory(); assert.deepEqual(reads,[]);
+  ok=true; await reloadHistory(); await new Promise(setImmediate);
+  assert.equal(renders,1); assert.deepEqual(reads,[{conv:'job',through_turn_id:7}]);
+  assert.equal(S.pendingScriptResults.job,undefined);
+})().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run([node, "-e", script], check=True)
 
@@ -434,17 +467,20 @@ def test_cron_row_shows_muted_bell_before_title_instead_of_status_dots():
     if not node:
         pytest.skip("需要 Node 执行定时任务行渲染")
     sidebar = STATIC_SIDEBAR.read_text(encoding="utf-8")
-    script = sidebar[sidebar.index("function buildCronJobRow("):sidebar.index("function bindCronDrag(")] + """
+    live = sidebar[sidebar.index("function sidebarConvLive("):sidebar.index("function buildVoiceTaskRow(")]
+    script = live + sidebar[sidebar.index("function buildCronJobRow("):sidebar.index("function bindCronDrag(")] + """
 const assert=require('node:assert/strict');
-const S={live:{job:true}}, ic=key=>key, cronJobUnread=()=>true, compactCronSchedule=()=>'';
+const S={live:{job:[{type:'start'}]},runningScripts:new Set(['job'])}, ic=key=>key, cronJobUnread=()=>true, compactCronSchedule=()=>'';
 const el=(_tag,cls)=>({cls,dataset:{},style:{},children:[],append(n){this.children.push(n);},setAttribute(k,v){this[k]=v;}});
 const render=(reminders_enabled)=>buildCronJobRow({conv:'job',title:'巡检',enabled:true,reminders_enabled},true,true).children[0].children;
 const muted=render(false);
 assert.deepEqual(muted.map(n=>n.cls),['cron-muted-icon','ct','more']);
 assert.equal(muted[0].innerHTML,'bellOff');
 assert.equal(muted[0]['aria-label'],'已关闭提醒');
-assert.equal(render(true)[0].cls,'livedot');
+assert.equal(render(true)[0].title,'AI 正在回复中');
 S.live={};
+assert.equal(render(true)[0].title,'后台脚本运行中');
+S.runningScripts.clear();
 assert.equal(render(undefined)[0].cls,'reviewdot');
 """
     subprocess.run([node, "-e", script], check=True)

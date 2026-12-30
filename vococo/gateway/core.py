@@ -305,7 +305,8 @@ async def converse(
                     or not session_store.can_resend_outbox(session_key, outbox_id, resend_of, user_text,
                                                            sdk_route_fingerprint(model), task=task)):
                 return None
-        async with task_runner.foreground_execution(task_id, interrupt=interrupt):
+        manual_outbox = manual_web and outbox_id is not None and not source_access
+        async with task_runner.foreground_execution(task_id, interrupt=interrupt, manual_outbox=manual_outbox):
             return await _converse(
                 session_key, user_text, model, sink, images, audios, files, videos,
                 store_user, cwd_override, is_explicit_project_override, compact, source_access, allow_agy_trial,

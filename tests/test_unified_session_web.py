@@ -29,7 +29,7 @@ def setup_web(isolated, monkeypatch):
     monkeypatch.setattr(config, "FILES_DIR", isolated / "files")
     monkeypatch.setattr(tasks, "_DB", None)
     jobs = []
-    monkeypatch.setattr(scheduler, "load_jobs", lambda: list(jobs))
+    monkeypatch.setattr(scheduler, "load_jobs", lambda *, migrate=True: list(jobs))
     monkeypatch.setattr(scheduler, "save_jobs", lambda rows: jobs.__setitem__(slice(None), rows))
     adapter = WebAdapter()
     app = web.Application()

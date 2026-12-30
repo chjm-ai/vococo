@@ -804,9 +804,21 @@ function markLive(){
   _liveSig=sig; scheduleConvsRender();
   window.refreshChatHistoryBadges?.();
 }
+async function acknowledgeScriptResult(conv, turns){
+  const pending=S.pendingScriptResults?.[conv];
+  if(!pending || conv!==S.conv || S.surface!=="chat" || !turns.some(t=>t.id===pending)) return;
+  const result=await api("/conv/read",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({conv,through_turn_id:turns.at(-1).id})})
+    .then(r=>r.ok?r.json():null).catch(()=>null);
+  if(result?.cleared && S.pendingScriptResults[conv]===pending){
+    delete S.pendingScriptResults[conv];
+    setSidebarReview(conv,false);
+    scheduleConvsRender();
+  }
+}
 function flushHistoryRefresh(conv, required=false){
   if(conv!==S.conv || S.stream) return;
-  if(required || S.historyRefreshPending?.[conv]) reloadHistory();
+  if(required || S.historyRefreshPending?.[conv] || S.pendingScriptResults?.[conv]) reloadHistory();
 }
 function deferCallTerminal(e){
   if(S.surface!=="call" || S.conv!==e.conv || S.histLoading!==e.conv) return false;
@@ -815,6 +827,8 @@ function deferCallTerminal(e){
   return true;
 }
 function handleEvent(e){
+  if(e.conv===S.conv && (["start","done","cancelled","message"].includes(e.type) ||
+      (e.type==="script_activity" && e.turn_id!=null))) S.historyRevision=(S.historyRevision||0)+1;
   if(e.type==="chat_engine_changed"){
     if(permConvId(S.conv)===permConvId(e.conv)){
       $("#wrap").querySelectorAll(".tfregen").forEach(btn=>btn.remove());
@@ -830,7 +844,21 @@ function handleEvent(e){
     else delete S.pending[e.conv];
     return;
   }
+  if(e.type==="script_activity"){
+    const running=S.runningScripts||=new Set();
+    if(e.running) running.add(e.conv); else running.delete(e.conv);
+    scheduleConvsRender();
+    // 静默扫描不动历史、未读或正在生成的回复。
+    if(e.turn_id==null) return;
+    (S.pendingScriptResults||={})[e.conv]=e.turn_id;
+    delete S.histCache[e.conv]; idbDel("hist:"+e.conv);
+    setSidebarReview(e.conv,true);
+    if(e.conv===S.conv && S.surface==="chat") reloadHistory();
+    refreshEventSidebar(e);
+    return;
+  }
   if(e.type==="hello"){
+    S.runningScripts=new Set(e.running_scripts||[]);
     S.recoveredLive=new Set(e.active_convs||[]);
     // 断线期间或服务重启后，done 可能已不在环形缓冲。不要用断线前的回放判断忙闲。
     for(const [conv,frames] of Object.entries(S.live)){
@@ -876,13 +904,6 @@ function handleEvent(e){
   }
   if(e.type==="choice" && _settledChoices.has(choiceId(e))) return;
   if(e.type==="agent_run"){ if(typeof onAgentRun==="function") onAgentRun(e); return; }
-  // 脚本任务静默收尾(没事别打扰,见 cron/scheduler.py):这一轮没写会话,只熄灭闪烁点、
-  // 拆掉 start 时建的空气泡,不标未读、不走下面"回合结束"那一套
-  if(e.type==="done" && e.silent){
-    delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
-    if(e.conv===S.conv && S.stream){ S.stream.row.remove(); S.stream=null; updateSendBtn(); updateEmpty(); }
-    return;
-  }
   // 服务端进程重启标识:变了说明断线期间进程重启过,环形缓冲/_live 全清空了,
   // 靠事件补发这条路救不回来 —— 主动整体核对一次(侧栏 + 当前会话历史),别等用户自己发现内容旧了。
   // 关键:重启后服务端事件编号从 0 重新数,而 S.lastId 还停在旧进程的最大编号上,
@@ -1015,7 +1036,7 @@ function handleEvent(e){
     // 再渲一帧"灰点冒出来",看着像跳动;这里把橙点摘掉和灰点挂上做成同一次渲染。
     const cronJobId=e.job_id || findConv(e.conv)?.job_id;
     // 定时总览保留上一条 S.conv，但没有显示它的消息，不能自动标为已读。
-    if(e.conv===S.conv && (S.surface==="chat" || !cronJobId)){
+    if(e.conv===S.conv && (S.surface==="chat" || !cronJobId) && !S.pendingScriptResults?.[e.conv]){
       setSidebarReview(e.conv,false);
       delete S.live[e.conv]; delete S.streamSnap[e.conv]; markLive();
       // 这一轮可能改了代码:顶栏 Git 状态原先只在切会话时拉一次,任务跑完不会自动

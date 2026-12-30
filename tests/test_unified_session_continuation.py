@@ -275,6 +275,67 @@ def script_target(env):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("prior_task", [False, True], ids=["script", "agent-to-script"])
+async def test_script_does_not_block_manual_outbox_or_replace_reply(env, monkeypatch, prior_task):
+    from aiohttp.test_utils import TestClient, TestServer
+    from test_web_outbox import app_for, send as web_send
+
+    job = script_target(env)
+    key, adapter = job['conv'], env.adapter
+    if prior_task:
+        row = tasks.create("原定时任务", "核对", origin="cron", job_id=job["id"], session_key=key,
+                           cwd=env.root, agent_id=env.owner["id"])
+        assert tasks.set_status(row["id"], "running")
+        assert adapter._outbox_busy(key)
+        assert tasks.finish(row["id"], "done", "原始结果", "原始结果")
+    monkeypatch.setattr(config, 'WEB_AUTH_TOKEN', '')
+    monkeypatch.setattr(adapter, '_emit', WebAdapter._emit.__get__(adapter))
+    monkeypatch.setattr(adapter, '_summarize_title', AsyncMock())
+    task_events.register_main_event_bridge(adapter._emit)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def communicate():
+        started.set()
+        await release.wait()
+        return b'result', None
+
+    process = SimpleNamespace(returncode=0, communicate=communicate)
+    monkeypatch.setattr(scheduler, '_start_script_process', AsyncMock(return_value=process))
+    script = asyncio.create_task(scheduler._run_script_job(job, None))
+    model = core.stream_turn
+
+    async def reply_during_script(*args, **kwargs):
+        reply = adapter._live[key]
+        release.set()
+        await script
+        assert adapter._live[key] is reply
+        async for event in model(*args, **kwargs):
+            yield event
+
+    monkeypatch.setattr(core, "stream_turn", reply_during_script)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert task_runner.session_busy(key)  # 跨会话指令仍不可打断
+        assert key in scheduler.running_script_sessions()
+        async with TestClient(TestServer(app_for(adapter))) as client:
+            await web_send(client, "confirm", conv=key)
+            await adapter._pump_outbox()
+            assert not adapter._inbox.empty()
+            assert key not in adapter._live
+            await env.runner._dispatch(adapter, adapter._inbox.get_nowait())
+    finally:
+        release.set()
+        await script
+    assert [call[:2] for call in env.calls] == [(key, "confirm")]
+    assert not adapter._outbox.has_waiting(key)
+    assert key not in adapter._live and key not in scheduler.running_script_sessions()
+    assert [turn.assistant for turn in session_store.load_recent(key)] == ["续接完成", "result"]
+    manual, receipt = session_store.load_history(key)
+    assert session_store.latest_user_turn_id(key) == manual["id"]
+    assert session_store.external_context_state(key, "resume")[1] == [{"id": receipt["id"], "text": "result"}]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("model", ["deepseek-flash", "gpt-6-luna", None])
 async def test_script_continuation_uses_job_model_not_stale_selection(env, monkeypatch, legacy, model):
