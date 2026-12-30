@@ -800,6 +800,11 @@ _script_sessions: dict[str, str] = {}  # 启动时的会话；编辑规则不改
 _deleting_jobs: set[str] = set()
 
 
+def running_script_sessions() -> list[str]:
+    """重连只恢复已开跑的侧栏标记，不占用聊天回放。"""
+    return [conv for job_id, conv in _script_sessions.items() if job_id in _script_running]
+
+
 def script_session_busy(session_key: str) -> bool:
     active = _script_running | set(_script_tasks)
     current = {job["id"]: job.get("conv") for job in load_jobs()}
@@ -942,14 +947,12 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
     if job_id in _script_running:  # 上一轮还没跑完,这一跳先不重复触发
         return
     _script_running.add(job_id)
-    silent = False
+    turn_id = None
     conv = job.get("conv") or f"task:{job_id}"
     _script_sessions[job_id] = conv
-    # 脚本任务不走 task_runner,永远不会触发 on_task_activity 的 start/done 桥接
-    # ——侧栏的 S.live 因此收不到事件,闪烁点永远不亮(2026-08-21 排查定位)。
-    # 这里手动补一次同样的 SSE 事件,跟 Agent 任务共用同一套侧栏渲染逻辑。
-    task_events._bridge_event({"conv": conv, "type": "start", "task_id": None,
-                               "job_id": job_id, "conversation_id": conv})
+    # 只更新定时侧栏；聊天的 start/done 会覆盖同会话正在生成的人工回复。
+    activity = {"conv": conv, "type": "script_activity", "job_id": job_id}
+    task_events._bridge_event({**activity, "running": True})
     try:
         run_id = None
         if job.get("track_script_runs") is True and job.get("mode") == "script":
@@ -1001,7 +1004,6 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
         # 静默约定:成功 + 信号 0 + 除标记外没有任何输出 = "没事别打扰"——只回填
         # last_run_at/last_status,不落会话、不推送(如询盘快扫无新回复时)。
         if ok and m and not has_signal and not stripped and not attention_markers:
-            silent = True
             await _push_job_result(job_id, "success", "", push, silent=True, run_id=run_id, session_key=conv)
             if run_id:
                 _ack_script_runs(job_id, run_id, [run_id])
@@ -1021,8 +1023,8 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
         if report_id:
             turn_id = session_store.append_external(conv, text, f"memory-audit:{report_id}")
         else:
-            turn_id = session_store.start_turn(conv, f"[脚本任务] {job.get('name','')}")
-            session_store.finish_turn(turn_id, text, session_key=conv)
+            # 脚本可能在人工轮次中途落库；作为外部回执供下轮补读，不替换最近的用户指令。
+            turn_id = session_store.append_external(conv, text, f"script:{job_id}:{run_id or uuid.uuid4().hex}")
         delivered = await _push_job_result(job_id, "success" if ok else "error", text, push,
                                            run_id=run_id, session_key=conv, turn_id=turn_id,
                                            needs_attention=bool(attention_markers or report_id))
@@ -1044,9 +1046,7 @@ async def _run_script_job(job: dict, push: PushFn, extra_env: dict | None = None
             _script_running.discard(job_id)
             if job_id not in _script_tasks:
                 _script_sessions.pop(job_id, None)
-            # silent:前端只熄灭闪烁点、拆掉开跑时建的空气泡,不标未读(见 stream.js)
-            task_events._bridge_event({"conv": conv, "type": "done", "silent": silent,
-                                       "task_id": None, "job_id": job_id, "conversation_id": conv})
+            task_events._bridge_event({**activity, "running": False, "turn_id": turn_id})
 
 
 @_with_jobs_lock

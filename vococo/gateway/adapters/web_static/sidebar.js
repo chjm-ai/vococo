@@ -1172,10 +1172,9 @@ function buildCronJobRow(j, awayFromChat, showSchedule=false){
   const row=el("div","conv ingroup"+(showSchedule?" cron-row":"")+(!awayFromChat && j.conv===S.conv?" active":""));
   row.dataset.conv=j.conv;
   const body=el("div","cvbody");
-  // 跟普通会话/语音任务行同一套判断:S.live 有值(SSE 收到 start~done 之间的事件)
-  // 才闪烁,没有则退回未读灰点——之前这里漏了这个分支,定时任务运行中永远不闪。
   if(j.reminders_enabled!==false){
-    if(S.live[j.conv]){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
+    if(sidebarConvLive(j.conv)){ const dot=el("span","livedot"); dot.title="AI 正在回复中"; body.append(dot); }
+    else if(S.runningScripts?.has(j.conv)){ const dot=el("span","livedot"); dot.title="后台脚本运行中"; body.append(dot); }
     else if(cronJobUnread(j)) { const dot=el("span","reviewdot"); dot.title="有新内容"; body.append(dot); }
   }else{
     const muted=el("span","cron-muted-icon"); muted.innerHTML=ic("bellOff"); muted.title="已关闭提醒";

@@ -105,8 +105,8 @@ def cron_execution_busy(job_id: str, session_key: str) -> bool:
     return False
 
 
-def session_busy(session_key: str) -> bool:
-    """会话有排队/运行执行或尚未释放的执行句柄时，不接受跨会话打断。"""
+def session_busy(session_key: str, *, include_scripts: bool = True) -> bool:
+    """脚本不占人工聊天的回复槽；跨会话续接、清理等仍须等脚本结束。"""
     row = tasks.task_for_session(session_key) or tasks.active_inline_goal(session_key)
     if row and (row["status"] in {"queued", "running"} or row["id"] in _running):
         return True
@@ -114,7 +114,7 @@ def session_busy(session_key: str) -> bool:
         return True
     from ..cron import scheduler
 
-    return scheduler.script_session_busy(session_key)
+    return include_scripts and scheduler.script_session_busy(session_key)
 
 
 class ForegroundBusy(RuntimeError):
@@ -122,12 +122,12 @@ class ForegroundBusy(RuntimeError):
 
 
 @asynccontextmanager
-async def foreground_execution(task_id: str | None, *, interrupt: bool = True):
+async def foreground_execution(task_id: str | None, *, interrupt: bool = True, manual_outbox: bool = False):
     """前台只登记本轮取消句柄，等待的是本轮收尾，不是整个网关调用者。"""
     if not task_id or not tasks.get(task_id):
         yield
         return
-    if not interrupt and session_busy(tasks.session_key(task_id)):
+    if not interrupt and session_busy(tasks.session_key(task_id), include_scripts=not manual_outbox):
         raise ForegroundBusy("未执行：目标忙碌，不会打断，请稍后重试。")
     if interrupt:
         await cancel_and_wait(task_id)
