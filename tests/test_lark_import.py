@@ -97,6 +97,113 @@ async def test_import_preserves_existing_cells_and_verified_images_and_is_resuma
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('fault', ['stale', 'timeout', 'unavailable', 'missing', 'changed_sku'])
+async def test_final_check_retries_only_reads(fake_job, monkeypatch, fault):
+    job, state = fake_job
+    job.manifest['rows'] = {}
+    cli = job.cli
+    reads = 0
+
+    async def delayed(argv, *args, **kwargs):
+        nonlocal reads
+        response = await cli(argv, *args, **kwargs)
+        if argv[1] != '+record-list' or not state['writes']:
+            return response
+        reads += 1
+        row = response['data']['data'][0]
+        if fault == 'changed_sku':
+            row[0] = 'OTHER'
+        elif fault == 'missing' or (fault == 'stale' and reads == 1):
+            row[-1].pop()
+        elif fault == 'timeout' and reads == 1:
+            raise TimeoutError
+        elif fault == 'unavailable' and reads == 1:
+            return {'ok': False}
+        return response
+
+    job.cli = delayed
+    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
+    await job.work()
+    result = job.summary()
+    if fault in ('missing', 'changed_sku'):
+        assert result['status'] == 'stopped' and '验收' in result['note']
+        assert reads == (3 if fault == 'missing' else 1)
+        assert result['images_verified'] < 3
+        await job.work()
+        assert job.summary()['status'] == 'stopped'
+    else:
+        assert result['status'] == 'completed' and result['images_verified'] == 3
+        assert reads == 2
+    assert state['writes'] == ['image', 'image']
+
+
+@pytest.mark.anyio
+async def test_preview_checks_current_receipts_without_changing_job(fake_job):
+    job, state = fake_job
+    assert (await job.preview())['images_to_upload'] == 2
+    assert not job.state_path.exists() and not job.journal_path.exists()
+    await job.work()
+    previous = job.state()
+    previous.update(status='stopped', images_checked=1)
+    lark_import._save(job.state_path, previous)
+    preview = await job.preview()
+    assert preview['images_matched'] == 3 and preview['images_to_upload'] == 0
+    assert job.state() == previous and state['writes'] == ['fields', 'image', 'image']
+    job.manifest['images'][0]['verified-token'] = 'NotFound'
+    with pytest.raises(ValueError):
+        await replace(job, sha='other').preview()
+
+
+@pytest.mark.anyio
+async def test_preview_rejects_seed_conflicting_with_upload_receipt(fake_job):
+    job, _ = fake_job
+    await job.work()
+    job.manifest['images'][1]['verified-token'] = 'ConflictingToken'
+    with pytest.raises(ValueError, match='冲突'):
+        await replace(job, sha='other').preview()
+
+
+@pytest.mark.anyio
+async def test_preview_checks_access_before_reporting_busy_table(fake_job, monkeypatch):
+    job, _ = fake_job
+    monkeypatch.setitem(lark_import._jobs, job.lock_key, object())
+
+    async def denied(*args, **kwargs):
+        raise ValueError('无读取权限')
+
+    job.cli = denied
+    with pytest.raises(ValueError, match='无读取权限'):
+        await job.preview()
+
+
+@pytest.mark.anyio
+async def test_failed_final_check_does_not_reuse_full_count_on_resume(fake_job, monkeypatch):
+    job, state = fake_job
+    job.manifest['rows'] = {}
+    await job.work()
+    assert job.summary()['images_verified'] == 3
+    cli = job.cli
+    reads = 0
+
+    async def missing(argv, *args, **kwargs):
+        nonlocal reads
+        response = await cli(argv, *args, **kwargs)
+        if argv[1] == '+record-list':
+            reads += 1
+            if reads > 1:
+                response['data']['data'][0][-1].pop()
+        return response
+
+    monkeypatch.setattr(lark_import, 'VERIFY_DELAYS', (0, 0))
+    job.cli = missing
+    await job.work()
+    assert job.summary()['status'] == 'stopped'
+    assert job.summary()['images_verified'] < 3
+    assert job.summary()['images_received'] == 3
+    assert state['writes'] == ['image', 'image']
+
+
+@pytest.mark.anyio
 async def test_lost_upload_receipt_blocks_restart_without_repeating_write(fake_job):
     job, state = fake_job
     state['unknown'] = True
@@ -126,6 +233,7 @@ async def test_unconfirmed_bulk_start_does_not_schedule(fake_job, monkeypatch):
     async def deny(*args, **kwargs):
         assert kwargs['once_only'] and kwargs['force_prompt']
         assert 'manifest_sha256' in args[1] and 'yxx' in args[1]
+        assert '"images_to_upload": 2' in args[1]
         return False
 
     monkeypatch.setattr(lark_documents.danger, 'require_approval', deny)

@@ -434,7 +434,7 @@ async def _base_import(args: dict, receipt: danger.ApprovalReceipt) -> dict:
     fingerprint = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     job = lark_import.Job(manifest, source.parent, session, account, lark_import.digest(fingerprint.encode()), run_cli)
     if operation == 'base_import_preview':
-        await job.scope()
+        return {'ok': True, 'data': await job.preview()}
     if operation == 'base_import_start':
         await _approve_base_import(job, receipt)
     return {'ok': True, 'data': job.summary()}
@@ -444,12 +444,11 @@ async def _approve_base_import(job, receipt):
     _require_import_turn(job.session)
     if job.summary()['status'] == 'completed':
         return
-    job.require_available()
-    await job.scope()
+    preview = await job.preview()
     if reserve := lark_runtime.write_check.get():
         reserve()
     details = f"账号 {job.account['profile']}\n导入时请暂停编辑该表的产品编号、对应字段与附件列。\n"
-    details += json.dumps(job.summary(), ensure_ascii=False, sort_keys=True)
+    details += json.dumps(preview, ensure_ascii=False, sort_keys=True)
     if not await danger.require_approval('启动飞书清单导入（仅补空白与追加图片）', details,
                                          once_only=True, force_prompt=True, receipt=receipt):
         raise LarkError('approval_not_granted', '未批准，未启动批量导入。')

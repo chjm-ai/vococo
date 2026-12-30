@@ -24,6 +24,19 @@ HEX = re.compile(r'[0-9a-f]{64}')
 TOKEN = re.compile(r'[A-Za-z0-9_-]{1,128}')
 log = logging.getLogger(__name__)
 _jobs: dict[tuple, asyncio.Task] = {}
+VERIFY_DELAYS = (1, 3)
+
+
+class _UnconfirmedResult(ValueError):
+    pass
+
+
+class _VerificationError(ValueError):
+    """只使用固定文案，可直接返回给调用方。"""
+
+
+class _AttachmentNotVisible(_VerificationError):
+    pass
 
 
 def digest(data: bytes) -> str:
@@ -99,7 +112,7 @@ def _validate_image(item):
 def _checked(result):
     data = result.get('data')
     if result.get('ok') is not True or not isinstance(data, dict) or data.get('result') in {'failed', 'partial_success'}:
-        raise ValueError('飞书未返回明确成功，请核对后再继续。')
+        raise _UnconfirmedResult('飞书未返回明确成功，请核对后再继续。')
     return data
 
 
@@ -325,23 +338,55 @@ class Job:
         _save(self.journal_path, journal)
         return token
 
-    def verify_images(self, skus, rows, fields, state, journal):
-        seen = set()
+    async def preview(self):
+        skus, rows, fields = await self.scope()
+        self.require_available()
+        matched = self.match_images(skus, rows, fields, self.state(), self.journal())
+        return {**self.summary(), 'images_matched': len(matched),
+                'images_to_upload': len(self.manifest['images']) - len(matched)}
+
+    def match_images(self, skus, rows, fields, state, journal):
+        seen, matched = set(), {}
         for index, item in enumerate(self.manifest['images']):
             key, rid, name = str(index), skus[item['sku']], item['field']
             op_key = self.operation_key(item, rid, fields[name]['id'])
-            token = journal['receipts'].get(op_key) or state['done'].get(key) or item.get('verified-token')
-            if not token:
+            tokens = {journal['receipts'].get(op_key), state['done'].get(key), item.get('verified-token')} - {None}
+            if not tokens:
                 continue
+            if len(tokens) != 1:
+                raise _VerificationError('附件验收失败：清单或历史回执有冲突，请先核对。')
+            token = tokens.pop()
             row = rows.get(rid, {})
             cell_token = (rid, name, token)
-            if (row.get(self.manifest['key-field']) != item['sku'] or token not in _tokens(row.get(name))
-                    or cell_token in seen):
-                raise ValueError('已登记附件不在预期位置或存在重复映射，会暂停而不是重传。')
+            if row.get(self.manifest['key-field']) != item['sku'] or name not in row:
+                raise _VerificationError('附件验收失败：记录编号或附件列变化，已停止。')
+            if cell_token in seen:
+                raise _VerificationError('附件验收失败：同一附件对应多张图片，已停止。')
+            if token not in _tokens(row[name]):
+                raise _AttachmentNotVisible('附件验收未通过：目标格未读到已登记附件，请核对，不要重传。')
             seen.add(cell_token)
-            state['done'][key] = token
-        state['images_checked'] = len(seen)
-        _save(self.state_path, state)
+            matched[key] = token
+        return matched
+
+    async def final_check(self, skus, fields, state, journal):
+        # 上传回执可能早于列表可见；只重读，不重入上传或字段写入流程。
+        state['images_checked'] = 0
+        for attempt, delay in enumerate((0, *VERIFY_DELAYS)):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                rows = await self.read_all()
+                matched = self.match_images(skus, rows, fields, state, journal)
+                if len(matched) != len(self.manifest['images']):
+                    raise _VerificationError('附件验收失败：缺少上传回执，请核对。')
+                state['images_checked'] = len(matched)
+                return
+            except (_AttachmentNotVisible, _UnconfirmedResult, TimeoutError) as exc:
+                if attempt < len(VERIFY_DELAYS):
+                    continue
+                if isinstance(exc, _AttachmentNotVisible):
+                    raise
+                raise _VerificationError('附件验收多次读回失败，请重新预检，不要重传。') from exc
 
     async def fill_images(self, skus, fields, state, journal):
         for index, item in enumerate(self.manifest['images']):
@@ -352,26 +397,31 @@ class Job:
             state['done'][key] = token
             state['inflight'] = None
             _save(self.state_path, state)
-        self.verify_images(skus, await self.read_all(), fields, state, journal)
+        await self.final_check(skus, fields, state, journal)
 
     async def work(self):
         state = self.state()
+        state['images_checked'] = 0
         try:
             journal = self.journal()
             if journal['pending']:
                 raise ValueError('此表有一笔上传结果待核对，禁止自动重传。')
             skus, rows, fields = await self.scope()
-            self.verify_images(skus, rows, fields, state, journal)
+            matched = self.match_images(skus, rows, fields, state, journal)
+            state['done'].update(matched)
+            state['images_checked'] = len(matched)
             state['inflight'] = None
+            _save(self.state_path, state)
             if self.manifest['rows']:
                 await self.fill_rows(skus, rows, state)
             if self.manifest['images']:
                 await self.fill_images(skus, fields, state, journal)
             state['status'] = 'completed'
-        except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+        except (ValueError, OSError, TimeoutError, KeyError, TypeError) as exc:
             state['status'] = 'needs_reconciliation' if state['inflight'] else 'stopped'
-            state['note'] = '导入未完成。已确认附件不会重传；有待对账项时，先核对飞书。'
-            log.warning('飞书批量导入停止，清单摘要 %s', self.sha)
+            state['note'] = (str(exc) if isinstance(exc, _VerificationError) else
+                             '导入未完成。已确认附件不会重传；有待对账项时，先核对飞书。')
+            log.warning('飞书批量导入停止，清单摘要 %s，原因 %s', self.sha, type(exc).__name__)
         finally:
             _save(self.state_path, state)
 
