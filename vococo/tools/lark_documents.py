@@ -403,13 +403,18 @@ async def _table_capabilities(args: dict) -> dict:
 
 
 def _require_import_turn(session):
+    from ..core import tasks
     from ..gateway import clarify
     from ..memory import session_store
 
     ctx = clarify.current()
-    if (not session.startswith('web:') or ctx is None or not ctx.human_web or ctx.session_key != session
-            or ctx.turn_id is None or not session_store.has_live_manual_turn(session, ctx.turn_id)):
-        raise ValueError('批量导入只能由真人普通网页会话启动。')
+    # 普通网页会话的新键不再含渠道；请求来源仍以网关的 human_web 和本轮记录为准。
+    ordinary_key = session.startswith('web:') or re.fullmatch(r'session:[0-9a-f]{32}', session)
+    if not ordinary_key or tasks.task_id_from_session_key(session) is not None:
+        raise ValueError('批量导入不支持此会话类型；请使用该 Agent 的普通网页聊天。')
+    if (ctx is None or not ctx.human_web or ctx.session_key != session or ctx.turn_id is None
+            or not session_store.has_live_manual_turn(session, ctx.turn_id)):
+        raise ValueError('当前请求未被识别为本会话的真人网页消息，未启动批量导入。')
 
 
 async def _base_import(args: dict, receipt: danger.ApprovalReceipt) -> dict:

@@ -132,3 +132,29 @@ async def test_unconfirmed_bulk_start_does_not_schedule(fake_job, monkeypatch):
     with pytest.raises(lark_documents.LarkError, match='未批准'):
         await lark_documents._approve_base_import(job, lark_documents.danger.ApprovalReceipt())
     assert state['writes'] == [] and job.summary()['status'] == 'ready'
+
+
+@pytest.mark.parametrize(('key', 'human', 'live', 'same', 'task_id', 'allowed'), [
+    ('web:old', True, True, True, None, True),
+    ('session:' + 'a' * 32, True, True, True, None, True),
+    ('session:' + 'a' * 32, False, True, True, None, False),
+    ('session:' + 'a' * 32, True, False, True, None, False),
+    ('session:' + 'a' * 32, True, True, False, None, False),
+    ('session:' + 'a' * 32, True, True, True, 'background-id', False),
+    ('task:background', True, True, True, None, False),
+    ('voice-chat:current', True, True, True, None, False),
+])
+def test_bulk_start_requires_current_manual_web_source(monkeypatch, key, human, live, same, task_id, allowed):
+    from vococo.core import tasks
+    from vococo.gateway import clarify
+    from vococo.memory import session_store
+
+    ctx = clarify._Ctx(key if same else 'web:someone-else', object(), 'chat', turn_id=7, human_web=human)
+    monkeypatch.setattr(clarify, 'current', lambda: ctx)
+    monkeypatch.setattr(tasks, 'task_id_from_session_key', lambda session: task_id if session == key else None)
+    monkeypatch.setattr(session_store, 'has_live_manual_turn', lambda session, turn_id: live and (session, turn_id) == (key, 7))
+    if allowed:
+        lark_documents._require_import_turn(key)
+    else:
+        with pytest.raises(ValueError):
+            lark_documents._require_import_turn(key)
