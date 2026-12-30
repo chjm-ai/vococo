@@ -217,16 +217,24 @@ async def _execution_cwd(root: str, session_key: str, candidate: str | None) -> 
 def conversation_workspace_path(session_key: str) -> Path:
     """只计算服务端分配的目录，不创建目录，也不解析会话目录内的软链。"""
     from .repository_locks import session_digest
+    from . import workspace_volume
 
-    return config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".conversations" / session_digest(session_key)
+    return workspace_volume.directory(Path('.conversations') / session_digest(session_key))
 
 
 def conversation_workspace(session_key: str) -> str:
-    path = conversation_workspace_path(session_key)
-    if path.resolve() != path:
-        raise WorktreeIsolationError("会话工作目录不能经过软链接，已停止执行。")
-    path.mkdir(parents=True, exist_ok=True)
-    return str(path)
+    from . import workspace_volume
+    from .repository_locks import session_digest
+
+    try:
+        path = workspace_volume.directory(Path('.conversations') / session_digest(session_key), allocate=True)
+        if path.resolve() != path:
+            raise WorktreeIsolationError("会话工作目录不能经过软链接，已停止执行。")
+        if path.parent.parent == workspace_volume.local_root():
+            path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+    except (workspace_volume.VolumeError, OSError) as exc:
+        raise WorktreeIsolationError(f'无法打开会话工作区：{exc}') from exc
 
 
 async def execution_cwd(session_key: str) -> str:

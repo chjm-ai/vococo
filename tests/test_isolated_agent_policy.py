@@ -330,7 +330,11 @@ async def test_ordinary_call_keeps_configuration_and_resume(sdk, ordinary):
     assert options.resume == "old-session"
     assert set(options.mcp_servers) == {"vococo", "external", "injected"}
     assert "pdf" in options.skills and options.plugins and options.agents
-    assert options.system_prompt == {"append": "个人提示"}
+    # 普通任务会在个人提示后追加项目规则和本轮工作树状态。
+    assert set(options.system_prompt) == {'append'}
+    extra = options.system_prompt['append']
+    assert extra.startswith('个人提示\n')
+    assert '当前为任务模式' in extra and '当前已绑定副本：尚未准备。' in extra
     assert options.disallowed_tools == ["Write", "Bash"]
     assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in options.env
     assert recorded == [20]

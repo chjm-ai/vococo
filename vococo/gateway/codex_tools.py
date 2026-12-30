@@ -301,6 +301,7 @@ class CodeTools:
             roots.update(self.attachments)  # 精确文件，不放行它所在目录。
         path = _check_path(args["path"], self.cwd, roots)
         if name == "list_files":
+            await self._approve('Glob', {'path': str(path)}, self.cwd)
             return True, await asyncio.to_thread(self._list, path)
         if name == "read_file":
             await self._approve("Read", {"file_path": str(path)}, self.cwd)

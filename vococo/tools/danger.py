@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
+from ..core import workspace_volume
 
 try:  # HookMatcher 用于把本 hook 挂进 SDK;旧 SDK 缺失则优雅降级(不挂 hook)
     from claude_agent_sdk import HookMatcher
@@ -321,7 +322,8 @@ PERMISSION_CONFIG_REASON = "改 Agent/实例配置或会话权限(agent.json / i
 _INSTANCE_CONFIG_FILES = ("instance_config.json", config.LARK_TABLE_EXTENSIONS_FILE,
                           config.ARTIFACT_RETENTION_FILE)
 _PROTECTED_JSON_RE = re.compile(
-    r"\b(?:" + "|".join(map(re.escape, ("agent.json", *_INSTANCE_CONFIG_FILES))) + r")\b", re.IGNORECASE
+    r"\b(?:" + "|".join(map(re.escape, ("agent.json", "workspace-volume", *_INSTANCE_CONFIG_FILES)))
+    + r")\b|\.(?:conversations|repositories)-[^/\s]+\.route\b", re.IGNORECASE
 )
 _WRITE_ACTION_RE = re.compile(
     r">|\bsed\b[^\n]*\s-i|\b(?:tee|jq|python3?|node|perl|ruby|mv|cp|ln|rm|unlink|touch|truncate)\b"
@@ -336,6 +338,12 @@ def _bash_edits_permission_config(cmd: str) -> bool:
     return bool(_PROTECTED_JSON_RE.search(cmd) and _WRITE_ACTION_RE.search(cmd))
 
 
+def _workspace_config(path: Path) -> bool:
+    target = Path(str(path.resolve()).casefold())
+    state = Path(str(config.DATA_DIR.resolve() / 'workspace-volume').casefold())
+    return target == state.with_suffix('.json') or target.is_relative_to(state)
+
+
 def _is_agent_config(path: str, cwd: str | None) -> bool:
     """目标是不是受保护的 Agent 或实例配置。
 
@@ -345,6 +353,8 @@ def _is_agent_config(path: str, cwd: str | None) -> bool:
         target = os.path.realpath(os.path.join(cwd or "", os.path.expanduser(path)))
     except (ValueError, OSError):
         return False
+    if _workspace_config(Path(target)):
+        return True
     if any(target.lower() == os.path.realpath(config.DATA_DIR / name).lower() for name in _INSTANCE_CONFIG_FILES):
         return True
     if os.path.basename(target).lower() != "agent.json":
@@ -762,11 +772,11 @@ def _inside_agent_writable(path: str, cwd: str | None) -> bool:
 
         bases = [str(agents.home(a["id"]))] + list(linked_file_roots(_current_session_key()))
         target = os.path.realpath(os.path.join(cwd or "", os.path.expanduser(path)))
-        repository_base = os.path.realpath(config.AGENT_WORKSPACES_DIR / ".repositories")
-        if os.path.commonpath([target, repository_base]) == repository_base:
+        if workspace_volume.repository_base(Path(target)) is not None:
             from ..core.business_repositories import copies_for_session
 
-            bases.extend(binding.checkout for binding in copies_for_session(a, _current_session_key()))
+            return any(Path(target).is_relative_to(binding.checkout)
+                       for binding in copies_for_session(a, _current_session_key()))
         for b in bases:
             base = os.path.realpath(b)
             if os.path.commonpath([target, base]) == base:
@@ -791,8 +801,7 @@ def _business_write_allowed(tool_input: dict, cwd: str | None, policy) -> bool:
     if not os.path.isabs(os.path.expanduser(path)) and not cwd:
         return False
     target = os.path.realpath(os.path.join(cwd or "", os.path.expanduser(path)))
-    repository_base = os.path.realpath(config.AGENT_WORKSPACES_DIR / ".repositories")
-    if os.path.commonpath([target, repository_base]) == repository_base:
+    if workspace_volume.repository_base(Path(target)) is not None:
         return any(os.path.commonpath([target, str(binding.checkout)]) == str(binding.checkout)
                    for binding in policy.repositories)
     if _inside_ai_brain(path, cwd) or _inside_scratch_tmp(path, cwd):
@@ -1476,6 +1485,16 @@ def _hard_guard(tool_name: str, tool_input: dict, cwd: str | None) -> dict | Non
     「我知道风险,别再问我」,不该连带关掉这几条「关了程序就会错」的防线。
     CONTEXT.md「危险分级(Risk Tier)」条目描述的三档模型专指 classify() 的输出。
     """
+    if tool_name in {'Read', 'Glob', 'Grep'}:
+        base = Path(cwd or '/')
+        key = repository_session_key()
+        workspace_volume.check_use(base, key)
+        raw = tool_input.get('file_path') or tool_input.get('path')
+        target = (base / os.path.expanduser(raw)).resolve() if raw else base.resolve()
+        if _workspace_config(target):
+            return _deny('工作盘身份及会话归属记录属于受保护的运行配置。')
+        if raw:
+            workspace_volume.check_use(target, key)
     if tool_name in {"ListAgents", "SendMessage"}:
         return _deny(
             "Claude 原生通信工具不能查询或续接 vococo 保存的聊天。请改用 "

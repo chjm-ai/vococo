@@ -7,7 +7,7 @@ import re
 import shlex
 import stat
 
-from ..core import business_repositories as repos
+from ..core import business_repositories as repos, workspace_volume
 from ..memory import agents, session_store
 
 _SUFFIXES = frozenset((
@@ -64,9 +64,7 @@ def _prepared(key: str, target: Path) -> bool:
 
 
 def _managed_checkout(target: Path) -> bool:
-    from .. import config
-
-    if target.is_relative_to(config.AGENT_WORKSPACES_DIR.resolve() / '.repositories'):
+    if workspace_volume.repository_base(target) is not None:
         return True
     root = _git_root(target)
     return bool(root and (root / '.git').is_file() and root.parent.parent.name == 'worktrees'
@@ -184,12 +182,10 @@ def _command_reason(words: list[str], base: Path, key: str, *, native_workspace:
     if name == 'git' and (blocked := _git_checkout_reason(words, base, key)):
         return blocked
     if name == 'git' and 'clone' in args:
-        from .. import config
-
         operands = args[args.index('clone') + 1:]
         if any(_project_dir(_literal(base, w.removeprefix('file://'))) for w in operands):
             return '本地仓库不要 clone 出第二份。' + _GUIDANCE
-        if operands and _literal(base, operands[-1]).is_relative_to(config.AGENT_WORKSPACES_DIR.resolve()):
+        if operands and any(_literal(base, operands[-1]).is_relative_to(root) for root in workspace_volume.roots()):
             return '不要在会话临时目录克隆工程；首次引入上游请指定正式主仓路径。' + _GUIDANCE
     if name in ('cp', 'mv', 'rsync') and len(args) >= 2:
         for raw in args[:-1]:
@@ -201,6 +197,7 @@ def _command_reason(words: list[str], base: Path, key: str, *, native_workspace:
         return '请通过工作树内的 Edit/Write 修改文件；终端补丁的实际写入路径无法逐项确认。'
     for raw in _shell_targets(words, base):
         target = _literal(base, raw)
+        workspace_volume.check_use(target, key)
         if _managed_checkout(target):
             if not _prepared(key, target):
                 return _wrong_checkout(target)
@@ -232,7 +229,7 @@ def _shell_reason(command: str, cwd: str | None, key: str, *, native_workspace: 
                 base = _literal(base, words[-1])
             elif blocked := _command_reason(words, base, key, native_workspace=native_workspace):
                 return blocked
-    except repos.RepositoryBranchError as exc:
+    except (repos.RepositoryBranchError, workspace_volume.VolumeError) as exc:
         return str(exc)
     except ValueError:
         # 无法解释的引号不能作为已核实写入目标；普通只读 heredoc 仍可运行。
@@ -282,12 +279,15 @@ def _native_html_delivery(raw: str, target: Path, cwd: str | None, workspace: st
 
 def reason(tool: str, args: dict, cwd: str | None, key: str,
            *, native_workspace: str | None = None) -> str | None:
+    if cwd:
+        workspace_volume.check_use(Path(cwd), key)
     if tool == 'Bash':
         return _shell_reason(args.get('command') or '', cwd, key, native_workspace=native_workspace)
     raw = args.get('file_path') or args.get('notebook_path')
     if not raw:
         return None
     target = _literal(Path(cwd or '/'), raw)
+    workspace_volume.check_use(target, key)
     if _managed_checkout(target):
         try:
             return None if _prepared(key, target) else _wrong_checkout(target)

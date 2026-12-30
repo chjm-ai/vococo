@@ -81,19 +81,22 @@ def _worktree_root(candidate: Path, session_key: str) -> Path | None:
 
 
 def _managed_root(candidate: Path, session_key: str) -> Path | None:
+    from ..core import workspace_volume
     from ..core.worktree import conversation_workspace_path
 
-    workspace = conversation_workspace_path(session_key)
-    if _inside_protected(candidate, workspace.parent):
-        if candidate.is_relative_to(workspace):
-            return _checked_root(workspace, workspace.parent)
-        raise ValueError("不允许交付其他会话的工作目录文件。")
-    repositories = workspace.parent.with_name(".repositories")
-    if _inside_protected(candidate, repositories):
-        for checkout in _repository_checkouts(session_key):
-            if candidate.is_relative_to(checkout):
-                return _checked_root(checkout, repositories)
-        raise ValueError("不允许交付未授权的仓库副本文件。")
+    for base in workspace_volume.roots():
+        conversations = base / '.conversations'
+        if _inside_protected(candidate, conversations):
+            workspace = conversation_workspace_path(session_key)
+            if candidate.is_relative_to(workspace):
+                return _checked_root(workspace, conversations)
+            raise ValueError("不允许交付其他会话的工作目录文件。")
+        repositories = base / '.repositories'
+        if _inside_protected(candidate, repositories):
+            for checkout in _repository_checkouts(session_key):
+                if candidate.is_relative_to(checkout):
+                    return _checked_root(checkout, repositories)
+            raise ValueError("不允许交付未授权的仓库副本文件。")
     return _worktree_root(candidate, session_key)
 
 
@@ -123,13 +126,16 @@ def _directory_rules(root: Path, session_key: str):
     from ..core.worktree import _wt_base, conversation_workspace_path
     from ..memory import session_store
 
-    workspace = conversation_workspace_path(session_key)
-    repositories = workspace.parent.with_name(".repositories")
+    from ..core import workspace_volume
+
     bound = session_store.get_worktree(session_key)
     owns_tree = bound is not None and root == Path(bound)
     runtime = config.DATA_DIR.resolve()
-    yield workspace.parent, root == workspace
-    yield repositories, root.is_relative_to(repositories)  # 已由 _managed_root 校验归属。
+    for base in workspace_volume.roots():
+        conversations = base / '.conversations'
+        repositories = base / '.repositories'
+        yield conversations, root.parent == conversations and root == conversation_workspace_path(session_key)
+        yield repositories, root.is_relative_to(repositories)  # 已由 _managed_root 校验归属。
     yield runtime, owns_tree and root.is_relative_to(runtime / "worktrees")
     for project in session_store.list_projects(include_hidden=True):
         base = _wt_base(project["path"])

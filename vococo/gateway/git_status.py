@@ -143,8 +143,13 @@ def _session_repositories(session_key: str, agent: dict | None) -> list[dict]:
 
     primary = _primary_repository(session_key, agent)
     repositories = [primary] if primary else []
-    if not agent or not session_copy_root(agent["id"], session_key).is_dir():
+    if not agent:
         return repositories
+    try:
+        if not session_copy_root(agent['id'], session_key).is_dir():
+            return repositories
+    except (OSError, ValueError, RuntimeError):
+        return [*repositories, {'project_path': '会话仓库不可用', 'path': None, 'state': 'error'}]
     sources = session_sources(agent, session_key, is_current=_status_current.get())
     # 面板只读：回合中的自动权限隔离不能隐藏该会话已获批的工作树，也不授予写权限。
     approved = (source for source, grant in session_store.repository_grants(session_key, agent["id"]).items()

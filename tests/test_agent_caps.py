@@ -74,6 +74,18 @@ async def test_chat_does_not_initialize_linked_repositories(clients, env, monkey
 
 
 @pytest.mark.anyio
+async def test_business_chat_does_not_open_offline_conversation_workspace(clients, env, monkeypatch):
+    from vococo.core import worktree
+    from vococo.memory import chats
+
+    owner = agents.create('本机业务聊天')
+    key = chats.create(owner['id'])['conv']
+    monkeypatch.setattr(worktree, 'conversation_workspace', lambda *_: pytest.fail('不能打开外盘会话目录'))
+    await _turn(key)
+    assert clients and str(clients[0].options.cwd) == str((config.AGENT_WORKSPACES_DIR / owner['id']).resolve())
+
+
+@pytest.mark.anyio
 async def test_chat_readonly_restrictions_do_not_transfer_to_dispatched_tasks(clients, env, monkeypatch):
     from vococo.core import dispatch
     from vococo.memory import chats

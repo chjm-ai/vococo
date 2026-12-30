@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .. import config
+from . import workspace_volume
 
 
 @dataclass(frozen=True)
@@ -91,7 +91,7 @@ def session_sources(agent: dict, session_key: str, *, is_current=None) -> list[s
 def session_copy_root(agent_id: str, session_key: str) -> Path:
     from .repository_locks import session_digest
 
-    return config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories" / agent_id / session_digest(session_key)
+    return workspace_volume.directory(Path('.repositories') / agent_id / session_digest(session_key))
 
 
 def copy_for_source(agent_id: str, session_key: str, source: str) -> RepositoryCopy:
@@ -105,8 +105,12 @@ def copy_for_source(agent_id: str, session_key: str, source: str) -> RepositoryC
 
 
 def copies_for_session(agent: dict, session_key: str) -> tuple[RepositoryCopy, ...]:
-    return tuple(copy_for_source(agent["id"], session_key, source)
-                 for source in session_sources(agent, session_key))
+    sources = session_sources(agent, session_key)
+    try:
+        return tuple(copy_for_source(agent['id'], session_key, source) for source in sources)
+    except workspace_volume.VolumeError:
+        # 只撤下离线副本的权限，不中断本机业务聊天。显式准备仍会报告原始错误。
+        return ()
 
 
 def has_session_copy(session_key: str, source: str) -> bool:
@@ -197,14 +201,18 @@ def verify_checkout_branch(checkout: Path, branch: str) -> None:
 def _prepare_copy(binding: RepositoryCopy, *, is_current=None, before_checkout=None, approved_head=None) -> None:
     if is_current and not is_current():
         raise ValueError("会话仓库授权已过期，未准备副本。")
-    binding.checkout.parent.mkdir(parents=True, exist_ok=True)
-    # 同一会话可能同时被前台和任务引擎初始化，跨线程/进程串行处理。
-    with (binding.checkout.parent / f".{binding.checkout.name}.lock").open("a") as lock:
+    # 锁留本机，不能因重新挂载换成另一把锁。
+    lock_path = workspace_volume.checkout_lock(binding.checkout)
+    if lock_path.is_symlink():
+        raise ValueError('工作树锁不能经过软链接')
+    with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if is_current and not is_current():
             raise ValueError("会话仓库授权已过期，未准备副本。")
+        if workspace_volume.checkout_lock(binding.checkout) != lock_path:
+            raise ValueError('等待期间工作盘已变更。')
         if binding.checkout.exists() or binding.checkout.is_symlink():
-            _verify_copy(binding)
+            _verify_and_protect(binding)
             return  # 保留现有提交和未提交改动，不自动重置或拉取。
         normalize_repositories([str(binding.source)])
         if is_current and not is_current():
@@ -213,7 +221,22 @@ def _prepare_copy(binding: RepositoryCopy, *, is_current=None, before_checkout=N
             _create_worktree(binding, approved_head=approved_head, before_checkout=before_checkout)
         else:
             _create_worktree(binding)
-        _verify_copy(binding)
+        _verify_and_protect(binding)
+
+
+def _verify_and_protect(binding: RepositoryCopy) -> None:
+    _verify_copy(binding)
+    if not workspace_volume.is_external(binding.checkout):
+        return
+    # 可拔插介质离线期间，git worktree prune 不得清掉内置盘上的工作树登记。
+    workspace_volume.checkout_lock(binding.checkout)
+    if not (binding.checkout / '.git').is_file():
+        raise ValueError('外置仓库仅支持独立工作树。')
+    locked = _git_path(binding.checkout, '--git-dir') / 'locked'
+    if not locked.exists():
+        _git(binding.source, 'worktree', 'lock', '--reason', 'vococo external workspace', str(binding.checkout))
+    if not locked.is_file():
+        raise ValueError('外置工作树未获得 Git 离线保护锁。')
 
 
 def _resume_worktree(binding: RepositoryCopy, *, before_checkout=None) -> bool:
@@ -235,22 +258,34 @@ def _resume_worktree(binding: RepositoryCopy, *, before_checkout=None) -> bool:
     return False
 
 
+def _add_args(binding: RepositoryCopy, target: Path, approved_head: str | None) -> tuple[str, ...]:
+    ref = f"refs/heads/{binding.branch}"
+    branches = _git(binding.source, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    if ref in branches.splitlines():
+        if approved_head is not None and _git(binding.source, "rev-parse", "--verify", ref) != approved_head:
+            raise ValueError("未绑定的会话分支不在本次批准的起点，请先核对原有成果。")
+        return str(target), binding.branch
+    if approved_head == "" or (approved_head is None and not _git(binding.source, "rev-parse", "--revs-only", "HEAD")):
+        return "--orphan", "-b", binding.branch, str(target)
+    return "-b", binding.branch, str(target), approved_head or "HEAD"
+
+
 def _create_worktree(binding: RepositoryCopy, *, approved_head: str | None = None, before_checkout=None) -> None:
+    if workspace_volume.is_external(binding.checkout):
+        # Git 不允许移动已锁定的工作树；外盘从登记起加锁，失败时保留现场。
+        args = _add_args(binding, binding.checkout, approved_head)
+        if before_checkout is not None:
+            before_checkout()
+        workspace_volume.checkout_lock(binding.checkout)
+        if os.path.lexists(binding.checkout):
+            raise ValueError('外置副本目录已被占用。')
+        _git(binding.source, 'worktree', 'add', '--lock', '--reason', 'vococo external workspace', *args)
+        return
     if _resume_worktree(binding, before_checkout=before_checkout):
         return
     staging = Path(tempfile.mkdtemp(prefix=".initializing-", dir=binding.checkout.parent))
     try:
-        # 只检出工作文件，共享本地 Git 历史；不复制对象，也不改原目录当前分支。
-        ref = f"refs/heads/{binding.branch}"
-        branches = _git(binding.source, "for-each-ref", "--format=%(refname)", "refs/heads/")
-        if ref in branches.splitlines():
-            if approved_head is not None and _git(binding.source, "rev-parse", "--verify", ref) != approved_head:
-                raise ValueError("未绑定的会话分支不在本次批准的起点，请先核对原有成果。")
-            args = (str(staging), binding.branch)  # 上次初始化中断留下的会话分支。
-        elif approved_head == "" or (approved_head is None and not _git(binding.source, "rev-parse", "--revs-only", "HEAD")):
-            args = ("--orphan", "-b", binding.branch, str(staging))
-        else:
-            args = ("-b", binding.branch, str(staging), approved_head or "HEAD")
+        args = _add_args(binding, staging, approved_head)
         if before_checkout is not None:
             before_checkout()
         _git(binding.source, "worktree", "add", *args)
@@ -283,7 +318,7 @@ def _authorization_target(session_key: str | None, source: str) -> tuple[str, bo
     if not owner or not source.strip() or not Path(source).is_absolute():
         raise ValueError("需要有效会话及仓库原目录的绝对路径")
     requested = normalize_repositories([source])[0]
-    if Path(requested).is_relative_to(config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories"):
+    if workspace_volume.repository_base(Path(requested)) is not None:
         raise ValueError("请指定原仓库，不能把其它会话的副本作为来源")
     return requested, requested in session_sources(owner, session_key)
 
@@ -341,6 +376,10 @@ def prepare_for_session(session_key: str | None, source: str, authorization: str
             access = session_store.active_source_access(session_key)
             if access and access.get("mode") != permissions.FULL:
                 raise ValueError("当前轮次不允许建立会话级仓库授权")
+        if is_current and not is_current():
+            raise ValueError('会话仓库授权已过期，未分配目录。')
+        relative = Path('.repositories') / owner['id'] / session_digest(session_key)
+        workspace_volume.directory(relative, allocate=True)
         binding = copy_for_source(owner["id"], session_key, str(requested))
         if is_current is None:
             _prepare_copy(binding)

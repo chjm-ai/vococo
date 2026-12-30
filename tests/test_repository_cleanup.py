@@ -123,8 +123,11 @@ async def test_free_archive_preserves_copies_across_engine_switch_and_skips_git(
     app.router.add_post("/conv/archive", adapter._handle_conv_archive)
     app.router.add_post("/conv/git/branch", adapter._handle_conv_git_branch)
     async with TestClient(TestServer(app)) as client:
-        response = await client.post("/conv/git/branch", json={"conv": key, "name": "fixture"})
-        assert response.status == 409 and "未运行 Git" in (await response.json())["error"]
+        with monkeypatch.context() as guard:
+            guard.setattr(worktree, "_git", lambda *_: pytest.fail("自研聊天不能执行 Git"))
+            guard.setattr(worktree, "ensure_worktree", lambda *_: pytest.fail("自研聊天不能准备工作树"))
+            response = await client.post("/conv/git/branch", json={"conv": key, "name": "fixture"})
+        assert response.status == 409 and "自研聊天不操作仓库" in (await response.json())["error"]
         response = await client.post("/conv/archive", json={"conv": key})
         assert response.status == 200
         data = await response.json()

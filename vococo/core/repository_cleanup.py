@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .. import config
 from ..memory import session_store
-from . import business_repositories as repositories, development_cleanup, storage_maintenance
+from . import business_repositories as repositories, development_cleanup, storage_maintenance, workspace_volume
 from .repository_locks import lease, lifecycle_lease, session_digest
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ def _binding(path: Path) -> repositories.RepositoryCopy:
     digest = hashlib.sha256(str(source).encode()).hexdigest()[:12]
     if path.name != digest and not path.name.startswith(".initializing-"):
         raise ValueError("来源目录不匹配")
-    if source.is_relative_to(config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories"):
+    if workspace_volume.repository_base(source) is not None:
         raise ValueError("来源不是原仓库")
     binding = repositories.RepositoryCopy(source, path, f"vococo/business-{path.parent.name}-{digest}")
     repositories._verify_copy(binding)
@@ -151,6 +151,10 @@ def _eligible(path: Path, states: dict) -> bool:
 def _collect_path(path: Path, *, closing: bool = False, preview: bool = False,
                   locked_owner: str | None = None) -> dict:
     result = {"path": str(path), "removed": False, "reason": ""}
+    if workspace_volume.is_external(path):
+        reason = ('工作盘不可用，按本机记录保留会话目录' if path.parent.parent.name == '.repositories'
+                  else '外置工作树保留，禁止自动删除或解锁')
+        return dict(result, inventory_only=True, reason=reason)
     if (closing or preview) and path.name.startswith(".initializing-"):
         return dict(result, inventory_only=True, reason="初始化残留，仅列清单")
     try:
@@ -228,6 +232,9 @@ def _finish_expired_collection(binding: repositories.RepositoryCopy, state: tupl
 
 
 def _candidates(states: dict, only: str | None = None):
+    # 外盘只列清单，不写孤儿标记，不参加无人值守的过期删除。
+    if only is not None:
+        yield from workspace_volume.external_inventory(only)
     root = config.AGENT_WORKSPACES_DIR.expanduser().resolve() / ".repositories"
     for path in root.glob("*/*/*"):
         if not path.is_dir() or (path.name.startswith(".") and not path.name.startswith(".initializing-")):
