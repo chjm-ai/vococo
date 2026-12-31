@@ -5,7 +5,7 @@
 <h1 align="center">vococo</h1>
 
 <p align="center">
-  基于 <b>Claude 订阅</b> 的个人 AI 助理，单用户、常驻、语音优先、多渠道共用一个大脑。
+  单用户个人 AI 助理 · 支持 Claude、Codex 原生和 Antigravity（agy），网页与本地数据独立部署。
 </p>
 
 <p align="center">
@@ -15,6 +15,12 @@
 </p>
 
 ---
+
+**首次装到另一台 Mac：** [按顺序安装 Codex 原生 + Antigravity](#mac-native)。只需网页聊天时，不需要 Claude 订阅、代理中转或原作者的任何文件。已有实例不要重复初始化。
+
+给负责安装的 AI 复制这段即可：
+
+> 请在这台 Mac 上安装 https://github.com/chjm-ai/vococo ，先读 main 分支 README 的「Mac 双通道安装」，按该节执行并逐项验收。只允许本机访问，用本人的 Codex 和 agy；遇到已有目录、凭据冲突、管理员权限、人工登录或额外费用时停下询问，不要代填或输出凭据。不改源码、不提交、不推送、不发布。报告实际安装版本、访问地址、两路真实对话及重启续聊各自是否通过；未验证的明确列出。
 
 ## 截图
 
@@ -300,8 +306,8 @@ Web 的「设置 → 模型」只管理聊天选择器：点「隐藏」移出�
 > systemd unit;核心就是把 `uv run vococo serve` 跑成常驻进程。
 
 ```bash
-bash deploy/run.sh     # 后台启动(登录 shell,推荐)
-bash deploy/stop.sh    # 停止
+zsh deploy/run.sh      # 后台启动(登录 shell,推荐)
+zsh deploy/stop.sh     # 停止
 tail -f data/logs/vococo.out.log   # 看日志
 ```
 
@@ -328,7 +334,119 @@ Agent。脚本末行输出 `##CRON_SIGNAL:0##` 时原样展示结果、零 LLM �
 
 旧安装升级时，可在私有 `instance_config.json` 的 `cron_job_defaults` 按任务编号准备上述两字段；新代码首次读取任务时，在调度器持锁事务内补入 `cron_jobs.json`，不从外部覆盖正在更新的任务文件。不改命令、调度、启停、历史或在途运行字段；已有策略优先，未知策略或错误类型报错，不静默降级。补入后移除 defaults 不会清除任务上的策略；改策略需在任务数据中显式设值，管理界面普通编辑会保留它们。
 
-## 快速开始
+<a id="mac-native"></a>
+
+## Mac 双通道安装
+
+**范围：每人一台 Mac、本人账号、本机 Web。** Codex 走官方 `app-server`，Antigravity 走官方 `agy acp`。不安装 GPT 中转、Claude CLI、隧道或登录项。网页的「＋新任务」是普通网页会话入口，区别于后台任务、AI 定时、统一主会话及语音；后几项不继承这里的原生默认模型，需要单独配置和验收。只按本节操作，**不要再执行下面的 Claude 快速开始或旧实例迁移**。
+
+### 1. 先做只读检查
+
+使用朋友自己的普通 macOS 账户和 zsh。每个步骤成功再继续；已具备的依赖跳过。不要使用 `sudo` 启动服务，不要复制另一台机器的 `.env`、`data/`、记忆、代理或登录目录。仓库中的开发/合并要求不是安装任务。模型会接收输入，工具可操作本机文件和命令；审批不是系统沙箱。首次建议专用系统账户，不授权个人资料目录或完全磁盘访问。
+
+```zsh
+sw_vers -productVersion
+uname -m
+xcode-select -p
+git --version
+command -v brew uv codex agy
+lsof -nP -iTCP:8848 -sTCP:LISTEN
+for p in "$HOME/Apps/vococo" "$HOME/vococo-brain" "$HOME/vococo-workspaces"; do
+  if [[ -e "$p" || -L "$p" ]]; then printf '已有路径，请先核对：%s\n' "$p"; fi
+done
+```
+
+端口检查没输出通常表示空闲。被占用请另选空闲端口，并同步替换后文所有 `8848`，不结束已有进程。**任何目标路径已存在或是链接时，先确认是否续装或升级**，不覆盖、清空或另克隆同一工程。确认工作区和记忆库不在其他 Git 仓库、同步盘内。缺开发工具运行 `xcode-select --install`，让本人完成系统弹窗；缺 Homebrew 请按 [Homebrew 官网](https://brew.sh/) 的 macOS 安装包说明完成，重开终端核对 `brew --version`。若仓库无读取权限请本人授权，勿借其他账号。
+
+### 2. 获取源码与锁定依赖
+
+```zsh
+command -v uv >/dev/null || brew install uv
+mkdir -p "$HOME/Apps"
+git clone --single-branch --branch main https://github.com/chjm-ai/vococo.git "$HOME/Apps/vococo"
+cd "$HOME/Apps/vococo" && git rev-parse HEAD
+uv sync --locked --python 3.12
+.venv/bin/vococo doctor --help
+```
+
+记录提交号，帮助中应有 `--native`。确认安装目录正确、依赖成功；缺 Python 可先 `uv python install 3.12`。不要为通过安装而改 `uv.lock`。本节不需要安装测试依赖。
+
+### 3. 两个 CLI 分别登录
+
+**Codex** 优先用 ChatGPT.app 内置 CLI，其次才找 PATH；不要在一个版本登录、用另一个排错。若两处都没有，执行 `brew install --cask codex`。下列命令在同一个终端执行：
+
+```zsh
+cx=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
+if [[ ! -x "$cx" ]]; then cx=$(command -v codex); fi
+"$cx" --version
+"$cx" login status
+```
+
+未登录时让本人在自己的终端运行 `"$cx" login` 并在浏览器授权，之后重查状态。应是 **ChatGPT 登录**，不是按量 API Key。登录者不符先停，不替别人退出。不要读取或提交令牌。参见 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli.md)。
+
+**Antigravity** 需要 CLI，不是 IDE。Vococo 读取 `~/.local/bin/agy`；该位置已有可执行文件直接跳过安装与链接。若仅 PATH 已有可信官方 CLI，先确认绝对路径再建立链接。以下是全新 [Homebrew 安装](https://formulae.brew.sh/cask/antigravity-cli)：
+
+```zsh
+brew install --cask antigravity-cli
+mkdir -p "$HOME/.local/bin"
+agy_bin="$(brew --prefix)/bin/agy"
+if [[ -x "$agy_bin" && ! -e "$HOME/.local/bin/agy" && ! -L "$HOME/.local/bin/agy" ]]; then
+  ln -s "$agy_bin" "$HOME/.local/bin/agy"
+fi
+"$HOME/.local/bin/agy" --version
+"$HOME/.local/bin/agy" login --status
+```
+
+未登录让本人执行 `~/.local/bin/agy login`，回到终端检查 `~/.local/bin/agy login --status` 和 `~/.local/bin/agy models`。不要传递授权码或共享账号。遵守 [Google 官方使用边界](https://antigravity.google/docs/faq/) 和 [ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)。
+
+### 4. 创建最小本机配置（仅全新安装执行一次）
+
+执行前确认本机两个 CLI 已登录，且未设置指向其他账户的 `CODEX_HOME`。不要读出密钥。以下代码只在目标不存在时创建；不要用 `set -x`，不要把生成的访问口令打印到 AI 会话。绝对路径检查或任何命令失败就停，勿重复覆盖。
+
+```zsh
+(
+  set -euC
+  umask 077
+  cd "$HOME/Apps/vococo"
+  [[ -x .venv/bin/vococo && ! -e .env && ! -L .env && ! -e data && ! -L data ]] || exit 1
+  mkdir "$HOME/vococo-brain" "$HOME/vococo-workspaces"
+  mkdir "$HOME/vococo-brain/memory"
+  printf '# 记忆索引\n' > "$HOME/vococo-brain/MEMORY.md"
+  token=$(openssl rand -hex 24)
+  [[ ${#token} == 48 ]] || exit 1
+  printf '%s\n' 'CLAUDE_SUBSCRIPTION_DISABLED=1' 'CLAUDE_CODE_OAUTH_TOKEN=' \
+    'WEB_ENABLED=1' 'WEB_HOST=127.0.0.1' 'WEB_PORT=8848' "WEB_AUTH_TOKEN=$token" \
+    'WEB_SHOW_CODEX_NATIVE=1' 'WEB_NATIVE_DEFAULT=codex-native:gpt-6-luna' \
+    'AGY_PROXY=' 'AGENT_SKILLS=none' 'VOICE_ENABLED=0' 'REFLECT_ENABLED=0' 'PEOPLE_PROFILES_ENABLED=0' \
+    'DANGER_GUARD=1' 'APPROVAL_GATE=1' 'WEB_ALLOW_STDIO_MCP=0' \
+    'AI_BRAIN_DIR=~/vococo-brain' 'AGENT_WORKSPACES_DIR=~/vococo-workspaces' > .env
+)
+```
+
+- `AGENT_SKILLS=none` 让新安装默认不交接 `~/.claude/skills` 下的个人技能，确需使用时由本人在设置页逐项选择授权。不要使用空值（旧版默认全部）。
+- `WEB_SHOW_CODEX_NATIVE` 只控制菜单显示，不是安全开关。`WEB_NATIVE_DEFAULT` 只用于新建普通网页会话，可填面板支持的 `codex-native:` 完整型号或 `agy`（第一个可见 Gemini）。型号是否可用取决于本人账号。目标缺失时手动选其他模型，不自动跨供应商。不要把原生 ID 填进 `AGENT_MODEL`。不设这两个新变量，保留原有隐藏与默认模型行为。
+- `AGY_PROXY=` 表示不强制代理。需要代理时由本人填可用的 HTTP 代理地址，不带账号密码；不设此变量会兼容旧版 `127.0.0.1:7890`。`VOICE_ENABLED=0` 关闭通话；未配转写密钥时不显示麦克风。空白记忆库可用，不需 Obsidian 或个人模板；未授权的全局画像不会自动发给两家模型。
+
+### 5. 启动、验证和交接
+
+```zsh
+cd "$HOME/Apps/vococo"
+.venv/bin/vococo doctor --native
+zsh deploy/run.sh
+curl --retry 10 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:8848/healthz
+open http://127.0.0.1:8848/
+```
+
+自检有错误先处理。未启动前的常驻提醒、缺少可选 `USER.md` 不阻塞。健康接口应有 `ok: true`、非空 `boot_id`，核对 `revision`。**由本人在本机打开 `.env`，将 `WEB_AUTH_TOKEN` 的值填入网页并妥善保管，安装 AI 不索要或回传该值。**
+
+1. 在新网页会话确认默认显示「Codex 原生」，不是「GPT 中转」。经本人同意使用额度后发送“只回复：苹果 27”，再问“刚才的数字是多少？”应为 27。
+2. 新建另一个普通会话，切换到「Antigravity」下可用 Gemini，测试“只回复：梨 38”及续问，应为 38。不要用敏感材料。切换已有会话可能把历史交接给新供应商。
+3. 确认无在途工作且本人允许后，在安装目录执行 `zsh deploy/stop.sh`，确认端口释放，再执行 `zsh deploy/run.sh`。复查健康接口、`boot_id` 变化、两个旧会话各自的模型和续聊结果。后台常驻不等于开机自启，Mac 重启后手动启动即可。
+4. 分项交付：提交号、CLI 版本、访问地址、登录状态、健康检查、两路新对话和重启续聊。真实消息未发、用户还未授权或未验证就标明，不用自检替代实测。
+
+**排错**：缺 Codex 看口令、菜单开关、CLI 路径和型号权限。缺 AGY 看固定路径、登录、代理，以及 `~/.gemini` 中的全局规则、钩子、插件、MCP 等（不兼容时会主动停用；不要清空已有配置，必要时用独立系统账户）。仅在本机检查 `data/logs/vococo.out.log`，排错报告脱敏。升级前备份 `.env`、`data/`、记忆库、工作区及成果，保留旧版本；不要整目录覆盖。此流程不含对外发布、自动升级或后台模型配置。
+
+## 快速开始（Claude 订阅 / 常规模型）
 
 **前置**:Python ≥ 3.11、[uv](https://docs.astral.sh/uv/)、一份 Claude Pro/Max 订阅
 (或任意 Anthropic 兼容的第三方端点,见「多供应商切换」)。平台:macOS / Linux

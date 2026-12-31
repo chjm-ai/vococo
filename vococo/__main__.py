@@ -66,10 +66,51 @@ def _cmd_serve() -> None:
         print("\n已停止。")
 
 
-def _cmd_doctor() -> None:
+def _native_login(command: list[str], env: dict, *, chatgpt: bool = False) -> bool:
+    import subprocess
+
+    # 只看状态，CLI 输出可能包含账号信息，不直接打印。
+    try:
+        result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and (not chatgpt or b"chatgpt" in (result.stdout + result.stderr).lower())
+
+
+def _check_native(oks: list[str], errs: list[str]) -> None:
+    import os
+    from . import config
+    from .gateway import agy_trial, codex_native
+
+    if not config.WEB_ENABLED or not config.WEB_AUTH_TOKEN:
+        errs.append("请开启 WEB_ENABLED 并配置 WEB_AUTH_TOKEN")
+    if not config.WEB_SHOW_CODEX_NATIVE:
+        errs.append("Codex 原生菜单已隐藏，请设 WEB_SHOW_CODEX_NATIVE=1")
+    default = config.WEB_NATIVE_DEFAULT
+    if default and default != "agy" and default not in codex_native.MODELS:
+        errs.append("WEB_NATIVE_DEFAULT 请填 agy 或受支持的 codex-native: 型号")
+    codex = codex_native.cli_binary()
+    if not codex:
+        errs.append("找不到 Codex CLI")
+    elif _native_login([codex, "login", "status"], codex_native._env(), chatgpt=True):
+        oks.append("Codex CLI 已登录 ChatGPT")
+    else:
+        errs.append("无法确认 ChatGPT 登录，请用 Vococo 选中的 Codex CLI 执行 login status")
+    agy = agy_trial.cli_binary()
+    if not os.access(agy, os.X_OK):
+        errs.append("找不到可执行的 ~/.local/bin/agy")
+    elif not agy_trial.cli_config_is_clean():
+        errs.append("AGY 全局扩展或规则不兼容，请检查 ~/.gemini，不要清空已有配置")
+    elif _native_login([str(agy), "login", "--status"], agy_trial.child_env()):
+        oks.append("Antigravity CLI 已登录")
+    else:
+        errs.append("无法确认 Antigravity 登录，请执行 ~/.local/bin/agy login --status")
+
+
+def _cmd_doctor(*, native: bool = False) -> None:
     """自检:配置 / 认证 / DB / AI_BRAIN / 进程 / 本地 GPT 代理。有 ❌ 则退出码 1。"""
     import os
-    import subprocess
     from functools import partial
 
     oks: list[str] = []
@@ -85,7 +126,11 @@ def _cmd_doctor() -> None:
     from . import providers
 
     active = providers.load_active()
-    if config.OAUTH_TOKEN:
+    if native:
+        _check_native(oks, errs)
+    if config.SUBSCRIPTION_DISABLED:
+        oks.append("Claude 订阅探测已关闭；原生登录不代表后台模型可用")
+    elif config.OAUTH_TOKEN:
         # 只判断"非空"等于没检查:令牌被吊销时照样非空,官方模型却已全线不可用
         # (2026-08-16 踩过,静默了五天)。这里实打实发一个请求验活,见
         # providers.probe_subscription_token 的注释。
@@ -116,7 +161,7 @@ def _cmd_doctor() -> None:
     web_providers = providers.load_active()
     if web_providers and not web_providers.is_official:
         oks.append(f"设置页供应商:检测到 {web_providers.name} · 模型 {web_providers.model}")
-    else:
+    elif not config.SUBSCRIPTION_DISABLED:
         oks.append("走 .env 的 AGENT_MODEL + 订阅")
 
     # 2) 数据目录可写 + 会话库
@@ -162,7 +207,7 @@ def _cmd_doctor() -> None:
     except Exception:  # noqa: BLE001 — 服务不通仅作为提醒，不影响其它诊断
         running = False
     (oks if running else warns).append(
-        "serve 常驻进程在跑" if running else "serve 未在跑(bash deploy/run.sh 启动)"
+        "serve 常驻进程在跑" if running else "serve 未在跑(zsh deploy/run.sh 启动)"
     )
 
     # 5) 本地 GPT 代理:该在它上面的档位在不在(只查不修——修交给 serve 里的常驻巡检)
@@ -224,7 +269,9 @@ def main() -> None:
         ("cron", "列出定时任务"),
         ("doctor", "自检:配置/认证/DB/AI_BRAIN/进程"),
     ]:
-        sub.add_parser(name, help=help_)
+        command = sub.add_parser(name, help=help_)
+        if name == "doctor":
+            command.add_argument("--native", action="store_true", help="同时检查 Codex 和 AGY 的登录状态")
 
     args = parser.parse_args()
     cmd = args.cmd or "tui"
@@ -233,7 +280,7 @@ def main() -> None:
         "chat": _cmd_chat,
         "serve": _cmd_serve,
         "cron": _cmd_cron,
-        "doctor": _cmd_doctor,
+        "doctor": lambda: _cmd_doctor(native=args.native),
     }
     if cmd not in handlers:
         parser.print_help()

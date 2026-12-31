@@ -217,7 +217,7 @@ def _run_sidebar_state(case):
     source += js[js.index("function buildAgentMainRow("):js.index("function openAgentModal(")]
     html = (static / "index.html").read_text()
     source += html[html.index("async function openSearchResult("):html.index("function renderSearchResults(")]
-    assert "if(!isDraftConv(conv)) markOpenedSidebarRead(conv);" in html
+    assert "if(!isDraftConv(conv) && !S.pendingScriptResults?.[conv]) markOpenedSidebarRead(conv);" in html
     subprocess.run([node, "-e", source + r'''
 const assert=require('node:assert/strict'), a={id:'a',main_conv:'agent-main'};
 const S={convFilter:'active',convs:[],voiceSidebar:{tasks:[]},pendingReview:{},live:{},sidebarPages:{}};

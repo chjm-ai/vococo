@@ -196,12 +196,11 @@ def known_people() -> list[dict]:
     people: dict[str, dict] = {}
     for name, aliases, rel, tags, _cnt in _index_rows():
         # 索引里写的可能是"主人本人"行(AI_BRAIN/people-profile-owner.json 配的自称):
-        # 索引行保留(描述/信任度),但别名里的自称(如"阿泽""林伟泽")要删掉,
-        # 否则本人记录被匹配成一条普通互动;未匹配的还会被建出一份"阿泽.md"。
+        # 保留索引行的描述和信任度，但本人别名不能被匹配为普通联系人。
         if name.casefold() in owner_names:
             aliases = ", ".join(
                 t.strip() for t in re.split(r"[、,，/]", aliases or "")
-                # 索引别名里写了本人自称(如"阿泽")的就删掉,别当成一个联系人
+                # 同时排除索引别名里的本人自称。
                 if t.strip() and t.strip().casefold() not in owner_names
             )
         elif name not in files:
@@ -1048,6 +1047,13 @@ def _base_name(value: str) -> str:
     return re.sub(r"[（(].*?[)）]", "", value).strip().casefold()
 
 
+def _is_owner_label(value: str, owner: set[str]) -> bool:
+    if re.search(r"[（(]\s*本人\s*[)）]", value):
+        return True
+    base = re.sub(r"[（(].*?[)）]", "", value).strip()
+    return not base or base.endswith("本人") or base.casefold() in owner
+
+
 def _meeting_attendees() -> dict[str, list[str]]:
     """读录音 skill 的会议登记库,按音频文件名汇总每场确认过的参会人(不含主人自己)。
 
@@ -1061,7 +1067,7 @@ def _meeting_attendees() -> dict[str, list[str]]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
-    owner = {"wesley", "伟泽", "阿泽"}
+    owner = _load_owner_names()
     out: dict[str, list[str]] = {}
     for rid, rec in (data.items() if isinstance(data, dict) else []):
         if not isinstance(rec, dict):
@@ -1070,8 +1076,7 @@ def _meeting_attendees() -> dict[str, list[str]]:
         for v in (rec.get("identities") or {}).values():
             if not isinstance(v, str):
                 continue
-            base = re.sub(r"[（(].*?[)）]", "", v).strip()
-            if not base or "wesley" in base.casefold() or base.endswith("本人") or base in owner:
+            if _is_owner_label(v, owner):
                 continue
             names.append(v.strip())
         filename = Path(str(rec.get("filename", ""))).stem
@@ -1091,13 +1096,12 @@ def _note_identities(text: str) -> list[str]:
         return []
     if not isinstance(data, dict):
         return []
-    owner = {"wesley", "伟泽", "阿泽"}
+    owner = _load_owner_names()
     names = []
     for v in data.values():
         if not isinstance(v, str):
             continue
-        base = re.sub(r"[（(].*?[)）]", "", v).strip()
-        if not base or "wesley" in base.casefold() or base.endswith("本人") or base in owner:
+        if _is_owner_label(v, owner):
             continue
         names.append(v.strip())
     return names

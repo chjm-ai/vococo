@@ -267,15 +267,18 @@ def _context(key, draft_owner=None, scoped_skills=None):
 
 
 def _read_scope(source, agent_id):
+    from .. import config
     from ..memory import agents
 
     docs = {}
-    project_rule = _small_text(source / 'AGENTS.md') or _small_text(source / 'CLAUDE.md')
-    if project_rule:
-        docs['context/PROJECT-RULES.md'] = project_rule
-    readme = _small_text(source / 'README.md')
-    if readme:
-        docs['context/README.md'] = readme
+    # 独立安装的总助理不应把宿主仓库的开发、发布指令当成用户项目规则。
+    if not (config.WEB_NATIVE_DEFAULT and agent_id == agents.GENERAL_ID and source == config.ROOT_DIR):
+        project_rule = _small_text(source / 'AGENTS.md') or _small_text(source / 'CLAUDE.md')
+        if project_rule:
+            docs['context/PROJECT-RULES.md'] = project_rule
+        readme = _small_text(source / 'README.md')
+        if readme:
+            docs['context/README.md'] = readme
     for aid, label in ((agents.GENERAL_ID, 'GLOBAL-AGENT'), (agent_id, 'AGENT')):
         if aid == agents.GENERAL_ID and label == 'AGENT':
             continue

@@ -1291,7 +1291,9 @@ function newChatIn(hash, focus, expand){
   // 否则"新任务→打几个字→切走→再点新任务"每次都会把刚才的草稿会话晾在一边。
   const existing = S.convs.find(c=>isDraftConv(c.conv) && c.turns===0 && convProject(c.conv)===hash);
   if(existing){ openConv(existing.conv, expand===false); if(focus!==false) $("#ta").focus(); return; }
-  const conv="session:"+crypto.randomUUID().replaceAll("-", "");
+  const id=crypto.randomUUID ? crypto.randomUUID().replaceAll("-", "") :
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("");
+  const conv="session:"+id;
   const owner=projAgent(hash);
   S.convs.unshift({conv,title:"新任务",turns:0,last_ts:null,draft:true,
     project_hash:hash||null,agent_id:owner ? owner.id : (hash ? null : "general")});

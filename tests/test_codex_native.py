@@ -43,6 +43,50 @@ def native_web(isolated, monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_native_default_is_scoped_to_fresh_browser_sessions(native_web, monkeypatch):
+    adapter, app = native_web
+    monkeypatch.setattr(config, 'WEB_NATIVE_DEFAULT', MODEL)
+    monkeypatch.setattr(config, 'WEB_SHOW_CODEX_NATIVE', True)
+    monkeypatch.setattr(config, 'SUBSCRIPTION_DISABLED', True)
+    async with TestClient(TestServer(app)) as client:
+        client.session.headers.update({'X-Auth-Token': TOKEN})
+        async def menu(conv):
+            return await (await client.get('/models', params={'conv': conv})).json()
+
+        response = await client.post('/send', json={'conv': CONV, 'text': '未加载'})
+        assert response.status == 409 and (await response.json())['code'] == 'model_mismatch'
+        cron_menu = await (await client.get('/models')).json()
+        assert any(group == 'anthropic' for _, _, group in cron_menu['choices'])
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, '_agy_handoff_available', lambda _: True)
+            lookup = AsyncMock(side_effect=AssertionError('首屏不能等待 AGY'))
+            patch.setattr(adapter, '_agy_web_spec', lookup)
+            first = await (await client.get('/models', params={'conv': CONV, 'quick': '1'})).json()
+            assert first['agy_deferred'] and first['chosen_model'] == MODEL
+            lookup.assert_not_awaited()
+        models = await menu(CONV)
+        assert models['engine_segment'] == first['engine_segment'] and models['engine_segment']
+        assert models['chosen_model'] == MODEL and models['show_codex_native']
+        assert all(group != 'anthropic' for _, _, group in models['choices'])
+        assert settings_store.get_web_default_model() == REGULAR
+        assert (await menu('task:example'))['chosen_model'] == REGULAR
+        assert (await menu('main'))['chosen_model'] == REGULAR
+        change = await client.post('/model', json={'conv': CONV, 'model': REGULAR})
+        assert change.status == 200
+        assert (await menu(CONV))['chosen_model'] == REGULAR
+        draft = 'session:' + 'b' * 32
+        monkeypatch.setattr(codex_native, 'cli_binary', lambda: None)
+        assert not (await menu(draft))['chosen_model']
+        assert (await client.post('/send', json={'conv': draft, 'agent_id': 'general', 'text': '不可回落'})).status == 409
+        monkeypatch.setattr(config, 'WEB_NATIVE_DEFAULT', 'agy')
+        gemini = 'agy-native:gemini-test'
+        spec = {'models': {gemini: {'label': 'Gemini', 'efforts': ['low'], 'default': 'low'}}}
+        monkeypatch.setattr(adapter, '_agy_web_spec', AsyncMock(return_value=spec))
+        assert (await menu(draft))['chosen_model'] == gemini
+        assert session_store.engine_context(draft)['full']
+
+
+@pytest.mark.anyio
 async def test_web_switches_without_dialog_and_resumes_native_thread(native_web, monkeypatch):
     adapter, app = native_web
     runner = GatewayRunner([adapter])

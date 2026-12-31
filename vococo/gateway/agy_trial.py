@@ -31,7 +31,8 @@ NATIVE_TURN_TIMEOUT = 360
 NATIVE_MAX_TIMEOUT = 720
 NATIVE_PROGRESS_WINDOW = 180
 DEFAULT_MODEL = MODELS[1]
-CLASH = "http://127.0.0.1:7890"
+# 旧安装未设置时保留原代理；新实例可显式留空以直连。
+_DEFAULT_PROXY = "http://127.0.0.1:7890"
 MAX_OUTPUT = 1024 * 1024
 SETTINGS = json.dumps({
     "toolPermission": "strict",
@@ -55,7 +56,10 @@ def child_env():
     # 保留 CLI 登录所需的 HOME，但不把 vococo 密钥和环境配置传给子进程。
     env = {key: os.environ[key] for key in ("HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG")
            if key in os.environ}
-    env.update(HTTP_PROXY=CLASH, HTTPS_PROXY=CLASH, NO_PROXY="localhost,127.0.0.1,::1")
+    proxy = os.environ.get("AGY_PROXY", _DEFAULT_PROXY).strip()
+    if proxy:
+        env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
+    env["NO_PROXY"] = "localhost,127.0.0.1,::1"
     return env
 
 

@@ -809,9 +809,12 @@ function updateUsageMeta(d){
 const sessionModels = new Map();
 let modelsLoadSeq=0;
 async function loadModels(){
+  return fetchSessionModels(S.nativeLanding && !S.models.chosen_model);
+}
+async function fetchSessionModels(quick){
   const conv=permConvId(S.conv), seq=++modelsLoadSeq;
   try{
-    const r=await api("/models"+(conv?"?conv="+encodeURIComponent(conv):""));
+    const r=await api("/models"+(conv?"?conv="+encodeURIComponent(conv)+(quick?"&quick=1":""):""));
     if(!r.ok) return;
     const data=await r.json();
     if(conv!==permConvId(S.conv) || seq!==modelsLoadSeq) return;
@@ -823,6 +826,7 @@ async function loadModels(){
     if(!$("#modelPop").hidden && (previous.agy_handoff!==data.agy_handoff ||
         previous.agy_quota!==data.agy_quota || previous.chosen_model!==data.chosen_model ||
         JSON.stringify(previous.choices)!==JSON.stringify(data.choices))) renderModelPop();
+    if(quick && data.agy_deferred) fetchSessionModels(false);
   }catch(e){}
 }
 async function reloadSavedModels(conv){
@@ -1244,7 +1248,7 @@ function syncModelLock(){
 }
 // 模型面板分组:Anthropic 订阅(拿不到具体用量,只显示重置时间)/ Kimi 订阅(有具体用量,带小圆环)
 // / API(按量计费,不查额度)。分组顺序固定,组间只画一条分割线,不做折叠。
-var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","GPT 中转"],["agy-native","Antigravity"],["api","API"]];
+var MODEL_GROUPS = [["anthropic","Anthropic 订阅"],["kimi","Kimi 订阅"],["codex","GPT 中转"],["codex-native","Codex 原生"],["agy-native","Antigravity"],["api","API"]];
 var QUOTA_GROUPS = ["anthropic", "kimi", "codex", "agy-native"];
 var quotaCache = {};
 var agyQuotaRequest = null;
@@ -1274,6 +1278,7 @@ function renderModelPop(){
   var groupsShown = 0;
   MODEL_GROUPS.forEach(function(g){
     const gkey=g[0], gname=g[1];
+    if(gkey==="codex-native" && !S.models.show_codex_native) return;
     const items = choices.filter(c=>c[2]===gkey);
     if(!items.length && !(gkey==="agy-native" && agyQuota)) return;
     const showMeta = QUOTA_GROUPS.includes(gkey);

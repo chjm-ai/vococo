@@ -6,11 +6,56 @@ import subprocess
 import pytest
 
 
+def test_mac_native_environment(isolated, monkeypatch):
+    from vococo import config
+    from vococo.gateway import agy_handoff, agy_trial
+    from vococo.memory import deposit
+
+    monkeypatch.delenv('AGY_PROXY', raising=False)
+    assert agy_trial.child_env()['HTTPS_PROXY'] == 'http://127.0.0.1:7890'
+    monkeypatch.setenv('AGY_PROXY', '')
+    assert 'HTTPS_PROXY' not in agy_trial.child_env()
+    monkeypatch.setenv('AGY_PROXY', 'http://localhost:8888')
+    assert agy_trial.child_env()['HTTP_PROXY'] == 'http://localhost:8888'
+    monkeypatch.setattr(config, 'WEB_NATIVE_DEFAULT', 'agy')
+    monkeypatch.setattr(config, 'ROOT_DIR', isolated)
+    (isolated / 'AGENTS.md').write_text('仅仓库使用')
+    assert 'context/PROJECT-RULES.md' not in agy_handoff._read_scope(isolated, 'general')
+    monkeypatch.setattr(config, 'SKILLS', config._parse_skills('none'))
+    assert agy_handoff._context('main')[3]['native_skills'] == []
+    assert 'context/PROJECT-RULES.md' in agy_handoff._read_scope(isolated, 'abcdef')
+    for kind in ('lesson', 'decision'):
+        path = deposit.note(None, kind, '第一条', '测试')
+        deposit.note(None, kind, '第二条', '测试')
+        text = path.read_text()
+        assert text.count('| --- | --- |') == 1 and '第一条' in text and '第二条' in text
+
+
+def test_native_doctor_checks_status_without_printing_output(monkeypatch, capsys):
+    from vococo.__main__ import _native_login
+
+    def status(*args, **kwargs):
+        assert kwargs['stdin'] == subprocess.DEVNULL and kwargs['timeout'] > 0
+        return subprocess.CompletedProcess([], 0, b'', b'Logged in using ChatGPT secret-fixture')
+
+    monkeypatch.setattr(subprocess, 'run', status)
+    assert _native_login(['codex', 'login', 'status'], {}, chatgpt=True)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 0, b'API key', b''))
+    assert not _native_login(['codex', 'login', 'status'], {}, chatgpt=True)
+    assert _native_login(['agy', 'login', '--status'], {})
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired('secret-fixture', 10)
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    assert not _native_login(['agy', 'login', '--status'], {})
+    assert 'secret-fixture' not in str(capsys.readouterr())
+
+
 def test_parse_skills():
     from vococo import config
 
     assert config._parse_skills("") is None        # 留空 = 全量(向后兼容)
     assert config._parse_skills("   ") is None
+    assert config._parse_skills("none") == []
     assert config._parse_skills("all") == "all"
     assert config._parse_skills("ALL") == "all"
     assert config._parse_skills("a,b c") == ["a", "b", "c"]

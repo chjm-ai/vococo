@@ -12,6 +12,8 @@ from .instance_config import admin_marker_enabled
 # 项目根目录的 .env(覆盖系统已有同名变量)
 _ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_ROOT / ".env", override=True)
+# 启动时订阅校验也会通过 settings_store 读取已配置的第三方供应商。
+DATA_DIR: Path = _ROOT / "data"
 
 
 class ConfigError(RuntimeError):
@@ -48,11 +50,13 @@ def _parse_bool(raw: str, default: bool) -> bool:
 
 
 def _parse_skills(raw: str) -> list[str] | str | None:
-    """AGENT_SKILLS:空=None(全量,CLI 默认 ~全部 skill);'all'=显式全部;
+    """AGENT_SKILLS:空=None(全量,CLI 默认 ~全部 skill);'all'=显式全部;'none'=不启用;
     其余按逗号/空白拆成白名单(只挂这些,瘦身 tool schema)。"""
     s = raw.strip()
     if not s:
         return None
+    if s.lower() == "none":
+        return []
     if s.lower() == "all":
         return "all"
     return [t.strip() for t in s.replace(",", " ").split() if t.strip()]
@@ -135,8 +139,6 @@ AI_BRAIN_DIR: Path = Path(
 # 本项目(vococo)仓库根目录——所有后台任务未匹配到项目时的默认 cwd:
 # 没显式指定项目就落到这里,由 worktree 机制隔离,绝不在主检出目录上直接干活
 ROOT_DIR: Path = _ROOT
-# 运行时数据目录(prompt_toolkit 历史等)
-DATA_DIR: Path = _ROOT / "data"
 LARK_TABLE_EXTENSIONS_FILE = "lark-table-extensions.json"
 ARTIFACT_RETENTION_FILE = "artifact-retention.enabled"
 # 新建 Agent 没指定目录时,默认工作目录建在这下面(<此目录>/<agent id>)。
@@ -203,6 +205,13 @@ WEB_HOST: str = os.environ.get("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
 WEB_PORT: int = int(os.environ.get("WEB_PORT", "8848"))
 # 访问口令:非空则每次数据请求都要带上(浏览器首次输入后记住)。留空=不校验(仅本机调试用)。
 WEB_AUTH_TOKEN: str = os.environ.get("WEB_AUTH_TOKEN", "").strip()
+# 只影响普通网页新会话，后台任务仍读 AGENT_MODEL。
+WEB_NATIVE_DEFAULT = os.environ.get("WEB_NATIVE_DEFAULT", "").strip()
+WEB_SHOW_CODEX_NATIVE = _parse_bool(os.environ.get("WEB_SHOW_CODEX_NATIVE", ""), False)
+if WEB_NATIVE_DEFAULT and not WEB_AUTH_TOKEN:
+    raise ConfigError("原生网页默认模型需要先设置 WEB_AUTH_TOKEN")
+if WEB_NATIVE_DEFAULT.startswith("codex-native:") and not WEB_SHOW_CODEX_NATIVE:
+    raise ConfigError("使用 Codex 原生默认模型需开启 WEB_SHOW_CODEX_NATIVE=1")
 # 只供宿主搜索适配器使用，不交给模型或其他引擎子进程。
 BRAVE_SEARCH_KEY: str = os.environ.pop("VOCOCO_BRAVE_SEARCH_KEY", "").strip()
 # 是否允许从 Web 设置页注册「本地 stdio MCP」(command+args 会被当子进程拉起 = 远程 RCE 的

@@ -891,6 +891,13 @@ def test_meeting_attendees_maps_registry_by_audio_stem(tmp_path, monkeypatch):
         "id2": {"filename": "no-names.m4a", "identities": {"说话人1": "Wesley"}},
     }, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(pp.config, "PEOPLE_PROFILES_MEETING_REGISTRY", registry)
+    monkeypatch.setattr(pp.config, "AI_BRAIN_DIR", tmp_path)
+    monkeypatch.setattr(pp.config, 'USER_NAME', '主人')
+    assert pp._meeting_attendees()['2026年11月5日 10_13_54'] == ['晓蕾姐', '康业(曾老师,晓蕾姐助理)']
+    assert pp._meeting_attendees()['no-names'] == ['Wesley']
+    (tmp_path / 'people-profile-owner.json').write_text('["wEsLeY", "小甲"]')
+    note = '---\nidentities: {"a":"小甲", "b":"小乙", "c":"本人"}\n---\n'
+    assert pp._note_identities(note) == ["小乙"]
     out = pp._meeting_attendees()
     assert out == {"2026年11月5日 10_13_54": ["晓蕾姐", "康业(曾老师,晓蕾姐助理)"]}
 

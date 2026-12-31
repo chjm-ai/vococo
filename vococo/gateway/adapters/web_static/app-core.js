@@ -395,6 +395,10 @@ async function tryEnter(){
     $("#login").style.display="none"; $("#app").hidden=false;
     connect(); initPush();
     connectTaskStreamOnce();  // 启动任务 SSE,让聊天输入框顶部状态条也能实时更新
+    S.voiceEnabled=d.main?.voice_enabled!==false;
+    S.nativeLanding=!!d.main?.native_landing;
+    $("#voiceModeTab").style.display=S.voiceEnabled ? "" : "none";
+    $("#micBtn").style.display=d.main?.transcription===false ? "none" : "";
     applyConvs(d,false,startedAt);   // 登录回执直接用作侧栏首屏，不再重复请求。
     prefetchHistories();   // 只安装用户指向某个会话时的空闲预取
     // 独立窗口打开的工作台(?view=workbench,见 workbench.js 的 wb-win-btn):跳过通话视图,
@@ -408,11 +412,12 @@ async function tryEnter(){
     if(S.standaloneWorkbench){ document.body.classList.add("wb-standalone", "sb-collapsed"); primary=vococoLazy.run("workbench", ()=>openWorkbench()); }
     else if(S.conv===initialConv && S.surface===initialSurface){
       if(/^(session|task):[\w-]+$/.test(pushConv)) primary=openConv(pushConv,true);
+      else if(S.nativeLanding) primary=newChatIn(null,false,false);
       else primary=openCallView();
     }
     // 偏好、项目等附加数据不挡首屏。
     await primary;
-    const secondary = Promise.all([loadPrefs(), loadProjects(), loadCommands(), loadVoiceOmniConfig(), loadCronSidebar()])
+    const secondary = Promise.all([loadPrefs(), loadProjects(), loadCommands(), S.voiceEnabled && loadVoiceOmniConfig(), loadCronSidebar()])
       .then(updateFilterBtn).catch(()=>{});
     if(S.standaloneWorkbench) loadModels(); // 普通落地页 openConv 已按目标会话加载模型
     // 登录这一波已经把各 Tab 的数据都拉了一遍,记下时间戳,避免落地后立刻点 Tab 又空转一次请求

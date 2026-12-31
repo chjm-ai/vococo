@@ -2,7 +2,7 @@
 
 链路：HTTP 请求 → 已登录的官方 `agy` → Gemini 3.8 Flash → HTTP JSON / SSE。不经 CLIProxyAPI，也不回退到按量 API。
 
-这是限时试用，不是通用模型供应商。Google 的[官方 FAQ](https://antigravity.google/docs/faq)说明个人套餐不支持封装进第三方应用，账号可能被暂停；不要用这条路线替代生产 API，也不要发送敏感资料。`agy` 仍使用本机登录状态，可能按自己的设置保存会话。
+以上为历史独立 HTTP 试验，不是 Mac 安装步骤。网页集成使用未修改的官方 CLI 和 [ACP](https://antigravity.google/docs/ide/extensions/acp/)，不提取令牌、不共享账号、不作通用模型代理。使用边界以 [官方 FAQ](https://antigravity.google/docs/faq/) 为准。`agy` 可能按自己的设置保存会话。
 
 ## 在 vococo 使用
 
@@ -32,8 +32,8 @@
 在包含 `scripts/agy_bridge.py` 的 vococo 会话副本根目录运行。依赖当前 Mac 已登录的 `~/.local/bin/agy`、Clash 的 `127.0.0.1:7890` 和 vococo 现有的 Python 环境。无需重新登录或改终端代理设置。
 
 ```zsh
-export AGY_BRIDGE_TOKEN="$(/Users/wesley/Repos/vococo/.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-/Users/wesley/Repos/vococo/.venv/bin/python -m scripts.agy_bridge &
+export AGY_BRIDGE_TOKEN="$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+.venv/bin/python -m scripts.agy_bridge &
 ```
 
 在同一终端发请求（`-N` 关闭 curl 的输出缓冲）：

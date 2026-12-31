@@ -207,7 +207,7 @@ async def save_person(args: dict) -> dict:
     "并自动登记到 MEMORY.md 索引。仅用于【新建独立主题文件】(如某服务器/工具的关键路径与踩坑)。"
     "若该 topic 文件已存在,本工具会拒绝(不覆盖);要往已有记忆或 lessons/preferences/"
     "tech-decisions 等分类文件追加,请改用 Read+Edit 文件工具按其现有格式追加。\n"
-    "topic:英文短横线 slug(如 vpn-speeedai-server);title:中文标题;"
+    "topic:英文短横线 slug(如 home-server);title:中文标题;"
     "summary:一句话摘要(也会写进索引);body:markdown 正文;"
     "category:索引分节名(不带 ##,如「服务器 / 基础设施」「工作偏好 / 设置」),"
     "登记到该分节;省略则进「其他主题」。\n"

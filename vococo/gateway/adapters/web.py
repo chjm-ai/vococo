@@ -151,6 +151,24 @@ async def _security_mw(request: web.Request, handler):
     return resp
 
 
+def _new_native_chat(key: str) -> bool:
+    # 网页草稿先查 /models 后才绑定 Agent。任务、语音、已有历史不继承原生默认值。
+    return bool(config.WEB_NATIVE_DEFAULT and key.startswith("session:")
+                and not agy_trial.chat_session(key) and codex_native.accepts_session(key)
+                and not session_store.latest_turn_id(key) and not session_store.engine_context(key)
+                and session_store.get_chat_engine(key) == free_engine.SDK)
+
+
+def _initial_native_model(choices) -> str:
+    wanted = config.WEB_NATIVE_DEFAULT
+    for model, _, group in choices:
+        if group not in ("codex-native", "agy-native"):
+            continue
+        if (group == "codex-native" and model == wanted) or (wanted == "agy" and engine_replay.is_gemini(model)):
+            return model
+    return ""
+
+
 def _retry_model(key: str) -> str:
     from ...cron.scheduler import model_for_session
 
@@ -1558,6 +1576,9 @@ class WebAdapter:
                 if goals.wants_resume(text) and tasks.paused_inline_goal(key):
                     save_queue = False  # 目标控制不是可回放的普通消息。
             selected = session_store.get_chosen_model(key)
+            if not selected and _new_native_chat(key):
+                # 首屏未加载或指定 CLI 不可用时，不能把消息交给其他供应商。
+                return web.json_response({"code": "model_mismatch", "error": "请等待模型加载，或在面板选择可用模型后重试。"}, status=409)
             segment = session_store.engine_context(key).get("segment")
             effective = selected or settings_store.get_web_default_model() or config.MODEL
             if (body.get("expected_model", effective) != effective
@@ -2172,6 +2193,9 @@ class WebAdapter:
         main = session_store.session_summary(config.resolve_session_key("web", "main"))
         main.update(key=config.SESSION_KEY, title="主会话", pinned=True, conv="main")
         _session_metadata(main)
+        main["native_landing"] = bool(config.WEB_NATIVE_DEFAULT)
+        main["voice_enabled"] = config.VOICE_ENABLED
+        main["transcription"] = bool(config.DASHSCOPE_API_KEY)
         if "limit" in request.query or "cursor" in request.query:
             return self._sidebar_page(request, main, cron_keys, voice=False)
         convs = [c for prefix in ("web:", "session:")
@@ -2949,13 +2973,21 @@ class WebAdapter:
         # label 带描述(如订阅/API 标签),前端 renderModelPop 直接展示。
         # default=当前激活的模型(跟随设置页默认或 config.MODEL)。
         choices = list(providers.available_models(MODEL_CHOICES))
+        # 无 conv 的清单同时用于定时任务编辑，不能移除原任务锁定的型号。
+        if request.query.get("conv") and config.WEB_NATIVE_DEFAULT and config.SUBSCRIPTION_DISABLED:
+            choices = [item for item in choices if item[2] != "anthropic"]
         # default = web 端上次选定的模型;没设过才回落到 config.MODEL
         active_model = settings_store.get_web_default_model() \
             or config.MODEL
         conv = request.query.get("conv", "")
         key = config.resolve_session_key("web", conv) if conv else ""
         handoff = self._agy_handoff_available(key)
-        spec = await self._agy_web_spec(key)
+        # Codex 冷启动先返回首屏；前端另取完整清单，避免等 AGY 网络重试。
+        defer_agy = (request.query.get("quick") == "1" and handoff
+                     and codex_native.is_native_model(config.WEB_NATIVE_DEFAULT)
+                     and not session_store.get_chosen_model(key) and _new_native_chat(key)
+                     and bool(codex_native.cli_binary()))
+        spec = {"models": {}} if defer_agy else await self._agy_web_spec(key)
         native_models = spec["models"]
         hidden = settings_store.hidden_native_models(native_models) if native_models else set()
         native_choices = {mid: meta for mid, meta in native_models.items() if mid not in hidden}
@@ -2964,8 +2996,14 @@ class WebAdapter:
             choices.extend((mid, label, "codex-native") for mid, label in codex_native.MODELS.items())
         chosen = session_store.get_chosen_model(key) if key else ""
         if key and not chosen:
-            chosen = active_model
-            session_store.set_chosen_model(key, chosen)
+            if _new_native_chat(key):
+                chosen = active_model = _initial_native_model(choices)
+                if chosen:
+                    # 与手动进入原生通道相同，绑定失效时可用本地历史恢复。
+                    session_store.set_chosen_model(key, chosen, handoff="full", portable=True)
+            else:
+                chosen = active_model
+                session_store.set_chosen_model(key, chosen)
         if (key and agy_trial.is_native_model(chosen) and spec["models"]
                 and not agy_trial.native_pending(key)):
             # 旧版把 High/Medium/Low 存成了独立模型；升级后映射回模型族，保留原档位。
@@ -3020,6 +3058,8 @@ class WebAdapter:
                 "service_tiers": tiers,
                 "agy_handoff": handoff and not agy_trial.is_native_model(chosen),
                 "agy_quota": bool(native_models),
+                "agy_deferred": defer_agy,
+                "show_codex_native": config.WEB_SHOW_CODEX_NATIVE,
                 "chosen_native_label": (native_models.get(chosen) or {}).get("label", ""),
                 "engine_segment": session_store.engine_context(key).get("segment") if key else None,
                 "chat_engine": chat_engine,

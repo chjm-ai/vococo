@@ -119,6 +119,11 @@ def _cell(text: str) -> str:
 def _insert_table_row(path: Path, row: str) -> None:
     """把一行插到文件里第一张 markdown 表格的末尾;没有表格就追加到文件末尾。"""
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    if not lines:
+        if path.name == "lessons.md":
+            lines = ["# 经验教训", "", "| 场景 | 可复用规则 |", "| --- | --- |"]
+        elif path.name == "tech-decisions.md":
+            lines = ["# 技术决策", "", "| 日期 | 决策 | 原因 | 项目 |", "| --- | --- | --- | --- |"]
     start = next((i for i, x in enumerate(lines) if x.lstrip().startswith("|")), None)
     if start is None:
         lines.append(row)
